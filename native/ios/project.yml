@@ -1,0 +1,43 @@
+name: WMMusic
+options:
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  WMMusic:
+    type: application
+    platform: iOS
+    sources:
+      - path: main.m
+      - path: Images.xcassets
+      - path: ../assets
+        type: folder
+        buildPhase: resources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: WM Music
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.wm.nativeplayer
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTED_PLATFORMS: iphoneos
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS: "$(inherited) -lwm_native -lc++ -liconv -framework Metal -framework MetalKit -framework QuartzCore -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework UIKit -framework Foundation -framework Security -framework GameController"
+    preBuildScripts:
+      - name: Compile Rust and bundle the native audio engine
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd "$SRCROOT/.."
+          cargo build --locked --release --lib --target aarch64-apple-ios

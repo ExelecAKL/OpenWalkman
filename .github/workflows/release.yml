@@ -1,0 +1,55 @@
+name: OpenWalkman Release Builds
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Walkman (Windows x64 Release)
+        shell: pwsh
+        run: |
+          cargo build --locked --manifest-path native/Cargo.toml --bin wm-native --release
+          ./tools/package.ps1 -Release -SkipBuild
+      - name: Build WiX MSI & Stylized Setup.exe
+        shell: pwsh
+        run: |
+          dotnet tool install --tool-path .tools/wix --version 5.0.2 wix
+          python tools/make-wix-assets.py
+          & .tools/wix/wix.exe build -arch x64 -o dist/Walkman-Windows-x64.msi installer/windows/Product.wxs
+          cargo build --manifest-path setup/Cargo.toml --release
+          Copy-Item setup/target/release/wm-setup.exe dist/Walkman-Setup.exe -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: walkman-windows-x64
+          path: |
+            dist/Walkman/Walkman.exe
+            dist/Walkman-Windows-x64.zip
+            dist/Walkman-Windows-x64.msi
+            dist/Walkman-Setup.exe
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked
+      - name: Build Android ARM64 APK
+        run: |
+          cd native
+          cargo apk build --lib --release
+          mkdir -p ../dist
+          cp target/release/apk/Walkman.apk ../dist/Walkman-Android-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: walkman-android-apk
+          path: dist/Walkman-Android-arm64.apk

@@ -1,0 +1,84 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Walkman"
+      Manufacturer="OpenWalkman"
+      Version="1.0.0.0"
+      UpgradeCode="7B2E9E60-4E3A-4C7A-9B14-6E8A90F3B210"
+      Scope="perUser"
+      Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Walkman is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="WmIcon.ico" SourceFile="installer\windows\media\wm.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WmIcon.ico" />
+    <Property Id="ARPCOMMENTS" Value="Native high-resolution music player (OpenWalkman)" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Walkman">
+          <Component Id="MainExecutable" Guid="3F5A21B8-9C4D-4E7A-8A22-119B0F5C4E01">
+            <File Id="WalkmanExe" Source="dist\Walkman\Walkman.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="AppPayload" Guid="8E41A9C2-5B7F-4D31-9E04-7A2C6F81B902">
+            <File Id="ReadmeMd" Source="dist\Walkman\README.md" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Walkman">
+        <Component Id="StartMenuShortcut" Guid="A93F6D11-2E8C-4B54-8D6E-540F31C72A03">
+          <Shortcut
+              Id="StartMenuWmShortcut"
+              Name="Walkman"
+              Description="Walkman High-Resolution Audio Player"
+              Target="[INSTALLFOLDER]Walkman.exe"
+              WorkingDirectory="INSTALLFOLDER"
+              Icon="WmIcon.ico" />
+          <RemoveFolder Id="CleanStartMenuFolder" On="uninstall" />
+          <RegistryValue
+              Root="HKCU"
+              Key="Software\OpenWalkman\Install"
+              Name="StartMenu"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="C17D8E24-6A9B-4F03-B215-890E4D2F6C04">
+        <Shortcut
+            Id="DesktopWmShortcut"
+            Name="Walkman"
+            Description="Walkman High-Resolution Audio Player"
+            Target="[INSTALLFOLDER]Walkman.exe"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="WmIcon.ico" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\OpenWalkman\Install"
+            Name="Desktop"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <ComponentGroup Id="AssetsAndDocs" Directory="INSTALLFOLDER">
+      <Files Include="..\..\dist\Walkman\assets\**" Subdirectory="assets" />
+      <Files Include="..\..\dist\Walkman\docs\**" Subdirectory="docs" />
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Walkman" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="AppPayload" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+      <ComponentGroupRef Id="AssetsAndDocs" />
+    </Feature>
+  </Package>
+</Wix>

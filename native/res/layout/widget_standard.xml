@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_standard_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="2dp">
+
+    <!-- Dynamic per-track album-adaptive obsidian glass backdrop with Walkman dot-matrix pulse -->
+    <ImageView
+        android:id="@+id/std_bg"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_bg_obsidian"
+        android:contentDescription="@string/widget_standard_label" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingTop="12dp"
+        android:paddingBottom="12dp">
+
+        <!-- Rounded Album Art with subtle glass border -->
+        <FrameLayout
+            android:layout_width="86dp"
+            android:layout_height="86dp"
+            android:background="@drawable/widget_art_frame"
+            android:padding="1.5dp">
+
+            <ImageView
+                android:id="@+id/std_art"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:scaleType="centerCrop"
+                android:src="@mipmap/ic_launcher"
+                android:contentDescription="Album cover" />
+        </FrameLayout>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="14dp"
+            android:orientation="vertical">
+
+            <!-- Header row: Audio format badge + Live animated golden Walkman equalizer -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:id="@+id/std_format"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="WALKMAN"
+                    android:textColor="#FFF5CE79"
+                    android:textSize="9.5sp"
+                    android:textStyle="bold"
+                    android:letterSpacing="0.08"
+                    android:singleLine="true"
+                    android:ellipsize="end" />
+
+                <!-- Calm Walkman W. mark shown when paused -->
+                <ImageView
+                    android:id="@+id/std_mark_idle"
+                    android:layout_width="22dp"
+                    android:layout_height="14dp"
+                    android:src="@drawable/ic_widget_wm_mark"
+                    android:contentDescription="Walkman" />
+
+                <!-- Animated 4-bar golden Walkman equalizer shown while playing -->
+                <ViewFlipper
+                    android:id="@+id/std_eq_flipper"
+                    android:layout_width="22dp"
+                    android:layout_height="15dp"
+                    android:autoStart="true"
+                    android:flipInterval="220"
+                    android:visibility="gone">
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/ic_eq_0" android:contentDescription="EQ" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/ic_eq_1" android:contentDescription="EQ" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/ic_eq_2" android:contentDescription="EQ" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/ic_eq_3" android:contentDescription="EQ" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/ic_eq_4" android:contentDescription="EQ" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:src="@drawable/ic_eq_5" android:contentDescription="EQ" />
+                </ViewFlipper>
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/std_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Walkman"
+                android:textColor="#FFFFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                android:singleLine="true"
+                android:ellipsize="end" />
+
+            <TextView
+                android:id="@+id/std_artist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:text="Tap to open library"
+                android:textColor="#FFC2C8D4"
+                android:textSize="11.5sp"
+                android:singleLine="true"
+                android:ellipsize="end" />
+
+            <!-- Sleek champagne-gold track progress indicator -->
+            <ProgressBar
+                android:id="@+id/std_progress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="3dp"
+                android:layout_marginTop="7dp"
+                android:max="1000"
+                android:progress="0"
+                android:progressDrawable="@drawable/widget_progress_gold" />
+
+            <!-- Frosted obsidian glass transport pill -->
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/widget_transport_pill"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:paddingTop="3dp"
+                android:paddingBottom="3dp">
+
+                <ImageButton
+                    android:id="@+id/std_prev"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:background="@drawable/widget_btn_ripple"
+                    android:src="@drawable/ic_notif_prev"
+                    android:scaleType="centerInside"
+                    android:padding="5dp"
+                    android:contentDescription="Previous" />
+
+                <ImageButton
+                    android:id="@+id/std_play_pause"
+                    android:layout_width="38dp"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="10dp"
+                    android:layout_marginEnd="10dp"
+                    android:background="@drawable/widget_play_orb"
+                    android:src="@drawable/ic_widget_play_dark"
+                    android:scaleType="centerInside"
+                    android:padding="8dp"
+                    android:contentDescription="Play or Pause" />
+
+                <ImageButton
+                    android:id="@+id/std_next"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:background="@drawable/widget_btn_ripple"
+                    android:src="@drawable/ic_notif_next"
+                    android:scaleType="centerInside"
+                    android:padding="5dp"
+                    android:contentDescription="Next" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

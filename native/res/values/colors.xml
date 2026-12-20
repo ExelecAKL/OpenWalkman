@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#111217</color>
+    <color name="wm_obsidian">#14161B</color>
+    <color name="wm_gold">#F5CE79</color>
+    <color name="wm_white">#FFFFFFFF</color>
+    <color name="wm_dim">#B8BFC9</color>
+</resources>

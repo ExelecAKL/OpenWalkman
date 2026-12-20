@@ -1,0 +1,206 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_cassette_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="2dp">
+
+    <!-- 1:1 Remastered Sony Metal Master 46 Ceramic Composite shell (identical to in-app Tape Deck) -->
+    <ImageView
+        android:id="@+id/cassette_bg"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_cassette_bg"
+        android:contentDescription="@string/widget_cassette_label" />
+
+    <!-- Precision percentage-locked overlay positioning the 2 live spinning 3-spoke reels directly inside the recessed wells -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:weightSum="100">
+
+        <ImageView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="35.7"
+            android:src="@android:color/transparent"
+            android:contentDescription="" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="20.2"
+            android:orientation="horizontal"
+            android:weightSum="100">
+
+            <ImageView
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="26.6"
+                android:src="@android:color/transparent"
+                android:contentDescription="" />
+
+            <!-- Left 3-Spoke Reel (static when paused, live spinning ViewFlipper while playing) -->
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="12.6">
+
+                <ImageView
+                    android:id="@+id/cassette_reel_l_idle"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/cassette_reel_0"
+                    android:contentDescription="Left reel" />
+
+                <ViewFlipper
+                    android:id="@+id/cassette_reel_l_spin"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:autoStart="true"
+                    android:flipInterval="125"
+                    android:visibility="gone">
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_0" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_7" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_6" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_5" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_4" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_3" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_2" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_1" android:contentDescription="" />
+                </ViewFlipper>
+            </FrameLayout>
+
+            <ImageView
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="21.6"
+                android:src="@android:color/transparent"
+                android:contentDescription="" />
+
+            <!-- Right 3-Spoke Reel -->
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="12.6">
+
+                <ImageView
+                    android:id="@+id/cassette_reel_r_idle"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/cassette_reel_3"
+                    android:contentDescription="Right reel" />
+
+                <ViewFlipper
+                    android:id="@+id/cassette_reel_r_spin"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:autoStart="true"
+                    android:flipInterval="145"
+                    android:visibility="gone">
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_3" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_2" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_1" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_0" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_7" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_6" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_5" android:contentDescription="" />
+                    <ImageView android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitCenter" android:src="@drawable/cassette_reel_4" android:contentDescription="" />
+                </ViewFlipper>
+            </FrameLayout>
+
+            <ImageView
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="26.6"
+                android:src="@android:color/transparent"
+                android:contentDescription="" />
+        </LinearLayout>
+
+        <ImageView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="44.1"
+            android:src="@android:color/transparent"
+            android:contentDescription="" />
+    </LinearLayout>
+
+    <!-- Recessed bottom dark acoustic control bay -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="16dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="11dp"
+        android:paddingTop="6dp">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:paddingEnd="10dp">
+
+            <TextView
+                android:id="@+id/cassette_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Walkman"
+                android:textColor="#FFFFFFFF"
+                android:textSize="13.5sp"
+                android:textStyle="bold"
+                android:singleLine="true"
+                android:ellipsize="end" />
+
+            <TextView
+                android:id="@+id/cassette_artist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:text="Tap to open Walkman"
+                android:textColor="#FFD0D4DC"
+                android:textSize="11sp"
+                android:singleLine="true"
+                android:ellipsize="end" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/cassette_prev"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="@drawable/widget_btn_ripple"
+            android:src="@drawable/ic_notif_prev"
+            android:scaleType="centerInside"
+            android:padding="5dp"
+            android:contentDescription="Previous" />
+
+        <ImageButton
+            android:id="@+id/cassette_play_pause"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="6dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/widget_play_orb"
+            android:src="@drawable/ic_widget_play_dark"
+            android:scaleType="centerInside"
+            android:padding="8dp"
+            android:contentDescription="Play or Pause" />
+
+        <ImageButton
+            android:id="@+id/cassette_next"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="@drawable/widget_btn_ripple"
+            android:src="@drawable/ic_notif_next"
+            android:scaleType="centerInside"
+            android:padding="5dp"
+            android:contentDescription="Next" />
+    </LinearLayout>
+</FrameLayout>

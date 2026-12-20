@@ -1,0 +1,1251 @@
+use super::*;
+impl App {
+    pub(super) fn choose_output(&mut self, c: &Canvas) {
+        let t = self.song();
+        let dsd = t.bits() == 1;
+        let allow_exclusive = cfg!(windows)
+            && matches!(t.bits(), 16 | 24)
+            && !self.opts.exclusive
+            && self.can_exclusive();
+        let tex = self.lib.cover(c.p.ctx(), &self.song().cover.clone()).0;
+        let y = (c.h - 550.) * 0.45 + 64.;
+        c.art(&tex, 180., y + 51., 102., 9.);
+        c.label(
+            12.,
+            y + 127.,
+            336.,
+            19.,
+            WHITE,
+            self.song().text("title"),
+            true,
+        );
+        c.text(180., y + 152., 13., GOLD, &self.song().label());
+        let why = if dsd {
+            "This file needs conversion to 88.2 kHz PCM. Native DSD output is unavailable."
+        } else if self.opts.exclusive {
+            "The device could not open this format in exclusive mode. Playback is paused."
+        } else {
+            "The shared output can't match this source. Playback is paused to preserve quality."
+        };
+        let note = |text: &str, top: f32| {
+            let galley = c.p.layout(
+                text.into(),
+                FontId::proportional(14. * c.s),
+                rgba(212),
+                295. * c.s,
+            );
+            c.p.galley(c.at(32., top), galley, WHITE);
+        };
+        note(why, y + 181.);
+        if allow_exclusive {
+            note(
+                "Exclusive mode may bypass system volume. Lower your amplifier first.",
+                y + 244.,
+            );
+            if self.pill(c, 23., y + 303., 314., 44., "Play with WASAPI exclusive") {
+                self.opts.exclusive = true;
+                self.opts.equalize = false;
+                self.opts.strict = true;
+                self.goto(Now);
+                self.start();
+            }
+        }
+        let top = if allow_exclusive { y + 359. } else { y + 256. };
+        if self.pill(
+            c,
+            23.,
+            top,
+            314.,
+            44.,
+            if dsd {
+                "Convert to PCM for this session"
+            } else {
+                "Allow shared conversion this session"
+            },
+        ) {
+            self.opts.exclusive = false;
+            self.opts.strict = false;
+            self.allow_session = true;
+            self.goto(Now);
+            self.start();
+        }
+        if self.pill(c, 90., top + 59., 180., 39., "Keep paused") {
+            self.goto(Now);
+        }
+    }
+    pub(super) fn sound(&mut self, c: &Canvas) {
+        // Unified Sound Hub: fluid animated segmented sub-tabs (Equalizer | Adjustment | Device).
+        let tab_y = 60.;
+        let tab_w = 332. / 3.;
+        for (i, label) in ["Equalizer", "Adjustment", "Device"].into_iter().enumerate() {
+            let x = 14. + tab_w * i as f32;
+            let on = self.shell.sound_tab == i;
+            let feel = c.feel(Id::new(("sound-tab", i)), x, tab_y, tab_w, 32., GOLD);
+            if on {
+                let focus = c.p.ctx().animate_value_with_time(
+                    Id::new("sound-tab-x"),
+                    x + tab_w * 0.5,
+                    0.24,
+                );
+                c.ambient_ellipse(
+                    c.at(focus, tab_y + 16.),
+                    tab_w * 0.52 * c.s,
+                    18. * c.s,
+                    GOLD,
+                    0.10,
+                );
+                c.fill(focus - 14., tab_y + 30., 28., 1.8, 0.9, GOLD);
+            } else if feel.glow > 0.01 {
+                c.surface_glow(x, tab_y + 16., tab_w, 32., feel, false, GOLD);
+            }
+            let glow = feel.glow.max(if on { 0.36 } else { 0. });
+            c.weight("SST Medium").glow_text(
+                x + tab_w * 0.5,
+                tab_y + 16.,
+                13.2,
+                if on {
+                    mix(GOLD, WHITE, feel.glow * 0.25)
+                } else {
+                    mix(DIM, GOLD, feel.glow * 0.85)
+                },
+                GOLD,
+                glow,
+                label,
+            );
+            if feel.clicked && !on {
+                self.shell.preset_modal = false;
+                self.shell.preset_detail = None;
+                self.shell.preset_renaming = None;
+                self.open_sound(i);
+            }
+        }
+        c.hairline_h(16., tab_y + 34., 328., 22);
+
+        let t = ((self.time - self.shell.sound_tab_at) / 0.26).clamp(0., 1.) as f32;
+        let u = ease(t);
+        let mut body = c.shift(self.shell.sound_tab_dir * (1. - u) * 14., 0.);
+        body.fade(u);
+        if self.shell.preset_modal && self.shell.sound_tab != 2 {
+            self.saved_presets_sheet(&body, 98.);
+        } else {
+            match self.shell.sound_tab {
+                1 => self.effects_body(&body, 98.),
+                2 => self.headphones_body(&body, 98.),
+                _ => self.sound_equalizer(&body, 98.),
+            }
+        }
+        self.mini(c);
+    }
+    pub(super) fn sound_master_bar(&mut self, c: &Canvas, y: f32) {
+        let direct = !self.opts.equalize;
+        let dir_feel = c.feel(Id::new("sa-direct-pill"), 14., y, 226., 36., GOLD);
+        let dir_t =
+            c.p.ctx()
+                .animate_bool_with_time(Id::new("sa-direct-anim"), direct, 0.22);
+        c.fill(
+            14.,
+            y,
+            226.,
+            36.,
+            18.,
+            mix(rgba(16), Color32::from_rgb(36, 30, 18), dir_t),
+        );
+        c.p.rect_stroke(
+            c.rect(14., y, 226., 36.),
+            18. * c.s,
+            Stroke::new(
+                0.85 * c.s,
+                mix(rgba(34), GOLD, (dir_t * 0.72).max(dir_feel.glow * 0.45)),
+            ),
+            StrokeKind::Inside,
+        );
+        c.weight("SST Medium").glow_label(
+            28.,
+            y + 18.,
+            144.,
+            13.2,
+            mix(WHITE, GOLD, dir_t * 0.85),
+            GOLD,
+            dir_feel.glow.max(dir_t * 0.28),
+            "Direct Source",
+            false,
+        );
+        // Compact integrated switch inside the Direct Source bar
+        c.fill(
+            186.,
+            y + 8.,
+            40.,
+            20.,
+            10.,
+            mix(Color32::from_gray(64), GOLD, dir_t),
+        );
+        c.circle(196. + 20. * dir_t, y + 18., 7.4, WHITE);
+        if dir_feel.clicked {
+            self.use_dsp(!self.opts.equalize);
+        }
+
+        // Saved sound settings button (Walkman preset icon + Presets label)
+        let saved_count = self
+            .shell
+            .saved_presets
+            .iter()
+            .filter(|s| s.is_some())
+            .count();
+        let pre_feel = c.feel(Id::new("sa-presets-btn"), 248., y, 98., 36., GOLD);
+        c.fill(
+            248.,
+            y,
+            98.,
+            36.,
+            18.,
+            mix(rgba(16), rgba(28), pre_feel.hover * 0.6),
+        );
+        c.p.rect_stroke(
+            c.rect(248., y, 98., 36.),
+            18. * c.s,
+            Stroke::new(0.8 * c.s, mix(rgba(34), GOLD, pre_feel.glow * 0.5)),
+            StrokeKind::Inside,
+        );
+        self.icon(
+            c,
+            "ic_se_setting_saved_sound_settings",
+            266.,
+            y + 18.,
+            17.,
+            17.,
+            mix(WHITE, GOLD, pre_feel.glow * 0.65),
+        );
+        let pre_lbl = if saved_count > 0 {
+            format!("Saved ({saved_count})")
+        } else {
+            "Presets".into()
+        };
+        c.weight("SST Medium").glow_label(
+            280.,
+            y + 18.,
+            62.,
+            12.2,
+            mix(WHITE, GOLD, pre_feel.glow * 0.7),
+            GOLD,
+            pre_feel.glow,
+            &pre_lbl,
+            false,
+        );
+        if pre_feel.clicked {
+            self.shell.preset_modal = true;
+            self.shell.preset_detail = None;
+            self.shell.preset_renaming = None;
+            self.scroll = 0.;
+            self.shell.scroll_main.reset();
+        }
+    }
+    fn sound_equalizer(&mut self, c: &Canvas, top_y: f32) {
+        let bottom = c.h - if self.shell.wide { 10. } else { 75. };
+        let h = (bottom - top_y).max(160.);
+        let content_h = if cfg!(windows) { 526. } else { 490. };
+        let max_scroll = (content_h - h).max(0.);
+        self.shell.scroll_main.offset = self.scroll;
+        self.scroll = self.shell.scroll_main.step(
+            c.p.ctx(),
+            c.inside(0., top_y, 360., h) && !self.drag_scroll,
+            c.held && !self.drag_scroll,
+            c.s,
+            max_scroll,
+            self.time,
+        );
+        let mut sc = c.shift(0., top_y - self.scroll);
+        sc.p = c.p.with_clip_rect(Rect::from_min_max(
+            pos2(c.pane.left(), c.at(0., top_y).y),
+            pos2(c.pane.right(), c.at(0., bottom).y),
+        ));
+        sc.clicked &= c.inside(0., top_y, 360., h);
+        let b = &sc;
+
+        let mut y = 8.;
+        self.sound_master_bar(b, y);
+        y += 46.;
+
+        let locked_msg = if !self.opts.equalize {
+            Some("Direct Source is on  ·  Tap here to unlock Equalizer")
+        } else if self.opts.fx.dsd_remastering {
+            Some("DSD Remastering is on  ·  Tap to switch to Equalizer")
+        } else if self.opts.fx.clear_audio_plus {
+            Some("ClearAudio+ is on  ·  Tap to switch to Equalizer")
+        } else {
+            None
+        };
+        if let Some(msg) = locked_msg {
+            let lf = b.feel(Id::new("eq-unlock"), 14., y, 332., 30., GOLD);
+            b.fill(14., y, 332., 30., 12., Color32::from_rgb(28, 24, 15));
+            b.p.rect_stroke(
+                b.rect(14., y, 332., 30.),
+                12. * b.s,
+                Stroke::new(0.75 * b.s, GOLD.gamma_multiply(0.55)),
+                StrokeKind::Inside,
+            );
+            b.glow_text(180., y + 15., 11.4, GOLD, GOLD, lf.glow, msg);
+            if lf.clicked {
+                self.opts.fx.clear_audio_plus = false;
+                self.opts.fx.dsd_remastering = false;
+                self.opts.fx.eq_on = true;
+                self.use_dsp(true);
+            }
+            y += 38.;
+        }
+
+        // Authentic Sony Walkman 8-preset selector grid (Off/Flat, Bright, Excited, Mellow, Relaxed, Vocal, Custom 1, Custom 2)
+        let active_eq = self.opts.equalize
+            && !self.opts.fx.clear_audio_plus
+            && !self.opts.fx.dsd_remastering;
+        for (i, preset) in crate::dsp::EqPreset::ALL.into_iter().enumerate() {
+            let col = i % 4;
+            let row = i / 4;
+            let px = 14. + col as f32 * 84.5;
+            let py = y + row as f32 * 36.;
+            let selected = active_eq && self.shell.eq_preset == preset;
+            let feel = b.feel(Id::new(("eq-preset-grid", i)), px, py, 78.5, 30., GOLD);
+            let a = b
+                .p
+                .ctx()
+                .animate_bool_with_time(Id::new(("eq-preset-on", i)), selected, 0.18);
+            if selected || feel.glow > 0.02 {
+                b.ambient_ellipse(
+                    b.at(px + 39.2, py + 15.),
+                    42. * b.s,
+                    18. * b.s,
+                    GOLD,
+                    0.09 * feel.glow.max(a * 0.7),
+                );
+            }
+            b.fill(
+                px,
+                py,
+                78.5,
+                30.,
+                15.,
+                mix(rgba(22), GOLD, a),
+            );
+            b.weight("SST Medium").glow_text(
+                px + 39.2,
+                py + 15.,
+                11.6,
+                if selected {
+                    Color32::from_rgb(20, 16, 10)
+                } else {
+                    mix(WHITE, GOLD, feel.glow * 0.75)
+                },
+                GOLD,
+                if selected { 0. } else { feel.glow },
+                preset.label(),
+            );
+            if feel.clicked {
+                self.select_eq_preset(preset);
+            }
+        }
+        y += 78.;
+
+        // Framed 10-band Walkman Graphic Equalizer Stage
+        let card_h = 204.;
+        b.fill(12., y, 336., card_h, 18., rgba(12));
+        b.p.rect_stroke(
+            b.rect(12., y, 336., card_h),
+            18. * b.s,
+            Stroke::new(0.8 * b.s, rgba(28)),
+            StrokeKind::Inside,
+        );
+        let stage_top = y + 26.;
+        let stage_h = 120.;
+        let sel_band = self.shell.eq_selected_band.min(9);
+
+        // Selected band subtle golden column highlight (matching Walkman Equalizer.onDraw)
+        let sel_x = 30. + 33.3 * sel_band as f32;
+        b.fill(
+            sel_x - 14.,
+            stage_top - 16.,
+            28.,
+            stage_h + 38.,
+            8.,
+            GOLD.gamma_multiply(if active_eq { 0.10 } else { 0.04 }),
+        );
+
+        // Subtle horizontal dB reference lines (+10, +5, 0, -5, -10)
+        for step in 0..=4 {
+            let gy = stage_top + step as f32 * stage_h * 0.25;
+            b.fill(
+                20.,
+                gy,
+                320.,
+                if step == 2 { 0.9 } else { 0.5 },
+                0.,
+                rgba(if step == 2 { 64 } else { 26 }),
+            );
+        }
+
+        // Smooth golden response curve connecting the 10 band faders
+        let mut pts = Vec::with_capacity(10);
+        for i in 0..10 {
+            let x = 30. + 33.3 * i as f32;
+            let val = self.opts.bands[i];
+            let ky = stage_top + (10. - val) * stage_h / 20.;
+            pts.push(b.at(x, ky));
+        }
+        let curve_col = if active_eq && self.opts.fx.eq_on {
+            GOLD.gamma_multiply(0.55)
+        } else {
+            rgba(72)
+        };
+        for pair in pts.windows(2) {
+            b.p.line_segment([pair[0], pair[1]], Stroke::new(1.8 * b.s, curve_col));
+        }
+
+        for (i, &hz) in HZ.iter().enumerate() {
+            let x = 30. + 33.3 * i as f32;
+            let val = self.opts.bands[i];
+            let is_sel = i == sel_band;
+            let color = if active_eq && self.opts.fx.eq_on {
+                GOLD
+            } else {
+                DIM
+            };
+            b.text(
+                x,
+                stage_top - 11.,
+                9.0,
+                if is_sel { WHITE } else { color },
+                &if val > 0. {
+                    format!("+{val:.0}")
+                } else {
+                    format!("{val:.0}")
+                },
+            );
+            // Vertical track spine
+            b.fill(x - 1.0, stage_top, 2.0, stage_h, 1.0, rgba(34));
+            let y_knob = stage_top + (10. - val) * stage_h / 20.;
+            let y_zero = stage_top + stage_h * 0.5;
+            if active_eq && self.opts.fx.eq_on && val.abs() > 0.05 {
+                let top_bar = y_knob.min(y_zero);
+                let h_bar = (y_knob - y_zero).abs();
+                b.fill(x - 1.4, top_bar, 2.8, h_bar, 1.4, GOLD.gamma_multiply(0.75));
+            }
+            let band_feel = b.feel(
+                Id::new(("eq-band", i)),
+                x - 15.,
+                stage_top - 10.,
+                30.,
+                stage_h + 26.,
+                GOLD,
+            );
+            if band_feel.glow > 0.02 || is_sel {
+                b.ambient_glow(
+                    b.at(x, y_knob),
+                    17. * b.s,
+                    GOLD,
+                    0.18 * band_feel.glow.max(if is_sel && active_eq { 0.45 } else { 0. }),
+                );
+            }
+            b.fill(
+                x - 9.5,
+                y_knob - 2.8,
+                19.,
+                5.6,
+                2.8,
+                mix(color, WHITE, if is_sel { 0.35 } else { band_feel.glow * 0.3 }),
+            );
+            b.glow_text(
+                x,
+                stage_top + stage_h + 15.,
+                9.5,
+                if is_sel {
+                    GOLD
+                } else {
+                    mix(DIM, GOLD, band_feel.glow * 0.75)
+                },
+                GOLD,
+                band_feel.glow * 0.6,
+                &if hz >= 1000 {
+                    format!("{}k", hz / 1000)
+                } else {
+                    hz.to_string()
+                },
+            );
+            if band_feel.clicked {
+                self.shell.eq_selected_band = i;
+            }
+            if b.held && b.inside(x - 15., stage_top - 8., 30., stage_h + 16.) {
+                self.shell.eq_selected_band = i;
+                let new_db = ((10. - (b.pointer.y - stage_top) * 20. / stage_h) * 2.)
+                    .round()
+                    .clamp(-20., 20.)
+                    / 2.;
+                if (val - new_db).abs() > 0.01 {
+                    self.set_eq_band(i, new_db);
+                }
+                self.drag_scroll = true;
+            }
+        }
+        if self.drag_scroll && !b.held {
+            self.drag_scroll = false;
+        }
+
+        // Walkman Precision Fine Tuner Bar (-0.5 dB / Band Readout / +0.5 dB / Flat)
+        let tuner_y = stage_top + stage_h + 29.;
+        let cur_hz = HZ[sel_band];
+        let cur_db = self.opts.bands[sel_band];
+        let hz_txt = if cur_hz >= 1000 {
+            format!("{} kHz", cur_hz / 1000)
+        } else {
+            format!("{cur_hz} Hz")
+        };
+        let db_txt = if cur_db > 0. {
+            format!("+{cur_db:.1} dB")
+        } else {
+            format!("{cur_db:.1} dB")
+        };
+        if self.pill(b, 22., tuner_y, 44., 26., "−") {
+            self.set_eq_band(sel_band, cur_db - 0.5);
+        }
+        b.weight("SST Bold").text(
+            138.,
+            tuner_y + 13.,
+            12.4,
+            if active_eq && self.opts.fx.eq_on {
+                GOLD
+            } else {
+                WHITE
+            },
+            &format!("{hz_txt}   ·   {db_txt}"),
+        );
+        if self.pill(b, 212., tuner_y, 44., 26., "+") {
+            self.set_eq_band(sel_band, cur_db + 0.5);
+        }
+        if self.pill(b, 266., tuner_y, 72., 26., "Flat") {
+            self.flatten_eq();
+        }
+        y += card_h + 14.;
+
+        // Precision Output Toggles & Route Link
+        if self.choice(b, y + 18., "Strict rate matching", self.opts.strict) {
+            self.allow_session = false;
+            self.opts.strict = !self.opts.strict;
+            if !self.opts.strict {
+                self.opts.exclusive = false;
+            } else {
+                self.opts.equalize = false;
+            }
+            self.save();
+            self.route.clear();
+            if self.player.is_some() {
+                self.start();
+            }
+        }
+        y += 40.;
+        if cfg!(windows) {
+            if self.choice(b, y + 18., "WASAPI exclusive", self.opts.exclusive) {
+                if !self.opts.exclusive && !self.can_exclusive() {
+                    self.notice(
+                        "Exclusive mode requires the default device, volume 120 and no IEM limit.",
+                    );
+                } else {
+                    self.allow_session = false;
+                    self.opts.exclusive = !self.opts.exclusive;
+                    if self.opts.exclusive {
+                        self.opts.equalize = false;
+                        self.opts.strict = true;
+                        self.player = None;
+                        self.notice(
+                            "Exclusive output may bypass volume. Lower your amplifier before pressing play.",
+                        );
+                    }
+                    self.save();
+                    self.route.clear();
+                }
+            }
+            y += 40.;
+        }
+        let route_feel = b.feel(Id::new("sound-route"), 15., y + 2., 330., 30., GOLD);
+        b.glow_label(
+            15.,
+            y + 17.,
+            330.,
+            11.8,
+            mix(DIM, GOLD, route_feel.glow * 0.8),
+            GOLD,
+            route_feel.glow,
+            if self.route.is_empty() {
+                "Tap here for source and output details"
+            } else {
+                &self.route
+            },
+            true,
+        );
+        if route_feel.clicked {
+            self.goto(Info);
+        }
+    }
+    pub(super) fn details(&mut self, c: &Canvas) {
+        let target_id = self.shell.info_song.unwrap_or(self.id);
+        let t = self
+            .lib
+            .songs
+            .get(target_id)
+            .unwrap_or_else(|| self.song());
+        let is_current = target_id == self.id;
+        let fields = [
+            ("Track", t.text("title").to_string()),
+            ("Artist", t.text("artist").to_string()),
+            ("Album", t.text("album").to_string()),
+            ("Source", t.label().to_owned()),
+            (
+                "Channels",
+                if t.info["channels"] == 2 {
+                    "Stereo".into()
+                } else {
+                    "Mono".into()
+                },
+            ),
+            (
+                "Render path",
+                if !is_current {
+                    "Play track to inspect output path".into()
+                } else if self.route.is_empty() {
+                    "Start playback to check output".into()
+                } else {
+                    self.route.clone()
+                },
+            ),
+            (
+                "Bluetooth codec",
+                if self.codec.is_empty() {
+                    "Not reported".into()
+                } else {
+                    self.codec.clone()
+                },
+            ),
+            (
+                "File",
+                t.path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ];
+        let height = (c.h - 194.) / fields.len() as f32;
+        for (n, (k, v)) in fields.iter().enumerate() {
+            let y = 65. + n as f32 * height;
+            c.label(22., y + 11., 320., 11.5, DIM, k, false);
+            c.label(22., y + 31., 320., 14., WHITE, v, false);
+            c.hairline_h(22., y + height - 3., 316., 30);
+        }
+        if self.pill(
+            c,
+            21.,
+            c.h - 123.,
+            318.,
+            37.,
+            "Analyze spectrum and bit depth",
+        ) {
+            self.goto(Spectrum)
+        }
+        self.mini(c);
+    }
+    pub(super) fn lyrics_page(&mut self, c: &Canvas) {
+        if !self.shell.wide {
+            let art = self.lib.cover(c.p.ctx(), &self.song().cover.clone()).0;
+            let y = 93.;
+            if !self.moving_cover() {
+                c.art(&art, 48., y, 54., 7.);
+            }
+            if c.hit(15., 63., 65., 60.) {
+                self.goto(Now);
+            }
+            c.weight("SST Bold").label(
+                89.,
+                y - 11.,
+                245.,
+                17.,
+                WHITE,
+                self.song().text("title"),
+                false,
+            );
+            c.weight("SST Medium").label(
+                89.,
+                y + 11.,
+                245.,
+                14.,
+                DIM,
+                self.song().text("artist"),
+                false,
+            );
+        }
+        let top = if self.shell.wide { 72. } else { 136. };
+        let bottom = c.h
+            - if self.shell.wide {
+                18.
+            } else {
+                150. - 122. * ease(self.shell.idle)
+            };
+        let mid = top + (bottom - top) * 0.42;
+        if self.lines.is_empty() {
+            c.text(180., mid - 35., 23., WHITE, "No lyrics yet");
+            c.text(180., mid - 1., 14., DIM, "Open LRC, Enhanced LRC or TTML");
+            if self.pill(c, 113., mid + 30., 134., 37., "Load lyrics") {
+                self.pick();
+            }
+        } else {
+            let at = self.position + self.song().offset;
+            let index = self
+                .lines
+                .partition_point(|l| l.start <= at)
+                .saturating_sub(1);
+            let scale_bits = c.s.to_bits();
+            if self.shell.lyric_cache.song_id != self.id
+                || self.shell.lyric_cache.line_count != self.lines.len()
+                || self.shell.lyric_cache.scale_bits != scale_bits
+            {
+                let mut layouts = Vec::with_capacity(self.lines.len());
+                let mut total = 0.;
+                for l in &self.lines {
+                    let text: String = l.words.iter().map(|w| w.2.as_str()).collect();
+                    let g = c.p.layout(
+                        text,
+                        FontId::new(22.5 * c.s, FontFamily::Name("SST Bold".into())),
+                        WHITE,
+                        313. * c.s,
+                    );
+                    let height = g.size().y / c.s;
+                    layouts.push((total, g, height));
+                    total += height + 20.;
+                }
+                self.shell.lyric_cache = LyricCache {
+                    song_id: self.id,
+                    line_count: self.lines.len(),
+                    scale_bits,
+                    layouts,
+                    total,
+                };
+            }
+            let total = self.shell.lyric_cache.total;
+            let target = self
+                .shell
+                .lyric_cache
+                .layouts
+                .get(index)
+                .map(|(off, _, h)| off + h * 0.5);
+            let in_lyrics = c.inside(0., top, 360., bottom - top);
+            let user_scroll = in_lyrics
+                && c.p.ctx().input(|i| {
+                    i.smooth_scroll_delta.y.abs() > 0.01
+                        || (c.held && i.pointer.delta().y.abs() > 0.01)
+                });
+            if user_scroll {
+                self.manual_until = self.time + 3.2;
+            }
+            if self.time <= self.manual_until || self.shell.scroll_lyric.is_moving() {
+                self.shell.scroll_lyric.offset = self.lyric_scroll;
+                self.lyric_scroll = self.shell.scroll_lyric.step(
+                    c.p.ctx(),
+                    in_lyrics,
+                    c.held,
+                    c.s,
+                    total,
+                    self.time,
+                );
+            } else {
+                self.shell.scroll_lyric.vel = 0.;
+                self.shell.scroll_lyric.target = None;
+                let delta = target.unwrap_or_default().max(mid - top - 22.) - self.lyric_scroll;
+                self.lyric_scroll += delta * (1. - (-9. * c.p.ctx().input(|i| i.stable_dt)).exp());
+                if delta.abs() > 0.4 {
+                    c.p.ctx().request_repaint();
+                }
+            }
+            let area = c.p.with_clip_rect(Rect::from_min_max(
+                pos2(c.at(-24., top).x, c.at(0., top).y),
+                pos2(c.at(384., bottom).x, c.at(0., bottom).y),
+            ));
+            let mut seek = None;
+            for i in 0..self.shell.lyric_cache.layouts.len() {
+                let (offset, ref g, height) = self.shell.lyric_cache.layouts[i];
+                let y = mid + offset - self.lyric_scroll;
+                if y > bottom || y + height < top {
+                    continue;
+                }
+                let g = g.clone();
+                let line = &self.lines[i];
+                let current = i == index && at >= line.start && at < line.end;
+                let fade = ease(
+                    ((bottom - y - height * 0.32).min(y + height * 0.68 - top) / 51.).clamp(0., 1.),
+                );
+                let pos = c.at(22., y);
+                if current && matches!(g.text().trim(), "..." | "…" | "•••") {
+                    let t =
+                        ((at - line.start) / (line.end - line.start).max(0.1)).clamp(0., 1.) as f32;
+                    for k in 0..3 {
+                        let x = 29. + k as f32 * 17.;
+                        let f = ease(t * 3. - k as f32);
+                        let center = c.at(x, y + height / 2.);
+                        c.halo(center, 13. * c.s, GOLD, f * 0.28);
+                        area.circle_filled(
+                            center,
+                            (3. + f) * c.s,
+                            mix(Color32::from_gray(95), GOLD, f),
+                        );
+                    }
+                    if c.hit(15., y, 330., height) {
+                        seek = Some(line.start)
+                    }
+                    continue;
+                }
+                let line_feel = c.feel(
+                    Id::new(("lyric-line", i)),
+                    15.,
+                    y,
+                    330.,
+                    height + 10.,
+                    GOLD,
+                );
+                let base_a = (if current { 119. } else { 79. + 92. * line_feel.glow }) * fade;
+                if line_feel.glow > 0.02 && !current {
+                    let gcol = add_glow(GOLD, 0.06 * line_feel.glow * fade);
+                    if gcol != Color32::TRANSPARENT {
+                        for k in 0..6 {
+                            let off = Vec2::angled(k as f32 * std::f32::consts::TAU / 6.)
+                                * (2.6 * c.s);
+                            area.galley_with_override_text_color(pos + off, g.clone(), gcol);
+                        }
+                    }
+                }
+                area.galley_with_override_text_color(
+                    pos,
+                    g.clone(),
+                    if line_feel.glow > 0.02 && !current {
+                        mix(rgba(base_a as u8), GOLD, line_feel.glow * 0.72)
+                            .gamma_multiply(fade)
+                    } else {
+                        rgba(base_a as u8)
+                    },
+                );
+                if current {
+                    let mut count = 0.;
+                    for (a, b, s) in &line.words {
+                        if at < *a {
+                            break;
+                        }
+                        let t = if line.words.len() == 1 {
+                            1.
+                        } else {
+                            ((at - a) / ((b - a) * 0.91).max(0.01)).clamp(0., 1.)
+                        };
+                        count += s.chars().count() as f64 * t;
+                    }
+                    let at_char =
+                        |n| g.pos_from_cursor(&g.from_ccursor(eframe::egui::text::CCursor::new(n)));
+                    let mut p = at_char(count as usize);
+                    let next = at_char(count as usize + 1);
+                    if next.min.y == p.min.y {
+                        p.max.x += (next.max.x - p.max.x) * count.fract() as f32;
+                    }
+                    if count >= g.text().chars().count() as f64 - 0.001 {
+                        p.max.x = g.size().x + 6. * c.s;
+                        p.max.y = g.size().y + 3. * c.s;
+                    }
+                    let clips = [
+                        Rect::from_min_max(pos, pos + vec2(317. * c.s, p.min.y)),
+                        Rect::from_min_max(
+                            pos + vec2(0., p.min.y),
+                            pos + p.max.to_vec2() + vec2(1., 0.),
+                        ),
+                    ];
+                    // Scatter the *sung* glyphs only (10 tight balanced taps, ~40% faster).
+                    for clip in clips.into_iter().filter(|r| r.is_positive()) {
+                        for (radius, taps, energy) in [(5.6, 6, 4.4), (2.4, 4, 8.2)] {
+                            let glow = Color32::from_rgba_premultiplied(
+                                (energy * fade) as u8,
+                                (energy * 0.59 * fade) as u8,
+                                (energy * 0.13 * fade) as u8,
+                                1,
+                            );
+                            for tap in 0..taps {
+                                let angle = (tap as f32 + 0.19 * radius) * std::f32::consts::TAU
+                                    / taps as f32;
+                                let dist = radius * (0.72 + 0.56 * ((tap * 13) % 23) as f32 / 23.);
+                                let offset = Vec2::angled(angle) * (dist * c.s);
+                                let rect = clip.translate(offset).intersect(area.clip_rect());
+                                if rect.is_positive() {
+                                    area.with_clip_rect(rect).galley_with_override_text_color(
+                                        pos + offset,
+                                        g.clone(),
+                                        glow,
+                                    );
+                                }
+                            }
+                        }
+                        let ink = area.with_clip_rect(clip.intersect(area.clip_rect()));
+                        ink.galley_with_override_text_color(
+                            pos,
+                            g.clone(),
+                            Color32::from_rgba_unmultiplied(255, 215, 134, (fade * 255.) as u8),
+                        );
+                        if line.words.len() > 1 && clip.min.y == pos.y + p.min.y {
+                            // Concentrate a narrow warm highlight at the moving edge.
+                            for (width, strength) in [(18., 55.), (8., 92.), (3., 150.)] {
+                                let mut edge = ink.clip_rect();
+                                edge.min.x = edge.min.x.max(clip.max.x - width * c.s);
+                                if edge.is_positive() {
+                                    ink.with_clip_rect(edge).galley_with_override_text_color(
+                                        pos,
+                                        g.clone(),
+                                        Color32::from_rgba_unmultiplied(
+                                            255,
+                                            249,
+                                            213,
+                                            (strength * fade) as u8,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if c.inside(0., top, 360., bottom - top) && line_feel.clicked {
+                    seek = Some(line.start);
+                }
+            }
+            if let Some(at) = seek {
+                self.jump(at - self.song().offset);
+            }
+        }
+    }
+    pub(super) fn tape(&mut self, c: &Canvas) {
+        // Modern Architectural Sony Walkman Metal Master Cassette Deck (identical to Android Cassette Widget!)
+        let (_, colors) = self.lib.cover(c.p.ctx(), &self.song().cover.clone());
+        let shell_tex = self.icon_tex(c.p.ctx(), "cassette_shell");
+        let reel_tex = self.icon_tex(c.p.ctx(), "cassette_reel");
+
+        // Top navigation bar
+        self.arrow(c);
+        c.weight("SST Bold")
+            .label(57., 29., 150., 18., WHITE, "Cassette deck", false);
+        c.weight("SST Medium").label(
+            200.,
+            29.,
+            142.,
+            11.,
+            GOLD,
+            &self.song().label(),
+            true,
+        );
+
+        let dur = self.song().duration().max(0.001);
+        let frac = (self.position / dur).clamp(0.0, 1.0) as f32;
+
+        // 1:1 Remastered Sony Metal Master 46 Ceramic Composite cassette (1155 x 720)
+        let cw = 336.;
+        let ch = cw * (720. / 1155.); // 209.45 dp
+        let cx = 180.;
+        let cy = (c.h * 0.36).clamp(168., 240.);
+
+        // Subtle studio ambient bloom behind the ceramic cassette shell
+        c.ambient_ellipse(
+            c.at(cx, cy),
+            cw * 0.62 * c.s,
+            ch * 0.72 * c.s,
+            mix(colors[0], GOLD, 0.48),
+            0.16,
+        );
+        // Grounded soft drop shadow beneath the cassette shell
+        for (ext, a) in [(8.0f32, 26u8), (4.0, 44)] {
+            c.fill(
+                cx - cw * 0.5 - ext * 0.4,
+                cy - ch * 0.5 + ext * 0.7,
+                cw + ext * 0.8,
+                ch + ext * 0.4,
+                12.,
+                Color32::from_black_alpha(a),
+            );
+        }
+
+        // 1. Render 1:1 remastered Sony Metal Master 46 ceramic shell
+        c.sprite(&shell_tex, cx, cy, cw, ch, WHITE);
+
+        // 2. Render 1:1 spinning 3-spoke Walkman reels cleanly inside the recessed wells
+        let left_x = cx - cw * 0.5 + cw * (380. / 1155.);
+        let right_x = cx - cw * 0.5 + cw * (775. / 1155.);
+        let reel_y = cy - ch * 0.5 + ch * (330. / 720.);
+        let reel_diam = cw * (145. / 1155.);
+
+        // Smooth rotational physics (smaller spool spins proportionally faster like real Walkman mechanics!)
+        let base_ang = (self.position as f32) * 2.25;
+        let left_ang = -base_ang * (1.0 + 0.28 * frac);
+        let right_ang = -base_ang * (1.28 - 0.28 * frac);
+        let half = (reel_diam * 0.5) * c.s;
+        for (rx, ang) in [(left_x, left_ang), (right_x, right_ang)] {
+            let center = c.at(rx, reel_y);
+            let (sa, ca) = ang.sin_cos();
+            let mut quad = epaint::Mesh::with_texture(reel_tex.id());
+            for (lx, ly, u, v) in [
+                (-half, -half, 0., 0.),
+                (half, -half, 1., 0.),
+                (half, half, 1., 1.),
+                (-half, half, 0., 1.),
+            ] {
+                quad.vertices.push(epaint::Vertex {
+                    pos: center + vec2(lx * ca - ly * sa, lx * sa + ly * ca),
+                    uv: pos2(u, v),
+                    color: WHITE,
+                });
+            }
+            quad.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            c.p.add(quad);
+        }
+
+        // Clicking directly on the cassette shell toggles Play/Pause with visual pulse!
+        if c.hit(cx - cw * 0.5, cy - ch * 0.5, cw, ch) {
+            self.toggle();
+        }
+
+        // 3. Track Title, Artist & Album metadata cleanly beneath the deck
+        let meta_y = cy + ch * 0.5 + 32.;
+        c.weight("SST Bold").label(
+            24.,
+            meta_y,
+            312.,
+            18.,
+            WHITE,
+            self.song().text("title"),
+            true,
+        );
+        c.weight("SST Medium").label(
+            24.,
+            meta_y + 23.,
+            312.,
+            13.5,
+            rgba(196),
+            self.song().text("artist"),
+            true,
+        );
+        c.label(
+            24.,
+            meta_y + 42.,
+            312.,
+            11.8,
+            DIM,
+            self.song().text("album"),
+            true,
+        );
+
+        // 4. Full Walkman scrub bar & transport controls anchored cleanly at bottom
+        self.transport(c, self.showing_playback());
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let bench_t0 = std::env::var_os("WM_BENCH").map(|_| std::time::Instant::now());
+        self.time = ctx.input(|i| i.time);
+        self.lib.pump_covers(ctx);
+        self.pump_fonts(ctx);
+        if !self.shell.update_auto_checked && std::env::var_os("WM_PREVIEW").is_none() {
+            self.check_for_updates(false);
+        }
+        if self.launch_intro(ctx, ctx.screen_rect()) {
+            self.consume_tap_wave(ctx);
+            self.click_wave(ctx);
+            if let Some(t0) = bench_t0 {
+                self.shell.bench.push(t0.elapsed().as_secs_f32() * 1000.);
+            }
+            return;
+        }
+        // Fixed-clock, silent UI capture for reproducible animation reviews.
+        if self.motion_preview {
+            let frame = self.test_frame.saturating_sub(4);
+            self.time = frame as f64 / 30.;
+            ctx.input_mut(|i| {
+                i.time = self.time;
+                i.stable_dt = 1. / 30.;
+            });
+            self.position = (self.time - 0.5).clamp(0., 4.1);
+            if std::env::var("WM_PREVIEW").as_deref() == Ok("wide-startup") {
+                if frame == 72 {
+                    self.finish_setup()
+                }
+            } else {
+                match frame {
+                    15 | 138 => {
+                        self.pulse = self.time;
+                        self.add_wave(ctx.screen_rect().lerp_inside(vec2(0.5, 0.913)));
+                    }
+                    47 => self.goto(Lyrics),
+                    111 => self.back(),
+                    162 => self.step("next"),
+                    198 => self.goto(Volume),
+                    238 => self.back(),
+                    264 => self.back(),
+                    304 => self.back(),
+                    _ => {}
+                }
+            }
+        }
+        self.tick();
+        let paths: Vec<_> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !paths.is_empty() {
+            let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+            for root in dirs {
+                self.add_music_folder(root);
+            }
+            if !files.is_empty() {
+                self.import(files)
+            }
+        }
+        let r = ctx.screen_rect();
+        self.navigation(ctx);
+        let c = self.desktop(ctx, r);
+        if std::env::var("WM_PREVIEW").as_deref() == Ok("intro") {
+            let time = self.time;
+            self.time = 2.75;
+            self.shell.intro = Some(Intro {
+                black_wait: 1.20,
+                elapsed: 2.75,
+                reveal_elapsed: None,
+                ready: true,
+                settled: 4,
+            });
+            self.launch_intro(ctx, r);
+            self.shell.intro = None;
+            self.time = time;
+        }
+        let (h, scale, p) = (c.h, c.s, c.p.clone());
+        if self.time < self.until {
+            let g = p.layout(
+                self.message.clone(),
+                FontId::proportional(14. * scale),
+                WHITE,
+                294. * scale,
+            );
+            let yy = h - 178. - g.size().y / scale;
+            c.fill(
+                16.,
+                yy,
+                328.,
+                g.size().y / scale + 20.,
+                14.,
+                Color32::from_black_alpha(228),
+            );
+            p.galley(c.at(30., yy + 10.), g, WHITE);
+            ctx.request_repaint_after(Duration::from_secs_f64(self.until - self.time));
+        }
+        if let Some(t0) = bench_t0 {
+            self.shell.bench.push(t0.elapsed().as_secs_f32() * 1000.);
+        }
+        if std::env::var_os("WM_PREVIEW").is_some() {
+            if ctx.input(|i| i.viewport().minimized == Some(true)) || !r.is_positive() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            self.test_frame += 1;
+            if self.test_frame == 5 || (self.motion_preview && self.test_frame > 5) {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            }
+            ctx.request_repaint_after(Duration::from_millis(120));
+            let captured = ctx.input(|i| {
+                for event in &i.events {
+                    if let Event::Screenshot { image, .. } = event {
+                        let pixels: Vec<_> = image
+                            .pixels
+                            .iter()
+                            .flat_map(|color| color.to_array())
+                            .collect();
+                        if self.motion_preview {
+                            // Keep PNG compression off the UI thread during sequences.
+                            use std::io::Write;
+                            let capture = || -> std::io::Result<()> {
+                                let dir = std::path::Path::new(
+                                    if std::env::var("WM_PREVIEW").as_deref() == Ok("wide-startup")
+                                    {
+                                        "test-results/startup"
+                                    } else {
+                                        "test-results/motion"
+                                    },
+                                );
+                                let path = dir.join("frames.rgba");
+                                if self.capturing {
+                                    std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(path)?
+                                        .write_all(&pixels)
+                                } else {
+                                    std::fs::create_dir_all(dir)?;
+                                    std::fs::write(
+                                        dir.join("size.txt"),
+                                        format!("{}x{}", image.width(), image.height()),
+                                    )?;
+                                    std::fs::write(path, &pixels)
+                                }
+                            };
+                            if let Err(e) = capture() {
+                                eprintln!("Preview capture failed: {e}");
+                                self.test_frame = 350;
+                            }
+                            self.capturing = true;
+                            return true;
+                        }
+                        let path = format!(
+                            "test-results/native-{}.png",
+                            std::env::var("WM_PREVIEW").unwrap()
+                        );
+                        let _ = image::save_buffer(
+                            path,
+                            &pixels,
+                            image.width() as u32,
+                            image.height() as u32,
+                            image::ColorType::Rgba8,
+                        );
+                        return true;
+                    }
+                }
+                false
+            });
+            if captured
+                && (!self.motion_preview
+                    || self.test_frame
+                        >= if std::env::var("WM_PREVIEW").as_deref() == Ok("wide-startup") {
+                            302
+                        } else {
+                            350
+                        })
+            {
+                if !self.shell.bench.is_empty() {
+                    let mut samples = self.shell.bench.clone();
+                    samples.sort_by(f32::total_cmp);
+                    let n = samples.len();
+                    let p50 = samples[n / 2];
+                    let p95 = samples[(n * 95 / 100).min(n - 1)];
+                    let max = samples[n - 1];
+                    let avg = samples.iter().sum::<f32>() / n as f32;
+                    let _ = std::fs::write(
+                        format!(
+                            "test-results/bench-{}.txt",
+                            std::env::var("WM_PREVIEW").unwrap_or_default()
+                        ),
+                        format!("frames={n} avg={avg:.2}ms p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms\n"),
+                    );
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
+    }
+    #[cfg(target_os = "ios")]
+    fn on_exit(&mut self) {
+        self.save();
+    }
+}

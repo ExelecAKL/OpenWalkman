@@ -1,0 +1,1789 @@
+use super::{
+    draw::*,
+    library::{Library, Song},
+    lyrics::Line,
+    playback::{Options, Player, HZ},
+};
+use eframe::egui::*;
+use serde_json::{json, Value};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+use wm_player::queue::Queue as PlayOrder;
+#[path = "views.rs"]
+mod views;
+include!("shell.rs");
+include!("browse.rs");
+include!("home.rs");
+include!("panels.rs");
+include!("control.rs");
+include!("pulse.rs");
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Page {
+    Now,
+    Home,
+    Welcome,
+    Volume,
+    Devices,
+    Headphones,
+    Settings,
+    Effects,
+    Folder,
+    Spectrum,
+    Albums,
+    Artists,
+    Genres,
+    Playlists,
+    Transfers,
+    Directories,
+    Collection,
+    Disc,
+    Library,
+    Queue,
+    Favorites,
+    Sound,
+    Lyrics,
+    Info,
+    Menu,
+    Tape,
+    HiRes,
+    Output,
+}
+use Page::*;
+
+pub struct App {
+    lib: Library,
+    queue: PlayOrder,
+    q: Value,
+    id: usize,
+    opts: Options,
+    allow_session: bool,
+    player: Option<Player>,
+    position: f64,
+    route: String,
+    codec: String,
+    lines: Vec<Line>,
+    icons: HashMap<String, TextureHandle>,
+    page: Page,
+    from_page: Page,
+    shell: Shell,
+    scroll: f32,
+
+    time: f64,
+    change: f64,
+    navigated: f64,
+    prev: usize,
+    dir: f32,
+    pulse: f64,
+    message: String,
+    until: f64,
+    down: Option<Pos2>,
+    seek: Option<f64>,
+    drag_scroll: bool,
+    test_frame: usize,
+    motion_preview: bool,
+    capturing: bool,
+    lyric_scroll: f32,
+    manual_until: f64,
+}
+/// Zero-panic SFNT / TrueType Collection (TTC/OTC) header check so probing OS fonts
+/// can never panic inside `epaint`/`ab_glyph` on exotic Android OEM ROMs.
+fn valid_sfnt_face(bytes: &[u8], index: u32) -> bool {
+    let valid_tag = |tag: &[u8]| {
+        matches!(
+            tag,
+            [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"typ1"
+        )
+    };
+    if bytes.len() < 12 {
+        return false;
+    }
+    if &bytes[0..4] == b"ttcf" {
+        let num = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if index >= num {
+            return false;
+        }
+        let off_pos = 12 + (index as usize) * 4;
+        if off_pos + 4 > bytes.len() {
+            return false;
+        }
+        let face_off = u32::from_be_bytes([
+            bytes[off_pos],
+            bytes[off_pos + 1],
+            bytes[off_pos + 2],
+            bytes[off_pos + 3],
+        ]) as usize;
+        face_off + 4 <= bytes.len() && valid_tag(&bytes[face_off..face_off + 4])
+    } else {
+        index == 0 && valid_tag(&bytes[0..4])
+    }
+}
+
+fn build_fonts(include_system_fallbacks: bool) -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "Roboto".into(),
+        FontData::from_static(include_bytes!("../assets/Roboto.ttf")).into(),
+    );
+    fonts
+        .families
+        .get_mut(&FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "Roboto".into());
+
+    if include_system_fallbacks {
+        // Platform fallback chains: Japanese (Nihongo) first, then Korean/Chinese & global scripts.
+        let candidates: &[(&str, &str, u32)] = if cfg!(target_os = "android") {
+            &[
+                ("CJK-JP", "/system/fonts/NotoSansCJK-Regular.ttc", 0),
+                ("CJK-JP-OTF", "/system/fonts/NotoSansJP-Regular.otf", 0),
+                ("CJK-JP-ALT", "/system/fonts/NotoSansCJKjp-Regular.otf", 0),
+                ("CJK-KR", "/system/fonts/NotoSansKR-Regular.otf", 0),
+                ("CJK-SC", "/system/fonts/NotoSansSC-Regular.otf", 0),
+                ("CJK-FB", "/system/fonts/DroidSansFallback.ttf", 0),
+                ("Arabic", "/system/fonts/NotoSansArabic-Regular.ttf", 0),
+                ("Thai", "/system/fonts/NotoSansThai-Regular.ttf", 0),
+                ("Deva", "/system/fonts/NotoSansDevanagari-Regular.ttf", 0),
+                ("Hebrew", "/system/fonts/NotoSansHebrew-Regular.ttf", 0),
+                ("Sym1", "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf", 0),
+                ("Sym2", "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf", 0),
+            ]
+        } else if cfg!(windows) {
+            &[
+                ("CJK-JP", "C:/Windows/Fonts/meiryo.ttc", 0),
+                ("CJK-JP-YU", "C:/Windows/Fonts/YuGothR.ttc", 0),
+                ("CJK-KR", "C:/Windows/Fonts/malgun.ttf", 0),
+                ("CJK-SC", "C:/Windows/Fonts/msyh.ttc", 0),
+                ("Sym", "C:/Windows/Fonts/seguisym.ttf", 0),
+            ]
+        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+            &[
+                ("CJK-JP", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0),
+                ("CJK-JP-2", "/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+            ]
+        } else {
+            &[
+                ("CJK-JP", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+                ("CJK-JP-2", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+                ("CJK-JP-3", "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.otf", 0),
+                ("Sym", "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", 0),
+            ]
+        };
+
+        let mut loaded_cjk_ttc = false;
+        let prop = fonts.families.get_mut(&FontFamily::Proportional).unwrap();
+        for &(key, path, idx) in candidates {
+            if loaded_cjk_ttc && key.starts_with("CJK-") {
+                continue;
+            }
+            if let Ok(data) = std::fs::read(path) {
+                if valid_sfnt_face(&data, idx) {
+                    let mut fd = FontData::from_owned(data);
+                    fd.index = idx;
+                    fonts.font_data.insert(key.into(), fd.into());
+                    prop.push(key.into());
+                    if key == "CJK-JP" && path.ends_with("NotoSansCJK-Regular.ttc") {
+                        loaded_cjk_ttc = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Embed Sony SST weights statically so Android/iOS/desktop never miss primary typography;
+    // every weight inherits the full Proportional + CJK/Nihongo/Unicode fallback chain.
+    for (name, bytes) in [
+        ("SST", include_bytes!("../assets/fonts/SSTRg.TTF").as_slice()),
+        ("SST Light", include_bytes!("../assets/fonts/SSTLight.TTF").as_slice()),
+        ("SST Medium", include_bytes!("../assets/fonts/SSTMedium.TTF").as_slice()),
+        ("SST Bold", include_bytes!("../assets/fonts/SSTBold.TTF").as_slice()),
+    ] {
+        let mut family = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .font_data
+            .insert(name.into(), FontData::from_static(bytes).into());
+        family.insert(0, name.into());
+        let key = if name == "SST" {
+            FontFamily::Proportional
+        } else {
+            FontFamily::Name(name.into())
+        };
+        fonts.families.insert(key, family);
+    }
+    fonts
+}
+
+impl App {
+    pub fn new(ctx: &Context, assets: PathBuf, folder: PathBuf) -> Self {
+        let preview_mode = std::env::var_os("WM_PREVIEW").is_some();
+        // Preview/screenshot runs load system CJK synchronously; interactive runs load asynchronously
+        // during the 1.2s black startup beat so cold start has zero UI thread I/O stall.
+        ctx.set_fonts(build_fonts(preview_mode));
+        let font_rx = if preview_mode {
+            None
+        } else {
+            Some(job(|| build_fonts(true)))
+        };
+        let folder = if std::env::var_os("WM_PREVIEW").is_some() {
+            std::env::temp_dir().join("wm-render-check")
+        } else {
+            folder
+        };
+        let lib = Library::load(assets, folder);
+        let mut queue = PlayOrder::default();
+        let mut opts = Options {
+            strict: lib.settings["strict"] != false,
+            equalize: lib.settings["eq"] == true,
+            ..Default::default()
+        };
+        if let Some(v) = lib.settings["bands"].as_array() {
+            for (n, level) in opts.bands.iter_mut().zip(v) {
+                *n = level.as_f64().unwrap_or_default() as f32;
+            }
+        }
+        let id = lib.settings["id"].as_u64().unwrap_or(0) as usize;
+        let id = if id < lib.songs.len() { id } else { 0 };
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        let q=queue.update(&json!({"op":"restore","items":(0..lib.songs.len()).collect::<Vec<_>>(),"id":id,"seed":seed,"repeat":lib.settings["repeat"],"shuffled":false}));
+        let lines = lib.songs.get(id).map(Song::lyrics).unwrap_or_default();
+        let mut shell = Shell::new(ctx, &lib, &mut opts);
+        shell.font_rx = font_rx;
+        let initial = if shell.ready { Home } else { Welcome };
+        let mut app = Self {
+            lib,
+            queue,
+            opts,
+            allow_session: false,
+            q,
+            id,
+            player: None,
+            position: 0.,
+            route: String::new(),
+            codec: String::new(),
+            lines,
+            icons: HashMap::new(),
+            page: initial,
+            from_page: initial,
+            shell,
+            scroll: 0.,
+
+            time: 0.,
+            change: -2.,
+            navigated: -2.,
+            prev: id,
+            dir: 1.,
+            pulse: -1.,
+            message: String::new(),
+            until: -1.,
+            down: None,
+            seek: None,
+            drag_scroll: false,
+            test_frame: 0,
+            motion_preview: matches!(
+                std::env::var("WM_PREVIEW").as_deref(),
+                Ok("motion" | "wide-startup")
+            ),
+            capturing: false,
+            lyric_scroll: 0.,
+            manual_until: 0.,
+        };
+        if let Ok(target) = std::env::var("WM_PREVIEW") {
+            match target.as_str() {
+                "control" | "wide-control" | "xm-demo" => app.shell.sound_tab = 2,
+                "fx" | "fx-bottom" | "fx-direct" | "fx-presets" => app.shell.sound_tab = 1,
+                _ => {}
+            }
+            match target.as_str() {
+                "sound" => {
+                    app.opts.equalize = true;
+                    app.opts.strict = false;
+                    app.opts.fx.eq_on = true;
+                    app.shell.eq_preset = crate::dsp::EqPreset::Bright;
+                    app.opts.bands = crate::dsp::EqPreset::Bright.factory_bands().unwrap();
+                    app.shell.eq_selected_band = 6;
+                }
+                "fx" | "fx-bottom" => {
+                    app.opts.equalize = true;
+                    app.opts.strict = false;
+                    app.opts.fx.eq_on = true;
+                    app.opts.fx.dsee_ultimate = true;
+                    app.opts.fx.dc_phase_on = true;
+                    app.opts.fx.dc_phase_type = crate::dsp::DcPhaseType::BStandard;
+                    app.opts.fx.vinyl_on = true;
+                    app.opts.fx.vinyl_mode = crate::dsp::VinylMode::Standard;
+                    if target == "fx-bottom" {
+                        app.scroll = 640.;
+                        app.shell.scroll_main.offset = 640.;
+                    }
+                }
+                "fx-direct" => {
+                    app.opts.equalize = false;
+                }
+                "fx-presets" => {
+                    app.opts.equalize = true;
+                    app.opts.strict = false;
+                    app.opts.fx.dsee_ultimate = true;
+                    app.shell.preset_modal = true;
+                    app.shell.saved_presets[0] = Some(SavedSoundSetting {
+                        name: "Late Night Warmth".into(),
+                        eq_on: true,
+                        eq_preset: crate::dsp::EqPreset::Relaxed.index(),
+                        bands: crate::dsp::EqPreset::Relaxed.factory_bands().unwrap(),
+                        dsee_ultimate: true,
+                        dc_phase_on: true,
+                        dc_phase_type: crate::dsp::DcPhaseType::ALow.index(),
+                        normalize: false,
+                        vinyl_on: true,
+                        vinyl_mode: crate::dsp::VinylMode::Standard.index(),
+                    });
+                    app.shell.saved_presets[1] = Some(SavedSoundSetting {
+                        name: "IEM Studio Reference".into(),
+                        eq_on: true,
+                        eq_preset: crate::dsp::EqPreset::Vocal.index(),
+                        bands: crate::dsp::EqPreset::Vocal.factory_bands().unwrap(),
+                        dsee_ultimate: true,
+                        dc_phase_on: true,
+                        dc_phase_type: crate::dsp::DcPhaseType::BStandard.index(),
+                        normalize: true,
+                        vinyl_on: false,
+                        vinyl_mode: 0,
+                    });
+                }
+                "song-menu" => {
+                    if !app.lib.songs.is_empty() {
+                        app.shell.song_menu = Some((0, None));
+                        app.shell.modal_t = 1.0;
+                    }
+                }
+                "update-modal" | "update-pulse" => {
+                    let info = crate::updater::ReleaseInfo {
+                        tag: "v1.1.0".into(),
+                        notes: "Modern architectural SVG cassette deck, album-adaptive widgets, and faster gapless DSP handoff.".into(),
+                        asset_name: if cfg!(target_os = "android") {
+                            "Walkman-Android-arm64.apk".into()
+                        } else {
+                            "Walkman-Setup.exe".into()
+                        },
+                        download_url: "https://github.com/ExelecAKL/OpenWalkman/releases/latest".into(),
+                        asset_size: 16_800_000,
+                    };
+                    app.shell.update_info = Some(info.clone());
+                    app.shell.update_status = if target == "update-pulse" {
+                        app.shell.update_pulse_t = 0.72;
+                        crate::updater::UpdateState::Downloading {
+                            downloaded: 10_400_000,
+                            total: 16_800_000,
+                        }
+                    } else {
+                        crate::updater::UpdateState::Available(info)
+                    };
+                    app.shell.update_modal = true;
+                    app.shell.modal_t = 1.0;
+                }
+                "tape" => {
+                    app.position = 58.0;
+                }
+                "settings-bottom" => {
+                    app.scroll = 640.;
+                }
+                "now-peek" => {
+                    app.shell.album_drag_x = -96.;
+                    app.shell.album_swipe_lock = true;
+                }
+                _ => {}
+            }
+            app.page = match target.as_str() {
+                "lyrics" => Lyrics,
+                "settings" | "settings-bottom" => Settings,
+                "wide-control" => Sound,
+                "idle" | "now-peek" => Now,
+                "wide-settings" => Settings,
+                "sound" => Sound,
+                "queue" => Queue,
+                "tape" => Tape,
+                "home" | "wide-home" | "tablet" | "update-modal" | "update-pulse" => Home,
+                "welcome" | "wide-welcome" | "wide-startup" => Welcome,
+                "wide-library" | "library" | "song-menu" => Library,
+                "wide-lyrics" => Lyrics,
+                "control" | "xm-demo" => Sound,
+                "genres" => Genres,
+                "lists" | "playlists" => Playlists,
+                "folders" => Directories,
+                "transfers" => Transfers,
+                "volume" => Volume,
+                "fx" | "fx-bottom" | "fx-direct" | "fx-presets" => Sound,
+                "devices" => Devices,
+                "spectrum" => Spectrum,
+                "disc" => Disc,
+                "album" => Albums,
+                "timing" => Menu,
+                "details" => Info,
+                "output" => Output,
+                _ => Now,
+            };
+        }
+        if std::env::var_os("WM_PREVIEW").is_none() {
+            app.scan(false);
+        } else {
+            app.shell.ready = true;
+            app.shell.menu = Lyrics;
+            app.entered();
+        }
+        let args: Vec<_> = std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if !args.is_empty() {
+            app.import(args);
+        }
+        app
+    }
+    fn save(&mut self) {
+        if std::env::var_os("WM_PREVIEW").is_some() {
+            return;
+        }
+        self.lib.settings = json!({"id":self.id,"eq":self.opts.equalize,"strict":self.opts.strict || self.allow_session,"bands":self.opts.bands,"repeat":self.q["repeat"]});
+        self.lib.settings["lists"] = json!(self.shell.lists);
+        self.lib.settings["crossfade"] = self.shell.fade_secs.into();
+        self.lib.settings["setup"] = self.shell.ready.into();
+        self.lib.settings["catalog"] = json!(self.shell.catalog);
+        self.lib.settings["folders"] = json!(self.shell.folders);
+        self.lib.settings["folder"] = Value::Null;
+        self.lib.settings["volume"] = self.volume().into();
+        self.lib.settings["ceiling"] = self.shell.ceiling.into();
+        self.lib.settings["device"] = self.opts.device.clone().into();
+        let legacy_phase = if self.opts.fx.dc_phase_on {
+            match self.opts.fx.dc_phase_type {
+                crate::dsp::DcPhaseType::ALow | crate::dsp::DcPhaseType::BLow => 1usize,
+                crate::dsp::DcPhaseType::AStandard | crate::dsp::DcPhaseType::BStandard => 2,
+                crate::dsp::DcPhaseType::AHigh | crate::dsp::DcPhaseType::BHigh => 3,
+            }
+        } else {
+            0
+        };
+        let legacy_vinyl = if self.opts.fx.vinyl_on {
+            self.opts.fx.vinyl_mode.index() + 1
+        } else {
+            0
+        };
+        self.lib.settings["fx"] = json!([
+            legacy_phase,
+            legacy_vinyl,
+            self.opts.fx.normalize,
+            self.opts.fx.listening
+        ]);
+        let presets_json: Vec<Value> = self
+            .shell
+            .saved_presets
+            .iter()
+            .map(|p| match p {
+                Some(s) => s.to_json(),
+                None => Value::Null,
+            })
+            .collect();
+        self.lib.settings["sound_adjustment"] = json!({
+            "eq_on": self.opts.fx.eq_on,
+            "eq_preset": self.shell.eq_preset.index(),
+            "custom1": self.shell.eq_custom1,
+            "custom2": self.shell.eq_custom2,
+            "dsee_ultimate": self.opts.fx.dsee_ultimate,
+            "dc_phase_on": self.opts.fx.dc_phase_on,
+            "dc_phase_type": self.opts.fx.dc_phase_type.index(),
+            "normalize": self.opts.fx.normalize,
+            "vinyl_on": self.opts.fx.vinyl_on,
+            "vinyl_mode": self.opts.fx.vinyl_mode.index(),
+            "clear_audio_plus": self.opts.fx.clear_audio_plus,
+            "dsd_remastering": self.opts.fx.dsd_remastering,
+            "listening": self.opts.fx.listening,
+            "saved_presets": presets_json,
+        });
+        self.lib.save();
+    }
+    fn empty_song() -> &'static Song {
+        static EMPTY: std::sync::OnceLock<Song> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(Song::placeholder)
+    }
+    fn song(&self) -> &Song {
+        match self.lib.songs.get(self.id) {
+            Some(song) => song,
+            None => Self::empty_song(),
+        }
+    }
+    fn notice(&mut self, text: impl Into<String>) {
+        self.message = text.into();
+        self.until = self.time + 3.5;
+    }
+    fn goto(&mut self, page: Page) {
+        if page == Headphones {
+            self.open_sound(2);
+            return;
+        }
+        if page == Effects {
+            self.open_sound(1);
+            return;
+        }
+        if page != Info {
+            self.shell.info_song = None;
+        }
+        if page == self.page || (page == Disc && !PC) {
+            return;
+        }
+        if page == Menu {
+            self.shell.menu = self.page;
+        }
+        let tabs = |p| matches!(p, Library | Albums | Artists | Favorites | HiRes);
+        if page == Home {
+            self.shell.history.clear()
+        } else if self.shell.history.last() == Some(&page) {
+            self.back();
+            return;
+        } else if !matches!(self.page, Welcome | Menu | Output) && !(tabs(page) && tabs(self.page))
+        {
+            self.shell.history.push(self.page);
+            if self.shell.history.len() > 24 {
+                self.shell.history.remove(0);
+            }
+        }
+        self.change_page(page, false);
+    }
+    fn icon_tex(&mut self, ctx: &Context, name: &str) -> TextureHandle {
+        self.icons
+            .entry(name.into())
+            .or_insert_with(|| {
+                let bytes = std::fs::read(self.lib.root.join("ui").join(format!("{name}.png")))
+                    .unwrap_or_default();
+                let mut im = image::load_from_memory(&bytes)
+                    .unwrap_or_default()
+                    .into_rgba8();
+                // Use Sony's monochrome silhouettes as template icons on the dark surface.
+                if name == "a_asc_location_type_icon_home"
+                    || name.starts_with("a_sca_shortcut_")
+                    || name.starts_with("a_sca_eq_preset_")
+                    || name == "party_mode_toolbar_arrow_back"
+                {
+                    for pixel in im.pixels_mut() {
+                        pixel.0[..3].fill(255);
+                    }
+                }
+                ctx.load_texture(
+                    name,
+                    ColorImage::from_rgba_unmultiplied(
+                        [im.width() as usize, im.height() as usize],
+                        &im,
+                    ),
+                    Default::default(),
+                )
+            })
+            .clone()
+    }
+    fn icon(&mut self, c: &Canvas, name: &str, x: f32, y: f32, w: f32, h: f32, col: Color32) {
+        let tex = self.icon_tex(c.p.ctx(), name);
+        c.sprite(&tex, x, y, w, h, col);
+    }
+    fn glow_icon(
+        &mut self,
+        c: &Canvas,
+        name: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        col: Color32,
+        glow_col: Color32,
+        glow: f32,
+    ) {
+        let tex = self.icon_tex(c.p.ctx(), name);
+        c.glow_sprite(&tex, x, y, w, h, col, glow_col, glow);
+    }
+    fn play_glyph(&mut self, c: &Canvas, x: f32, y: f32, t: f32, k: f32) {
+        let p = ease(t) * 18.;
+        let frame = p.floor() as usize + 1;
+        let mut center = c.clone();
+        center.p =
+            c.p.with_clip_rect(c.rect(x - 19. * k, y - 15. * k, 38. * k, 30. * k));
+        for (idx, alpha) in [(frame, 1. - p.fract()), (frame + 1, p.fract())] {
+            if alpha > 0. {
+                self.icon(
+                    &center,
+                    &format!("btn_audio_play_pause_normal_{idx:02}"),
+                    x,
+                    y,
+                    70. * k,
+                    70. * k,
+                    Color32::from_black_alpha((237. * alpha.sqrt()) as u8),
+                );
+            }
+        }
+    }
+    fn sync_bg_deck(&self) {
+        if let Ok(mut deck) = self.shell.bg_deck.lock() {
+            let order: Vec<usize> = self.q["order"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect();
+            deck.index = self.q["index"].as_u64().unwrap_or(0) as usize;
+            deck.repeat = self.q["repeat"].as_u64().unwrap_or(0) as u8;
+            deck.live_id = None;
+            deck.live_index = None;
+            deck.tracks.clear();
+            for &tid in &order {
+                if let Some(s) = self.lib.songs.get(tid) {
+                    deck.tracks.insert(
+                        tid,
+                        BgTrackInfo {
+                            id: tid,
+                            path: s.path.clone(),
+                            bits: s.bits(),
+                            title: s.text("title").to_owned(),
+                            artist: s.text("artist").to_owned(),
+                            album: s.text("album").to_owned(),
+                            format: s.label().to_owned(),
+                            duration: s.duration(),
+                            cover_path: s.cover.clone(),
+                        },
+                    );
+                }
+            }
+            deck.order = order;
+        }
+    }
+    fn sync_os_media(&mut self, force: bool) {
+        if std::env::var_os("WM_PREVIEW").is_some() {
+            return;
+        }
+        let playing = self.player.is_some();
+        let key = (self.id, playing, self.lib.songs.len());
+        if !force && self.shell.media_sync_key == key {
+            return;
+        }
+        self.shell.media_sync_key = key;
+        if self.lib.songs.is_empty() {
+            return;
+        }
+        let s = self.song();
+        let title = s.text("title").to_owned();
+        let artist = s.text("artist").to_owned();
+        let album = s.text("album").to_owned();
+        let _format = s.label().to_owned();
+        let dur = s.duration();
+        let pos = self.position;
+        let art_bytes = (!s.cover.as_os_str().is_empty())
+            .then(|| std::fs::read(&s.cover).ok())
+            .flatten();
+        #[cfg(windows)]
+        if let Some(bridge) = &self.shell.win_media {
+            bridge.update(crate::win_media::MediaMeta {
+                title: title.clone(),
+                artist: artist.clone(),
+                album: album.clone(),
+                playing,
+                position_s: pos,
+                duration_s: dur,
+                art_bytes: art_bytes.clone(),
+            });
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = (&album,);
+            crate::android_bt::update_media_notification(
+                &title,
+                &artist,
+                &_format,
+                playing,
+                (pos * 1000.0) as i64,
+                (dur * 1000.0) as i64,
+                art_bytes.as_deref(),
+            );
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
+        let _ = (title, artist, album, _format, dur, pos, art_bytes);
+    }
+    fn poll_os_media(&mut self) {
+        #[cfg(windows)]
+        {
+            let mut cmds = Vec::new();
+            if let Some(bridge) = &self.shell.win_media {
+                while let Some(cmd) = bridge.poll() {
+                    cmds.push(cmd);
+                }
+            }
+            for cmd in cmds {
+                match cmd {
+                    crate::win_media::MediaCommand::Play => {
+                        if self.player.is_none() {
+                            self.toggle();
+                        }
+                    }
+                    crate::win_media::MediaCommand::Pause => {
+                        if self.player.is_some() {
+                            self.toggle();
+                        }
+                    }
+                    crate::win_media::MediaCommand::Toggle => self.toggle(),
+                    crate::win_media::MediaCommand::Next => self.step("next"),
+                    crate::win_media::MediaCommand::Prev => self.step("prev"),
+                    crate::win_media::MediaCommand::Stop => {
+                        if self.player.is_some() {
+                            self.toggle();
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            while let Some(cmd) = crate::android_bt::poll_media_command() {
+                match cmd.as_str() {
+                    "play" => {
+                        if self.player.is_none() {
+                            self.toggle();
+                        }
+                    }
+                    "pause" | "stop" => {
+                        if self.player.is_some() {
+                            self.toggle();
+                        }
+                    }
+                    "toggle" => self.toggle(),
+                    "next" => self.step("next"),
+                    "prev" => self.step("prev"),
+                    other => {
+                        if let Some(ms_str) = other.strip_prefix("seek:") {
+                            if let Ok(ms) = ms_str.parse::<f64>() {
+                                self.jump(ms / 1000.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn start(&mut self) {
+        self.shell.tail = None;
+        self.player = None;
+        if self.lib.songs.is_empty() {
+            return;
+        }
+        if self.opts.exclusive && !self.can_exclusive() {
+            self.opts.exclusive = false;
+            self.notice("Exclusive mode requires unity volume and the default device");
+            return;
+        }
+        self.sync_bg_deck();
+        let mut play_opts = self.opts.clone();
+        play_opts.track_id = self.id;
+        let deck_adv = self.shell.bg_deck.clone();
+        play_opts.auto_advance = Some(std::sync::Arc::new(move || {
+            let mut d = deck_adv.lock().ok()?;
+            if d.order.is_empty() {
+                return None;
+            }
+            let next_idx = if d.repeat == 2 {
+                d.index
+            } else if d.index + 1 < d.order.len() {
+                d.index + 1
+            } else if d.repeat == 1 {
+                0
+            } else {
+                return None;
+            };
+            let next_id = *d.order.get(next_idx)?;
+            let info = d.tracks.get(&next_id)?.clone();
+            d.index = next_idx;
+            Some(crate::playback::NextTrack {
+                id: info.id,
+                path: info.path,
+                bits: info.bits,
+            })
+        }));
+        let deck_live = self.shell.bg_deck.clone();
+        #[cfg(windows)]
+        let win_handle = self.shell.win_media.as_ref().map(|b| b.clone_sender());
+        play_opts.on_track_live = Some(std::sync::Arc::new(move |new_id| {
+            let info = if let Ok(mut d) = deck_live.lock() {
+                d.live_id = Some(new_id);
+                if let Some(pos) = d.order.iter().position(|&x| x == new_id) {
+                    d.live_index = Some(pos);
+                }
+                d.tracks.get(&new_id).cloned()
+            } else {
+                None
+            };
+            if let Some(info) = info {
+                let cover_bytes = (!info.cover_path.as_os_str().is_empty())
+                    .then(|| std::fs::read(&info.cover_path).ok())
+                    .flatten();
+                #[cfg(target_os = "android")]
+                crate::android_bt::update_media_notification(
+                    &info.title,
+                    &info.artist,
+                    &info.format,
+                    true,
+                    0,
+                    (info.duration * 1000.0) as i64,
+                    cover_bytes.as_deref(),
+                );
+                #[cfg(windows)]
+                if let Some(tx) = &win_handle {
+                    let _ = tx.send(crate::win_media::MediaMeta {
+                        title: info.title,
+                        artist: info.artist,
+                        album: info.album,
+                        playing: true,
+                        position_s: 0.0,
+                        duration_s: info.duration,
+                        art_bytes: cover_bytes,
+                    });
+                }
+                #[cfg(not(any(windows, target_os = "android")))]
+                let _ = (info, cover_bytes);
+            }
+        }));
+        #[cfg(target_os = "android")]
+        {
+            let deck_cmd = self.shell.bg_deck.clone();
+            play_opts.bg_command = Some(std::sync::Arc::new(move |cur_sec| {
+                if !crate::android_bt::ui_is_backgrounded() {
+                    return None;
+                }
+                let cmd = crate::android_bt::poll_media_command()?;
+                match cmd.as_str() {
+                    "pause" | "stop" => Some(crate::playback::BgAction::Pause),
+                    "play" => Some(crate::playback::BgAction::Play),
+                    "toggle" => Some(crate::playback::BgAction::Toggle),
+                    "next" => {
+                        let mut d = deck_cmd.lock().ok()?;
+                        if d.order.is_empty() {
+                            return None;
+                        }
+                        let next_idx = (d.index + 1) % d.order.len();
+                        let next_id = *d.order.get(next_idx)?;
+                        let info = d.tracks.get(&next_id)?.clone();
+                        d.index = next_idx;
+                        Some(crate::playback::BgAction::Jump(
+                            crate::playback::NextTrack {
+                                id: info.id,
+                                path: info.path,
+                                bits: info.bits,
+                            },
+                            0.0,
+                        ))
+                    }
+                    "prev" => {
+                        let mut d = deck_cmd.lock().ok()?;
+                        if d.order.is_empty() {
+                            return None;
+                        }
+                        let target_idx = if cur_sec > 3.0 {
+                            d.index
+                        } else if d.index > 0 {
+                            d.index - 1
+                        } else {
+                            d.order.len() - 1
+                        };
+                        let target_id = *d.order.get(target_idx)?;
+                        let info = d.tracks.get(&target_id)?.clone();
+                        d.index = target_idx;
+                        Some(crate::playback::BgAction::Jump(
+                            crate::playback::NextTrack {
+                                id: info.id,
+                                path: info.path,
+                                bits: info.bits,
+                            },
+                            0.0,
+                        ))
+                    }
+                    other => {
+                        let ms_str = other.strip_prefix("seek:")?;
+                        let ms = ms_str.parse::<f64>().ok()?;
+                        let d = deck_cmd.lock().ok()?;
+                        let cur_id = *d.order.get(d.index)?;
+                        let info = d.tracks.get(&cur_id)?.clone();
+                        Some(crate::playback::BgAction::Jump(
+                            crate::playback::NextTrack {
+                                id: info.id,
+                                path: info.path,
+                                bits: info.bits,
+                            },
+                            (ms / 1000.0).clamp(0.0, info.duration.max(0.0)),
+                        ))
+                    }
+                }
+            }));
+            let deck_pause = self.shell.bg_deck.clone();
+            play_opts.on_pause_changed = Some(std::sync::Arc::new(move |paused, cur_sec| {
+                let info = deck_pause.lock().ok().and_then(|d| {
+                    let id = d.live_id.or_else(|| d.order.get(d.index).copied())?;
+                    d.tracks.get(&id).cloned()
+                });
+                if let Some(info) = info {
+                    let cover_bytes = (!info.cover_path.as_os_str().is_empty())
+                        .then(|| std::fs::read(&info.cover_path).ok())
+                        .flatten();
+                    crate::android_bt::update_media_notification(
+                        &info.title,
+                        &info.artist,
+                        &info.format,
+                        !paused,
+                        (cur_sec * 1000.0) as i64,
+                        (info.duration * 1000.0) as i64,
+                        cover_bytes.as_deref(),
+                    );
+                }
+            }));
+        }
+        self.player = Some(Player::play(
+            self.song().path.clone(),
+            self.position,
+            self.song().bits(),
+            play_opts,
+        ));
+        self.route.clear();
+        self.sync_os_media(true);
+    }
+    fn toggle(&mut self) {
+        self.shell.tail = None;
+        self.pulse = self.time;
+        if self.lib.songs.is_empty() {
+            self.choose_folder();
+            return;
+        }
+        if self.player.is_some() {
+            self.player = None;
+            self.sync_os_media(true);
+        } else {
+            self.start();
+        }
+    }
+    fn jump(&mut self, seconds: f64) {
+        if self.lib.songs.is_empty() {
+            return;
+        }
+        self.position = seconds.clamp(0., self.song().duration());
+        if self.player.is_some() {
+            self.start();
+        }
+        self.manual_until = 0.;
+    }
+    fn command(&mut self, msg: Value, play: bool) {
+        if self.lib.songs.is_empty() {
+            return;
+        }
+        self.shell.tail = None;
+        self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+        self.q = self.queue.update(&msg);
+        let id = self.q["id"].as_u64().unwrap_or(0) as usize;
+        self.player = None;
+        if self.id != id && id < self.lib.songs.len() {
+            self.shell.graph = None;
+            self.shell.analysis = None;
+            self.prev = self.id;
+            self.id = id;
+            self.change = self.time;
+            self.dir = if msg["op"] == "prev" { -1. } else { 1. };
+            self.lines = self.song().lyrics();
+            self.manual_until = 0.;
+        }
+        self.route.clear();
+        self.position = 0.;
+        if play && self.q["stop"] != true {
+            self.start();
+        } else {
+            self.sync_bg_deck();
+            self.sync_os_media(true);
+        }
+    }
+    fn step(&mut self, op: &str) {
+        self.command(
+            json!({"op":op,"seconds":self.position}),
+            self.player.is_some() || op == "end",
+        );
+    }
+    fn select(&mut self, id: usize, page: Page, items: &[usize]) {
+        if page == Queue {
+            self.command(json!({"op":"select","id":id}), true);
+        } else {
+            self.command(json!({"op":"load","id":id,"items":items}), true);
+        }
+        self.goto(Now);
+    }
+    fn import(&mut self, paths: Vec<PathBuf>) {
+        let mut added = vec![];
+        let mut lyrics = vec![];
+        for path in paths {
+            let ext = path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            if matches!(ext.as_str(), "lrc" | "elrc" | "ttml") {
+                lyrics.push(path);
+                continue;
+            }
+            match self.lib.import(&path) {
+                Ok(id) => {
+                    if !added.contains(&id) {
+                        added.push(id)
+                    }
+                }
+                Err(err) => self.notice(err),
+            }
+        }
+        if let Some(&first) = added.first() {
+            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+            self.shell.ready = true;
+            self.command(json!({"op":"load","items":added,"id":first}), false);
+            self.goto(Now);
+        }
+        for path in lyrics {
+            let index = self
+                .lib
+                .songs
+                .iter()
+                .position(|s| s.path.file_stem() == path.file_stem())
+                .unwrap_or(self.id);
+            if let Some(song) = self.lib.songs.get_mut(index) {
+                song.words = Some(path);
+            }
+            if index == self.id {
+                self.lines = self.song().lyrics();
+                if added.is_empty() {
+                    self.goto(Lyrics);
+                }
+            }
+        }
+        self.save();
+    }
+    fn pick(&mut self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let files = crate::library::pick();
+        #[cfg(target_os = "android")]
+        {
+            self.choose_folder();
+            return;
+        }
+        #[cfg(target_os = "ios")]
+        let files: Vec<PathBuf> = {
+            let folder = self.lib.folder.join("Music");
+            let _ = std::fs::create_dir_all(&folder);
+            let paths: Vec<_> = std::fs::read_dir(&folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|f| f.path())
+                .filter(|p| p.is_file())
+                .collect();
+            if paths.is_empty() {
+                self.notice(format!("Copy songs to {}", folder.display()));
+            }
+            paths
+        };
+        #[cfg(not(target_os = "android"))]
+        if !files.is_empty() {
+            self.import(files);
+        }
+    }
+    fn tick(&mut self) {
+        #[cfg(target_os = "linux")]
+        if matches!(self.page, Info | Devices | Headphones)
+            && self.opts.device.is_empty()
+            && self.codec.is_empty()
+        {
+            self.codec = super::output_codec().unwrap_or_else(|| "Not reported".into());
+        }
+        #[cfg(target_os = "android")]
+        crate::android_bt::note_ui_frame();
+        self.poll_os_media();
+        // Reconcile if the gapless background audio thread auto-advanced tracks while UI slept!
+        let bg_switched = self
+            .shell
+            .bg_deck
+            .lock()
+            .ok()
+            .and_then(|mut d| d.live_id.take());
+        if let Some(new_id) = bg_switched {
+            if new_id < self.lib.songs.len() && new_id != self.id {
+                self.prev = self.id;
+                self.id = new_id;
+                self.q = self.queue.update(&json!({"op": "select", "id": new_id}));
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                self.shell.graph = None;
+                self.shell.analysis = None;
+                self.change = self.time;
+                self.dir = 1.;
+                self.lines = self.song().lyrics();
+                self.manual_until = 0.;
+                self.sync_os_media(false);
+            }
+        }
+        let mut ended = false;
+        let mut paused_in_bg = false;
+        let mut error = None;
+        if let Some(player) = &self.player {
+            let mut m = player.meter.lock().unwrap();
+            self.position = m.seconds;
+            self.route = m.path.clone();
+            if self.volume() != 120 && !self.opts.exclusive {
+                self.route = self.route.replace("Direct", "Volume");
+            }
+            ended = m.ended;
+            paused_in_bg = m.paused;
+            error = m.error.take();
+        }
+        if paused_in_bg {
+            self.player = None;
+            self.sync_os_media(true);
+        }
+        if let Some(err) = error {
+            self.player = None;
+            self.sync_os_media(true);
+            if err.starts_with("Output format mismatch")
+                || err.starts_with("Exclusive output unavailable")
+                || err.starts_with("This source requires conversion")
+                || err.starts_with("Exclusive output requires")
+            {
+                self.goto(Output);
+                self.route = err;
+            } else {
+                self.notice(err);
+            }
+        }
+        if self.player.is_none() {
+            self.shell.tail = None;
+        }
+        if ended {
+            self.step("end");
+            return;
+        }
+        if let Some((old, duration)) = &self.shell.tail {
+            if self.position >= *duration || old.meter.lock().unwrap().ended {
+                self.shell.tail = None;
+            }
+            if self.route.contains("Direct") {
+                self.route = self.route.replace("Direct", "Crossfade")
+            } else if !self.route.is_empty() {
+                self.route.push_str(" · Crossfade")
+            }
+        } else if self.player.is_some()
+            && !self.opts.exclusive
+            && self.shell.fade_secs > 0
+            && self.q["repeat"] != 2
+        {
+            let left = self.song().duration() - self.position;
+            let more = self.q["order"].as_array().is_some_and(|v| {
+                v.len() > 1
+                    && (self.q["index"].as_u64().unwrap_or(0) as usize + 1 < v.len()
+                        || self.q["repeat"] == 1)
+            });
+            if more
+                && self.position > self.shell.fade_secs as f64
+                && left > 0.2
+                && left <= self.shell.fade_secs as f64
+            {
+                let old = self.player.take().unwrap();
+                self.opts.fade_from = Some((old.fader(), left));
+                self.command(json!({"op":"end"}), true);
+                self.opts.fade_from = None;
+                if self.player.is_some() {
+                    self.shell.tail = Some((old, left));
+                }
+            }
+        }
+    }
+    fn showing_playback(&self) -> bool {
+        self.player.is_some() || (self.motion_preview && (0.5..4.6).contains(&self.time))
+    }
+    fn cover_layout(h: f32) -> (f32, f32) {
+        let cover = (h - 291.).clamp(217., 322.);
+        let top = (h - cover - 291.) * 0.4 + 60.;
+        (cover, top)
+    }
+    fn moving_cover(&self) -> bool {
+        !self.shell.wide
+            && matches!((self.from_page, self.page), (Now, Lyrics) | (Lyrics, Now))
+            && self.time - self.navigated < 0.48
+    }
+    fn moving_sleeve(&mut self, c: &Canvas) {
+        let (cover, top) = Self::cover_layout(c.h);
+        let tex = self.lib.cover(c.p.ctx(), &self.song().cover.clone()).0;
+        let t = ((self.time - self.navigated) / 0.48).clamp(0., 1.) as f32;
+        // Smooth movement with zero velocity at both endpoints.
+        let u = ease(t);
+        let k = if self.page == Lyrics { u } else { 1. - u };
+        let x = 180. - k * 132.;
+        let y = (top + cover / 2.) * (1. - k) + 93. * k - 8. * (k * std::f32::consts::PI).sin();
+        let size = cover * (1. - k) + 54. * k;
+        c.art(&tex, x, y, size, 10. - k * 3.);
+        c.p.ctx().request_repaint();
+    }
+    fn queue_neighbor(&self, offset: isize) -> Option<usize> {
+        let order = self.q["order"].as_array()?;
+        if order.len() <= 1 {
+            return None;
+        }
+        let idx = self.q["index"].as_u64().unwrap_or(0) as isize;
+        let len = order.len() as isize;
+        let target = (idx + offset).rem_euclid(len) as usize;
+        let id = order.get(target)?.as_u64()? as usize;
+        (id < self.lib.songs.len()).then_some(id)
+    }
+    fn now(&mut self, c: &Canvas) {
+        let (cover, base) = Self::cover_layout(c.h);
+        let top = base + ((c.h - cover - 86.) * 0.5 - base) * ease(self.shell.idle);
+        let meta = top + cover;
+        let t = ((self.time - self.change) / 0.56).clamp(0., 1.) as f32;
+        let slide = 1. - ease(t);
+        let (tex, colors) = self.lib.cover(c.p.ctx(), &self.song().cover.clone());
+        let stride = cover * 0.96 + 18.;
+
+        // Interactive horizontal swipe directly on the album cover with buttery continuous spring handoff.
+        let (p_pressed, p_down, p_released, p_dx, dt) = c.p.ctx().input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.delta().x,
+                i.stable_dt.clamp(0.001, 0.04),
+            )
+        });
+        let over_cover = c.inside(0., top - 12., 360., cover + 24.);
+        if !self.lib.songs.is_empty() && self.seek.is_none() && !self.moving_cover() && !self.has_modal() {
+            if p_pressed && over_cover {
+                self.shell.album_drag_start = Some(c.pointer);
+                self.shell.album_swipe_lock = false;
+                self.shell.album_drag_vel = 0.;
+            }
+            if p_down {
+                if let Some(start) = self.shell.album_drag_start {
+                    let delta = c.pointer - start;
+                    if !self.shell.album_swipe_lock
+                        && delta.x.abs() > 8.
+                        && delta.x.abs() > delta.y.abs() * 1.15
+                    {
+                        self.shell.album_swipe_lock = true;
+                        self.change = -2.;
+                    }
+                    if self.shell.album_swipe_lock {
+                        let raw = delta.x;
+                        let clamped = if raw.abs() > stride {
+                            raw.signum() * (stride + (raw.abs() - stride) * 0.24)
+                        } else {
+                            raw
+                        };
+                        self.shell.album_drag_x = clamped;
+                        let inst = (p_dx / c.s / dt).clamp(-2200., 2200.);
+                        self.shell.album_drag_vel +=
+                            (inst - self.shell.album_drag_vel) * (1. - (-22. * dt).exp());
+                    }
+                }
+            } else if p_released {
+                let was_locked = self.shell.album_swipe_lock;
+                let dx = self.shell.album_drag_x;
+                let vx = self.shell.album_drag_vel;
+                self.shell.album_drag_start = None;
+                if was_locked {
+                    if (dx <= -46. || vx <= -300.) && self.queue_neighbor(1).is_some() {
+                        // Seamless handoff: incoming cover was already sitting at `dx + stride`!
+                        self.step("next");
+                        self.change = -2.;
+                        self.shell.album_drag_x = dx + stride;
+                        self.shell.album_drag_vel = vx.clamp(-1400., 400.);
+                    } else if (dx >= 46. || vx >= 300.) && self.queue_neighbor(-1).is_some() {
+                        self.command(
+                            json!({"op": "prev", "seconds": 0.0}),
+                            self.player.is_some(),
+                        );
+                        self.change = -2.;
+                        self.shell.album_drag_x = dx - stride;
+                        self.shell.album_drag_vel = vx.clamp(-400., 1400.);
+                    }
+                }
+                self.shell.album_swipe_lock = false;
+            }
+        }
+        // Critically-damped spring settle (smooth continuous flow with zero abrupt jump!)
+        if !self.shell.album_swipe_lock
+            && (self.shell.album_drag_x.abs() > 0.25 || self.shell.album_drag_vel.abs() > 2.5)
+        {
+            let omega = 16.5f32;
+            let zeta = 0.94f32;
+            let steps = 2;
+            let h_dt = dt / steps as f32;
+            for _ in 0..steps {
+                let acc = -omega * omega * self.shell.album_drag_x
+                    - 2.0 * zeta * omega * self.shell.album_drag_vel;
+                self.shell.album_drag_vel += acc * h_dt;
+                self.shell.album_drag_x += self.shell.album_drag_vel * h_dt;
+            }
+            if self.shell.album_drag_x.abs() <= 0.25 && self.shell.album_drag_vel.abs() <= 2.5 {
+                self.shell.album_drag_x = 0.;
+                self.shell.album_drag_vel = 0.;
+            }
+        }
+        let drag_x = self.shell.album_drag_x;
+
+        let mut art_c = c.clone();
+        // Clip cleanly to the player pane whenever swiping/sliding so peeking covers glide smoothly at edges.
+        if t < 1. || drag_x.abs() > 0.3 {
+            art_c.p = c.p.with_clip_rect(c.pane);
+        }
+        let drag_frac = (drag_x.abs() / stride).clamp(0., 1.);
+        let pos = 180. + self.dir * slide * 392. + drag_x;
+
+        // Always render true adjacent queue album covers peeking smoothly on left & right when swiping/settling!
+        if !self.moving_cover() && (drag_x.abs() > 0.4 || self.shell.album_swipe_lock) {
+            for (offset, side) in [(-1isize, -1.0f32), (1isize, 1.0f32)] {
+                if let Some(nb_id) = self.queue_neighbor(offset) {
+                    let nb_x = pos + side * stride;
+                    if nb_x + cover * 0.5 > -18. && nb_x - cover * 0.5 < 378. {
+                        let nb_cover = self.lib.songs[nb_id].cover.clone();
+                        let nb_tex = self.lib.cover(c.p.ctx(), &nb_cover).0;
+                        let prox = (1. - ((nb_x - 180.).abs() / stride)).clamp(0., 1.);
+                        let mut peek = art_c.clone();
+                        peek.fade(0.58 + 0.42 * ease(prox));
+                        peek.art(
+                            &nb_tex,
+                            nb_x,
+                            top + cover / 2.,
+                            cover * (0.90 + 0.10 * ease(prox)),
+                            10.,
+                        );
+                    }
+                }
+            }
+        } else if t < 1. && self.prev != self.id {
+            if let Some(prev_song) = self.lib.songs.get(self.prev) {
+                let prev_cover = prev_song.cover.clone();
+                let old = self.lib.cover(c.p.ctx(), &prev_cover).0;
+                let mut faded = art_c.clone();
+                faded.fade(1. - t);
+                faded.art(
+                    &old,
+                    180. - self.dir * 400. * (1. - slide),
+                    top + cover / 2.,
+                    cover * (1. - t * 0.24),
+                    10.,
+                );
+            }
+        }
+        let sz = cover * (1. - 0.13 * slide) * (1. - 0.11 * ease(drag_frac));
+        let mut cover_clicked = false;
+        if !self.moving_cover() {
+            let cover_focus = self.album_pulse(
+                c,
+                pos,
+                top + cover / 2.,
+                sz,
+                colors,
+                Id::new("sleeve-hover"),
+            );
+            let cover_feel = cover_focus.feel;
+            cover_clicked = cover_feel.clicked;
+            let lift = if drag_x.abs() > 2. {
+                0.
+            } else {
+                cover_feel.hover * 2.2 - cover_feel.press * 3.0 + cover_feel.bounce * 3.2
+            };
+            let draw_sz = sz + lift;
+            for i in (1..4).rev() {
+                let ext = i as f32 * 1.2;
+                art_c.fill(
+                    pos - draw_sz / 2. - ext,
+                    top + 8. - ext - lift * 0.5,
+                    draw_sz + 2. * ext,
+                    draw_sz + 2. * ext,
+                    10. + ext,
+                    Color32::from_black_alpha(5),
+                );
+            }
+            art_c.art(&tex, pos, top + cover / 2., draw_sz, 10.);
+            cover_focus.rim(&art_c, pos, top + cover / 2., draw_sz, 10.);
+        }
+        if !self.shell.album_swipe_lock
+            && drag_x.abs() < 6.
+            && (cover_clicked || c.hit(180. - cover / 2., top, cover, cover))
+        {
+            self.goto(Lyrics);
+        }
+        let mut a = c.shift(0., slide * 21.);
+        let song = self.song();
+        let star = song.favorite;
+        let ticks = self.time - self.change - 2.;
+        let title_feel = c.feel(Id::new(("now-title", c.start.x as i32)), 43., meta + 7., 258., 34., GOLD);
+        let artist_feel = c.feel(Id::new(("now-artist", c.start.x as i32)), 25., meta + 41., 310., 23., GOLD);
+        let album_feel = c.feel(Id::new(("now-album", c.start.x as i32)), 25., meta + 65., 310., 22., GOLD);
+        a.face = FontFamily::Name("SST Bold".into());
+        a.glow_marquee(
+            41.,
+            meta + 26.,
+            278.,
+            22.,
+            mix(WHITE, GOLD, title_feel.glow * 0.55),
+            GOLD,
+            title_feel.glow,
+            song.text("title"),
+            ticks,
+        );
+        a.face = FontFamily::Name("SST Medium".into());
+        a.glow_marquee(
+            21.,
+            meta + 53.,
+            318.,
+            15.,
+            mix(rgba(224), GOLD, artist_feel.glow * 0.72),
+            GOLD,
+            artist_feel.glow,
+            song.text("artist"),
+            ticks - 0.4,
+        );
+        c.glow_marquee(
+            21.,
+            meta + 75.,
+            318.,
+            13.5,
+            mix(rgba(165), GOLD, album_feel.glow * 0.8),
+            GOLD,
+            album_feel.glow,
+            song.text("album"),
+            ticks - 1.,
+        );
+        if title_feel.clicked {
+            self.goto(Info)
+        }
+        if artist_feel.clicked {
+            self.collection("artist", self.song().text("artist").to_owned());
+        }
+        if album_feel.clicked {
+            self.collection("album", self.song().text("album").to_owned());
+        }
+        let fav_feel = c.feel(Id::new(("now-fav", c.start.x as i32)), 307., meta + 3., 48., 48., GOLD);
+        let pop =
+            c.p.ctx()
+                .animate_bool_with_time(Id::new("favorite"), star, 0.33);
+        let r = 50.
+            + 9. * (std::f32::consts::PI * pop).sin()
+            + fav_feel.hover * 3.
+            - fav_feel.press * 3.5
+            + fav_feel.bounce * 4.;
+        let fav_glow = fav_feel.glow.max(if star { 0.32 } else { 0. });
+        self.glow_icon(
+            &a,
+            if star {
+                "btn_audio_play_favorite_on_normal"
+            } else {
+                "btn_audio_play_favorite_off_normal"
+            },
+            332.,
+            meta + 26.,
+            r,
+            r,
+            if star {
+                mix(GOLD, WHITE, fav_feel.glow * 0.3)
+            } else {
+                mix(WHITE, GOLD, fav_feel.glow * 0.78)
+            },
+            GOLD,
+            fav_glow,
+        );
+        if fav_feel.clicked {
+            if let Some(song) = self.lib.songs.get_mut(self.id) {
+                song.favorite = !star;
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                self.save();
+            }
+        }
+    }
+    fn transport(&mut self, c: &Canvas, playing: bool) {
+        let h = c.h;
+        let y = h - 49.;
+        let bar = h - 108.;
+        let duration = self.song().duration();
+        let seek_feel = c.feel(Id::new(("seek-bar", c.start.x as i32)), 10., bar - 11., 340., 24., GOLD);
+        if c.held && (self.seek.is_some() || c.inside(10., bar - 11., 340., 24.)) {
+            self.seek = Some(((c.pointer.x - 21.) / 318.).clamp(0., 1.) as f64 * duration);
+        } else if let Some(t) = self.seek.take() {
+            self.jump(t);
+        }
+        let current = self.seek.unwrap_or(self.position);
+        let amount = (current / duration.max(0.01)).clamp(0., 1.) as f32;
+        c.text(39., bar - 20., 12., WHITE, &clock(current));
+        c.text(320., bar - 20., 12., WHITE, &clock(duration));
+        let q_feel = c.feel(Id::new(("queue-count", c.start.x as i32)), 132., bar - 32., 96., 20., GOLD);
+        c.glow_text(
+            180.,
+            bar - 20.,
+            12.,
+            mix(rgba(170), GOLD, q_feel.glow * 0.8),
+            GOLD,
+            q_feel.glow,
+            &format!(
+                "{}/{}",
+                self.q["index"].as_u64().unwrap_or(0) + 1,
+                self.q["order"].as_array().map_or(0, Vec::len)
+            ),
+        );
+        if q_feel.clicked {
+            self.goto(Queue);
+        }
+        let stretch =
+            c.p.ctx()
+                .animate_bool_with_time(Id::new("scrub"), self.seek.is_some(), 0.19);
+        let track = 1.4 + stretch * 1.65 + seek_feel.hover * 0.45;
+        c.fill(21., bar - track, 318., 2. * track, track, rgba(48));
+        let gold = Color32::from_rgb(255, 214, 134);
+        if amount > 0. {
+            for (radius, alpha) in [(4.5, 6), (2.2, 12), (0.95, 18)] {
+                let half = track + radius;
+                c.fill(
+                    21. - radius,
+                    bar - half,
+                    318. * amount + radius * 2.,
+                    2. * half,
+                    half,
+                    Color32::from_rgba_premultiplied(alpha, alpha / 2, alpha / 6, alpha),
+                );
+            }
+            c.fill(21., bar - track, 318. * amount, 2. * track, track, gold);
+        }
+        let thumb = 21. + 318. * amount;
+        c.ambient_glow(
+            c.at(thumb, bar),
+            (22. + 18. * stretch + 14. * seek_feel.glow) * c.s,
+            GOLD,
+            0.18 + 0.18 * stretch + 0.18 * seek_feel.glow,
+        );
+        if stretch > 0. {
+            c.lens(thumb, bar, 18. + stretch * 21., 9. + stretch * 3., true);
+        }
+        c.circle(thumb, bar, 5.5 + 1.0 * seek_feel.hover - 1.8 * stretch, mix(gold, WHITE, seek_feel.glow * 0.35));
+        let shuffled = self.q["shuffled"] == true;
+        let repeat = self.q["repeat"].as_u64().unwrap_or(0);
+        let shuf_feel = c.feel(Id::new(("shuffle", c.start.x as i32)), 12., y - 24., 48., 48., GOLD);
+        let rep_feel = c.feel(Id::new(("repeat", c.start.x as i32)), 300., y - 24., 48., 48., GOLD);
+        let shuf_sz = 48. + shuf_feel.hover * 2.5 - shuf_feel.press * 3. + shuf_feel.bounce * 3.5;
+        let rep_sz = 48. + rep_feel.hover * 2.5 - rep_feel.press * 3. + rep_feel.bounce * 3.5;
+        self.glow_icon(
+            c,
+            "btn_audio_play_shuffle_on_normal",
+            36.,
+            y,
+            shuf_sz,
+            shuf_sz,
+            if shuffled {
+                mix(GOLD, WHITE, shuf_feel.glow * 0.25)
+            } else {
+                mix(rgba(166), GOLD, shuf_feel.glow * 0.85)
+            },
+            GOLD,
+            shuf_feel.glow.max(if shuffled { 0.34 } else { 0. }),
+        );
+        self.glow_icon(
+            c,
+            if repeat == 2 {
+                "btn_audio_play_repeat_current_normal"
+            } else {
+                "btn_audio_play_repeat_all_normal"
+            },
+            324.,
+            y,
+            rep_sz,
+            rep_sz,
+            if repeat > 0 {
+                mix(GOLD, WHITE, rep_feel.glow * 0.25)
+            } else {
+                mix(rgba(166), GOLD, rep_feel.glow * 0.85)
+            },
+            GOLD,
+            rep_feel.glow.max(if repeat > 0 { 0.34 } else { 0. }),
+        );
+        let mut prev_clicked = false;
+        let mut next_clicked = false;
+        for (idx, (x, name)) in [
+            (98., "btn_audio_previous_track_normal"),
+            (262., "btn_audio_next_track_normal"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let feel = c.glass(x, y, 24., false);
+            if idx == 0 {
+                prev_clicked = feel.clicked;
+            } else {
+                next_clicked = feel.clicked;
+            }
+            let sz = 46. + feel.hover * 2. - feel.press * 2.5 + feel.bounce * 2.5;
+            let mut center = c.clone();
+            center.p = c.p.with_clip_rect(c.rect(x - 16., y - 10., 32., 20.));
+            self.glow_icon(
+                &center,
+                name,
+                x,
+                y,
+                sz,
+                sz,
+                mix(WHITE, GOLD, feel.glow * 0.72),
+                GOLD,
+                feel.glow,
+            );
+        }
+        let f =
+            c.p.ctx()
+                .animate_bool_with_time(Id::new("play"), playing, 0.34);
+        let p = ((self.time - self.pulse) / 0.54).clamp(0., 1.) as f32;
+        let k = 1. - 0.1 * (p * 9.).cos() * (1. - p).powi(2);
+        if p < 1. {
+            c.p.circle_stroke(
+                c.at(180., y),
+                (34. + p * 22.) * c.s,
+                Stroke::new(1.2 * c.s, add_glow(mix(WHITE, GOLD, p), 0.36 * (1. - p))),
+            );
+        }
+        let play_feel = c.glass(180., y, k * 34., true);
+        self.play_glyph(c, 180., y, f, k + play_feel.bounce * 0.05);
+        if play_feel.clicked || c.hit(143., y - 36., 74., 72.) {
+            self.toggle();
+        }
+        if prev_clicked || c.hit(66., y - 31., 64., 62.) {
+            self.step("prev");
+        }
+        if next_clicked || c.hit(230., y - 31., 64., 62.) {
+            self.step("next");
+        }
+        if shuf_feel.clicked {
+            self.q = self.queue.update(&json!({"op":"shuffle"}));
+            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+        }
+        if rep_feel.clicked {
+            self.q = self.queue.update(&json!({"op":"repeat"}));
+        }
+    }
+    fn mini(&mut self, c: &Canvas) {
+        if self.shell.wide {
+            return;
+        }
+        let y = c.h - 34.;
+        let c = &self.entrance(c, 180., y);
+        let bar_feel = c.lens(180., y - 1., 344., 29., false);
+        let tex = self.lib.cover(c.p.ctx(), &self.song().cover.clone()).0;
+        c.art(&tex, 40., y - 1., 42., 6.);
+        c.weight("SST Bold").glow_label(
+            73.,
+            y - 10.,
+            205.,
+            15.,
+            mix(WHITE, GOLD, bar_feel.glow * 0.55),
+            GOLD,
+            bar_feel.glow,
+            self.song().text("title"),
+            false,
+        );
+        c.weight("SST Medium").glow_label(
+            73.,
+            y + 9.,
+            205.,
+            13.,
+            mix(DIM, mix(WHITE, GOLD, 0.4), bar_feel.glow * 0.55),
+            GOLD,
+            bar_feel.glow * 0.55,
+            self.song().text("artist"),
+            false,
+        );
+        let play_feel = c.glass(318., y, 21., true);
+        self.play_glyph(
+            c,
+            318.,
+            y,
+            c.p.ctx()
+                .animate_bool_with_time(Id::new("play"), self.player.is_some(), 0.34),
+            0.66 + play_feel.bounce * 0.04,
+        );
+        if play_feel.clicked || c.hit(290., y - 28., 56., 56.) {
+            self.toggle();
+        } else if c.hit(8., y - 30., 274., 60.) {
+            if self.lib.songs.is_empty() {
+                self.choose_folder();
+            } else {
+                self.goto(Now);
+            }
+        }
+    }
+    fn pill(&self, c: &Canvas, x: f32, y: f32, w: f32, h: f32, text: &str) -> bool {
+        let feel = c.lens(x + w / 2., y + h / 2., w, h / 2., false);
+        let col = mix(WHITE, GOLD, feel.glow * 0.58);
+        c.glow_text(
+            x + w / 2.,
+            y + h / 2.,
+            14.,
+            col,
+            GOLD,
+            feel.glow,
+            text,
+        );
+        feel.clicked
+    }
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+    #[test]
+    fn sfnt_validator_accepts_embedded_sst_and_rejects_junk() {
+        assert!(valid_sfnt_face(include_bytes!("../assets/fonts/SSTRg.TTF"), 0));
+        assert!(!valid_sfnt_face(include_bytes!("../assets/fonts/SSTRg.TTF"), 1));
+        assert!(!valid_sfnt_face(b"not a font", 0));
+        // Synthetic valid TTC header with 2 OTTO faces
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&[0, 1, 0, 0]);
+        ttc.extend_from_slice(&2u32.to_be_bytes());
+        ttc.extend_from_slice(&20u32.to_be_bytes());
+        ttc.extend_from_slice(&24u32.to_be_bytes());
+        ttc.extend_from_slice(b"OTTO");
+        ttc.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        assert!(valid_sfnt_face(&ttc, 0));
+        assert!(valid_sfnt_face(&ttc, 1));
+        assert!(!valid_sfnt_face(&ttc, 2));
+    }
+    #[test]
+    fn scroll_physics_damps_and_clamps_cleanly() {
+        let ctx = Context::default();
+        let mut s = ScrollPhysics {
+            offset: 100.,
+            vel: 1000.,
+            target: None,
+            last_drag: 0.,
+        };
+        for _ in 0..90 {
+            let _ = s.step(&ctx, false, false, 1., 500., 1.);
+        }
+        assert!(s.offset >= 100. && s.offset <= 500.);
+        assert!(s.vel.abs() < 1000.);
+    }
+    #[test]
+    fn saved_sound_setting_json_round_trip() {
+        let orig = SavedSoundSetting {
+            name: "Walkman Warmth".into(),
+            eq_on: true,
+            eq_preset: crate::dsp::EqPreset::Relaxed.index(),
+            bands: crate::dsp::EqPreset::Relaxed.factory_bands().unwrap(),
+            dsee_ultimate: true,
+            dc_phase_on: true,
+            dc_phase_type: crate::dsp::DcPhaseType::BHigh.index(),
+            normalize: true,
+            vinyl_on: true,
+            vinyl_mode: crate::dsp::VinylMode::Turntable.index(),
+        };
+        let encoded = orig.to_json();
+        let decoded = SavedSoundSetting::from_json(&encoded).expect("valid preset JSON");
+        assert_eq!(orig, decoded);
+        let summary = decoded.summary_rows();
+        assert_eq!(summary.len(), 5);
+        assert!(summary[0].1.contains("Relaxed"));
+        assert!(summary[2].1.contains("Type B HIGH"));
+        assert!(summary[4].1.contains("Turntable"));
+    }
+}

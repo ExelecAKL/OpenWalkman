@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Walkman</string>
+    <string name="widget_cassette_label">Walkman Cassette</string>
+    <string name="widget_standard_label">Walkman Player</string>
+    <string name="widget_cassette_desc">Modern architectural Metal Master cassette deck with spinning reels and controls</string>
+    <string name="widget_standard_desc">Adaptive obsidian glass player widget with album aura, equalizer, and controls</string>
+</resources>
