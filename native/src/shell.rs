@@ -567,6 +567,7 @@ struct Shell {
     queue_drag: Option<QueueDrag>,
     queue_drop_settle: Option<(usize, f32)>,
     fullscreen: bool,
+    pending_fullscreen_frames: u8,
     bg_deck: std::sync::Arc<std::sync::Mutex<BackgroundDeck>>,
     media_wake: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     media_sync_key: (usize, bool, usize, bool, u8),
@@ -826,6 +827,11 @@ impl Shell {
             queue_drag: None,
             queue_drop_settle: None,
             fullscreen: PC && std::env::var_os("WM_PREVIEW").is_none(),
+            pending_fullscreen_frames: if PC && std::env::var_os("WM_PREVIEW").is_none() {
+                2
+            } else {
+                0
+            },
             bg_deck: std::sync::Arc::new(std::sync::Mutex::new(BackgroundDeck::default())),
             media_wake,
             media_sync_key: (usize::MAX, false, 0, false, 0),
@@ -1415,16 +1421,29 @@ impl App {
             }
         }
     }
+    fn ensure_initial_fullscreen(&mut self, ctx: &Context) {
+        if PC && self.shell.pending_fullscreen_frames > 0 {
+            self.shell.pending_fullscreen_frames -= 1;
+            ctx.request_repaint();
+            if self.shell.pending_fullscreen_frames == 0 {
+                self.shell.fullscreen = true;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            }
+        }
+    }
     fn navigation(&mut self, ctx: &Context) {
         self.tasks(ctx);
         if PC {
-            if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
-                self.shell.fullscreen = fs;
+            if self.shell.pending_fullscreen_frames == 0 {
+                if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+                    self.shell.fullscreen = fs;
+                }
             }
             let toggle_fs = ctx.input(|i| {
                 i.key_pressed(Key::F11) || (i.modifiers.alt && i.key_pressed(Key::Enter))
             });
             if toggle_fs {
+                self.shell.pending_fullscreen_frames = 0;
                 let next = !self.shell.fullscreen;
                 self.shell.fullscreen = next;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(next));
@@ -1652,9 +1671,9 @@ impl App {
         let wide = safe.width() >= 745. && safe.aspect_ratio() >= 1.08;
         self.shell.wide = wide;
         let mut scale = if wide && safe.width() >= 1000. {
-            (safe.width() / 1040.).min(safe.height() / 660.).min(2.4)
+            (safe.width() / 1040.).min(safe.height() / 660.).min(3.6)
         } else if wide {
-            (safe.width() / 800.).min(safe.height() / 622.).min(2.4)
+            (safe.width() / 800.).min(safe.height() / 622.).min(3.6)
         } else if cfg!(target_os = "android") {
             // Anchor portrait Android strictly to width so IME keyboards never shrink the UI.
             safe.width() / 360.

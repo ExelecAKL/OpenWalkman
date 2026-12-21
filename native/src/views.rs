@@ -1047,6 +1047,7 @@ impl eframe::App for App {
         self.time = ctx.input(|i| i.time);
         self.lib.pump_covers(ctx);
         self.pump_fonts(ctx);
+        self.ensure_initial_fullscreen(ctx);
         if !self.shell.update_auto_checked && std::env::var_os("WM_PREVIEW").is_none() {
             self.check_for_updates(false);
         }

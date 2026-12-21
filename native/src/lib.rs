@@ -124,8 +124,11 @@ fn launch(mut opts: eframe::NativeOptions, assets: PathBuf, folder: PathBuf) {
     } else {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            // WMC-style immersive borderless fullscreen on desktop launch (F11 / Alt+Enter to toggle).
-            opts.viewport = opts.viewport.with_fullscreen(true);
+            // Prevent stale eframe window geometry from overriding WMC-style desktop fullscreen,
+            // and enter borderless fullscreen right after eframe's Frame-1 `set_visible(true)`
+            // so Windows Explorer hides the taskbar and sizes the HWND to 100% of the monitor.
+            opts.persist_window = false;
+            opts.centered = true;
         }
     }
     let result = eframe::run_native(
