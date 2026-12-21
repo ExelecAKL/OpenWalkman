@@ -16,7 +16,8 @@ impl App {
             nav.push((Disc, "Discman"));
         }
         nav.extend([(Sound, "Sound"), (Settings, "Settings")]);
-        let height = ((c.h - 86.) / nav.len() as f32).clamp(44., 54.);
+        let footer_reserve = if PC { 132. } else { 86. };
+        let height = ((c.h - footer_reserve) / nav.len() as f32).clamp(42., 52.);
         let row_y = |i: usize| 28. + i as f32 * height + if i >= split_at { 18. } else { 0. };
         let active_idx = nav
             .iter()
@@ -100,6 +101,67 @@ impl App {
                 } else {
                     self.goto(page);
                 }
+            }
+        }
+        // Subtle WMC-style desktop fullscreen toggle + close controls tucked cleanly at the bottom of the rail.
+        if PC {
+            let fy = c.h - 32.;
+            let fc = &self.entrance(c, w * 0.5, fy);
+            fc.hairline_h(16., fy - 24., w - 40., 22);
+            let is_fs = self.shell.fullscreen;
+
+            // Left: Fullscreen / Windowed toggle
+            let fs_feel = fc.feel(Id::new("rail-fs-btn"), 14., fy - 16., 64., 32., GOLD);
+            fc.surface_glow(14., fy, 64., 32., fs_feel, false, GOLD);
+            let fs_col = mix(rgba(135), GOLD, fs_feel.glow.max(if is_fs { 0.25 } else { 0. }));
+            let cx = 46.;
+            let cy = fy;
+            if is_fs {
+                // Inward 4-corner contract icon (exit fullscreen)
+                for (dx, dy) in [(-1.0f32, -1.0f32), (1., -1.), (1., 1.), (-1., 1.)] {
+                    let tip = fc.at(cx + dx * 2.4, cy + dy * 2.4);
+                    let pts = vec![
+                        tip + vec2(dx * 4.2, 0.) * fc.s,
+                        tip,
+                        tip + vec2(0., dy * 4.2) * fc.s,
+                    ];
+                    fc.p.add(Shape::line(pts, Stroke::new(1.35 * fc.s, fs_col)));
+                }
+            } else {
+                // Outward 4-corner expand icon (enter fullscreen)
+                for (dx, dy) in [(-1.0f32, -1.0f32), (1., -1.), (1., 1.), (-1., 1.)] {
+                    let corner = fc.at(cx + dx * 6.2, cy + dy * 6.2);
+                    let pts = vec![
+                        corner - vec2(dx * 4.0, 0.) * fc.s,
+                        corner,
+                        corner - vec2(0., dy * 4.0) * fc.s,
+                    ];
+                    fc.p.add(Shape::line(pts, Stroke::new(1.35 * fc.s, fs_col)));
+                }
+            }
+            if fs_feel.clicked {
+                let next = !is_fs;
+                self.shell.fullscreen = next;
+                fc.p.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(next));
+            }
+
+            // Right: Quiet Close Walkman button
+            let close_feel = fc.feel(Id::new("rail-close-btn"), 86., fy - 16., 64., 32., GOLD);
+            fc.surface_glow(86., fy, 64., 32., close_feel, false, Color32::from_rgb(235, 118, 106));
+            let cl_col = mix(rgba(135), Color32::from_rgb(245, 146, 134), close_feel.glow);
+            let qx = 118.;
+            let d = 5.2;
+            fc.p.line_segment(
+                [fc.at(qx - d, cy - d), fc.at(qx + d, cy + d)],
+                Stroke::new(1.4 * fc.s, cl_col),
+            );
+            fc.p.line_segment(
+                [fc.at(qx + d, cy - d), fc.at(qx - d, cy + d)],
+                Stroke::new(1.4 * fc.s, cl_col),
+            );
+            if close_feel.clicked {
+                self.save();
+                fc.p.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
         }
     }
@@ -200,8 +262,29 @@ impl App {
         }
         .to_string();
         self.arrow(c);
-        c.weight("SST Bold")
-            .label(57., 30., w - 159., 19., WHITE, &title, false);
+        let mut title_x = 57.;
+        if page == Collection && self.shell.group.0 == "artist" {
+            if let Some(portrait_path) = self.shell.artist_art.portrait_for(&title) {
+                let (ptex, pcols) = self.lib.cover(c.p.ctx(), &portrait_path);
+                c.ambient_glow(c.at(68., 29.), 20. * c.s, pcols[0], 0.16);
+                c.art(&ptex, 68., 29., 30., 15.);
+                c.p.circle_stroke(
+                    c.at(68., 29.),
+                    15. * c.s,
+                    Stroke::new(0.85 * c.s, GOLD.gamma_multiply(0.45)),
+                );
+                title_x = 91.;
+            }
+        }
+        c.weight("SST Bold").label(
+            title_x,
+            30.,
+            w - 102. - title_x,
+            19.,
+            WHITE,
+            &title,
+            false,
+        );
         let add_feel = c.glass(w - 73., 29., 17., false);
         self.glow_icon(
             c,
@@ -295,25 +378,31 @@ impl App {
                 top = 104.;
             }
             if page != Queue {
-                let search_feel = c.feel(Id::new("search-box"), 16., top, w - 122., 33., GOLD);
-                c.fill(16., top, w - 122., 33., 12., rgba(14));
-                let s_glow = search_feel.glow.max(if self.shell.searching { 0.45 } else { 0. });
-                if s_glow > 0.02 {
-                    c.p.rect_stroke(
-                        c.rect(16., top, w - 122., 33.),
-                        12. * c.s,
-                        Stroke::new(0.9 * c.s, add_glow(GOLD, 0.24 * s_glow)),
-                        StrokeKind::Inside,
-                    );
-                }
+                let pill_w = w - 122.;
+                let search_feel = c.feel(Id::new("search-box"), 16., top, pill_w, 33., GOLD);
+                let focus_t = ease(c.p.ctx().animate_bool_with_time(
+                    Id::new("search-focus"),
+                    self.shell.searching,
+                    0.22,
+                ));
+                let s_glow = focus_t.max(search_feel.glow * 0.78);
+                c.fill(
+                    16.,
+                    top,
+                    pill_w,
+                    33.,
+                    16.5,
+                    mix(rgba(14), Color32::from_rgb(24, 22, 18), focus_t * 0.65),
+                );
+                c.pill_outline_glow(16., top, pill_w, 33., 16.5, GOLD, s_glow);
                 self.glow_icon(
                     c,
                     "btn_music_library_filter_keyword_search_normal",
-                    33.,
+                    34.,
                     top + 16.5,
                     17.,
                     17.,
-                    mix(DIM, GOLD, s_glow * 0.8),
+                    mix(DIM, GOLD, s_glow.clamp(0., 1.) * 0.88),
                     GOLD,
                     s_glow,
                 );
@@ -355,20 +444,20 @@ impl App {
                 if response.changed() {
                     self.scroll = 0.
                 }
-                if self.shell.searching {
-                    c.fill(43., top + 32., w - 183., 1., 1., GOLD.gamma_multiply(0.74));
-                }
                 if !self.shell.search.is_empty() {
-                    self.icon(
+                    let clr_feel = c.feel(Id::new("search-clear"), w - 138., top, 32., 33., GOLD);
+                    self.glow_icon(
                         c,
                         "btn_audio_play_popup_close_normal",
                         w - 122.,
-                        top + 16.,
-                        23.,
-                        23.,
-                        WHITE,
+                        top + 16.5,
+                        22.,
+                        22.,
+                        mix(rgba(210), GOLD, clr_feel.glow * 0.85),
+                        GOLD,
+                        clr_feel.glow,
                     );
-                    if c.hit(w - 140., top, 34., 33.) {
+                    if clr_feel.clicked || c.hit(w - 140., top, 34., 33.) {
                         self.shell.search.clear();
                         response.request_focus();
                         self.shell.searching = true;
@@ -584,16 +673,39 @@ impl App {
         let height = if grid { cw + 34. } else { 60. };
         let max_scroll = (item_count.div_ceil(cols) as f32 * height - bottom + top).max(0.);
         let dragging_queue = page == Queue && self.shell.queue_drag.is_some();
+        let dt = c.p.ctx().input(|i| i.stable_dt.clamp(0.001, 0.045));
+        if let Some((_, ref mut dy)) = self.shell.queue_drop_settle {
+            *dy *= (-19. * dt).exp();
+            if dy.abs() < 0.35 {
+                self.shell.queue_drop_settle = None;
+            }
+        }
         if dragging_queue {
-            let dt = c.p.ctx().input(|i| i.stable_dt.clamp(0.001, 0.05));
-            if c.pointer.y < top + 28. {
-                self.scroll = (self.scroll - 260. * dt).max(0.);
-            } else if c.pointer.y > bottom - 28. {
-                self.scroll = (self.scroll + 260. * dt).min(max_scroll);
+            // Smooth proportional auto-scroll when dragging near top or bottom edges.
+            let zone = 46.;
+            if c.pointer.y < top + zone {
+                let k = ((top + zone - c.pointer.y) / zone).clamp(0., 1.);
+                self.scroll = (self.scroll - (140. + 320. * k * k) * dt).max(0.);
+            } else if c.pointer.y > bottom - zone {
+                let k = ((c.pointer.y - (bottom - zone)) / zone).clamp(0., 1.);
+                self.scroll = (self.scroll + (140. + 320. * k * k) * dt).min(max_scroll);
             }
             self.shell.scroll_main.offset = self.scroll;
             self.shell.scroll_main.vel = 0.;
             self.shell.scroll_main.target = None;
+            if let Some(ref mut qd) = self.shell.queue_drag {
+                qd.lift_t = (qd.lift_t + dt / 0.16).min(1.0);
+                let goal_y = (c.pointer.y - qd.grab_offset_y).clamp(top - 6., bottom - height + 6.);
+                qd.drag_y += (goal_y - qd.drag_y) * (1. - (-32. * dt).exp());
+                let new_target = (((qd.drag_y + height * 0.5 + self.scroll - top) / height).floor() as isize)
+                    .clamp(0, (item_count.saturating_sub(1)) as isize)
+                    as usize;
+                if new_target != qd.target {
+                    qd.target = new_target;
+                    #[cfg(target_os = "android")]
+                    crate::android_bt::haptic();
+                }
+            }
         } else {
             self.shell.scroll_main.offset = self.scroll;
             self.scroll = self.shell.scroll_main.step(
@@ -622,15 +734,78 @@ impl App {
         let mut open_menu: Option<(usize, Option<usize>)> = None;
         let mut toggle_fav: Option<usize> = None;
         let in_list = c.inside(0., top, w, bottom - top);
+        let drag_snap = if page == Queue { self.shell.queue_drag } else { None };
+        // Draw subtle recessed magnetic landing slot behind parting rows while dragging!
+        if let Some(qd) = drag_snap {
+            let slot_top = top + qd.target as f32 * height - self.scroll;
+            if slot_top + height > top && slot_top < bottom {
+                let lift = ease(qd.lift_t);
+                area.fill(
+                    13.,
+                    slot_top + 4.,
+                    cw - 4.,
+                    height - 8.,
+                    10.,
+                    Color32::from_rgba_unmultiplied(245, 206, 121, (14. * lift) as u8),
+                );
+                area.p.rect_stroke(
+                    area.rect(13., slot_top + 4., cw - 4., height - 8.),
+                    10. * area.s,
+                    Stroke::new(0.9 * area.s, GOLD.gamma_multiply(0.32 * lift)),
+                    StrokeKind::Inside,
+                );
+            }
+        }
         let skip_n = ((self.scroll / height) as usize * cols).min(item_count);
         for n in skip_n..item_count {
-            let y = top + (n / cols) as f32 * height - self.scroll;
-            if y > bottom {
+            let base_y = top + (n / cols) as f32 * height - self.scroll;
+            if base_y > bottom + height {
                 break;
             }
+            if drag_snap.is_some_and(|qd| qd.from == n) {
+                continue; // Rendered LAST on top as the elevated floating card!
+            }
             let id = self.shell.row_cache.items[n];
+            // Smooth spring-animated row parting during queue drag + post-drop settle!
+            let shift_y = if let Some(qd) = drag_snap {
+                let goal = if qd.from < qd.target && n > qd.from && n <= qd.target {
+                    -height
+                } else if qd.from > qd.target && n >= qd.target && n < qd.from {
+                    height
+                } else {
+                    0.
+                };
+                c.p.ctx()
+                    .animate_value_with_time(Id::new(("q-shift", id)), goal, 0.19)
+            } else {
+                // Keep animation state snapped back to 0 when not dragging
+                let _ = c
+                    .p
+                    .ctx()
+                    .animate_value_with_time(Id::new(("q-shift", id)), 0., 0.01);
+                if page == Queue {
+                    self.shell
+                        .queue_drop_settle
+                        .and_then(|(dst, dy)| (dst == n).then_some(dy))
+                        .unwrap_or(0.)
+                } else {
+                    0.
+                }
+            };
+            let y = base_y + shift_y;
+            if y > bottom || y + height < top - 4. {
+                continue;
+            }
             let x = 11. + (n % cols) as f32 * cw;
-            let key = self.lib.songs[id].cover.clone();
+            let key = if page == Artists {
+                let artist_name = self.shell.row_cache.people[n].clone();
+                self.shell
+                    .artist_art
+                    .portrait_for(&artist_name)
+                    .unwrap_or_else(|| self.lib.songs[id].cover.clone())
+            } else {
+                self.lib.songs[id].cover.clone()
+            };
             let (tex, colors) = self.lib.cover(c.p.ctx(), &key);
             let active = id == self.id;
             let mut area = area.clone();
@@ -677,22 +852,13 @@ impl App {
                 } else {
                     None
                 };
-                let is_dragged_row =
-                    is_queue && self.shell.queue_drag.is_some_and(|(from, _)| from == n);
-                let feel = area.feel(Id::new(("row-hover", n % 128)), x, y, cw, height, GOLD);
-                // Borderless dot-free glow scaled smoothly by row scroll visibility.
-                if is_dragged_row {
-                    area.fill(x, y + 2., cw, height - 4., 10., Color32::from_rgba_unmultiplied(245, 206, 121, 30));
-                    area.p.rect_stroke(
-                        area.rect(x, y + 2., cw, height - 4.),
-                        10. * area.s,
-                        Stroke::new(1.0 * area.s, GOLD.gamma_multiply(0.55)),
-                        StrokeKind::Inside,
-                    );
+                let feel = if dragging_queue {
+                    Feel::default()
                 } else {
-                    area.surface_glow(x, y + height * 0.5, cw, height, feel, active, GOLD);
-                }
-                let row_glow = feel.glow.max(if active || is_dragged_row { 0.32 } else { 0. });
+                    area.feel(Id::new(("row-hover", n % 128)), x, y, cw, height, GOLD)
+                };
+                area.surface_glow(x, y + height * 0.5, cw, height, feel, active, GOLD);
+                let row_glow = feel.glow.max(if active { 0.32 } else { 0. });
                 if active {
                     area.ambient_glow(area.at(x + 1., y + 30.), 16. * area.s, GOLD, 0.24);
                     area.fill(x, y + 16., 2., 28., 1., GOLD)
@@ -707,7 +873,7 @@ impl App {
                         52.,
                         GOLD,
                     );
-                    let hg = handle_feel.glow.max(if is_dragged_row { 0.85 } else { 0. });
+                    let hg = handle_feel.glow;
                     self.glow_icon(
                         &area,
                         "btn_listsort_handle_normal",
@@ -724,7 +890,13 @@ impl App {
                         && self.shell.queue_drag.is_none()
                         && c.inside(x - 4., y, 36., height)
                     {
-                        self.shell.queue_drag = Some((n, n));
+                        self.shell.queue_drag = Some(QueueDrag {
+                            from: n,
+                            target: n,
+                            grab_offset_y: (c.pointer.y - y).clamp(8., height - 8.),
+                            drag_y: y,
+                            lift_t: 0.,
+                        });
                         self.shell.hold_row = None;
                         #[cfg(target_os = "android")]
                         crate::android_bt::haptic();
@@ -732,6 +904,7 @@ impl App {
                     left_shift = 24.;
                 }
                 let song = &self.lib.songs[id];
+                let artist_disp = format_artists(song.text("artist"));
                 let art_cx = x + 28. + left_shift;
                 let art_sz = if is_queue { 40. } else { 42. };
                 area.art(
@@ -770,7 +943,7 @@ impl App {
                     mix(rgba(170), mix(WHITE, GOLD, 0.42), feel.glow * 0.6),
                     GOLD,
                     feel.glow * 0.55,
-                    song.text("artist"),
+                    &artist_disp,
                     false,
                 );
                 if w >= 545. {
@@ -880,34 +1053,106 @@ impl App {
                 }
             }
         }
-        // Queue drag live target indicator & commit on release.
+        // Elevated floating dragged queue card rendered LAST (above all rows) + spring settle on release!
         if page == Queue {
-            if let Some((from, _)) = self.shell.queue_drag {
-                let target = (((c.pointer.y + self.scroll - top) / height).floor() as isize)
-                    .clamp(0, (item_count.saturating_sub(1)) as isize)
-                    as usize;
-                self.shell.queue_drag = Some((from, target));
-                let slot_y = top
-                    + if target > from { target + 1 } else { target } as f32 * height
-                    - self.scroll;
-                if slot_y >= top - 2. && slot_y <= bottom + 2. {
-                    area.ambient_ellipse(
-                        area.at(w * 0.5, slot_y),
-                        (w * 0.44) * area.s,
-                        10. * area.s,
-                        GOLD,
-                        0.26,
+            if let Some(qd) = self.shell.queue_drag {
+                if let Some(&id) = self.shell.row_cache.items.get(qd.from) {
+                    let lift = ease(qd.lift_t);
+                    let y = qd.drag_y;
+                    let x = 11.;
+                    let pad_x = 4. * lift;
+                    let card_x = x - pad_x;
+                    let card_w = cw + pad_x * 2.;
+                    let card_h = height - 2. + 2. * lift;
+                    let key = self.lib.songs[id].cover.clone();
+                    let (tex, _) = self.lib.cover(c.p.ctx(), &key);
+                    let active = id == self.id;
+                    // Soft elevated drop shadow + warm ambient aura + obsidian lifted card with luminous gold rim
+                    let shadow_r = area.rect(card_x - 3., y + 5. * lift, card_w + 6., card_h + 6.);
+                    area.p.rect_filled(
+                        shadow_r,
+                        14. * area.s,
+                        Color32::from_black_alpha((125. * lift) as u8),
                     );
-                    area.fill(16., slot_y - 1.1, w - 32., 2.2, 1.1, GOLD);
-                    area.circle(16., slot_y, 3.6, GOLD);
+                    area.ambient_ellipse(
+                        area.at(x + cw * 0.5, y + height * 0.5),
+                        (cw * 0.45) * area.s,
+                        (height * 0.65) * area.s,
+                        GOLD,
+                        0.12 * lift,
+                    );
+                    area.fill(
+                        card_x,
+                        y + 1.,
+                        card_w,
+                        card_h,
+                        12.,
+                        Color32::from_rgba_unmultiplied(24, 24, 29, 246),
+                    );
+                    area.pill_outline_glow(card_x, y + 1., card_w, card_h, 12., GOLD, 0.82 * lift);
+
+                    self.glow_icon(
+                        &area,
+                        "btn_listsort_handle_normal",
+                        x + 14.,
+                        y + 30.,
+                        23.5,
+                        23.5,
+                        GOLD,
+                        GOLD,
+                        0.95 * lift,
+                    );
+                    let song = &self.lib.songs[id];
+                    let artist_disp = format_artists(song.text("artist"));
+                    let left_shift = 24.;
+                    area.art(&tex, x + 28. + left_shift, y + 30., 40. + 2. * lift, 5.);
+                    let text_x = x + 58. + left_shift;
+                    let title_w = if w >= 545. {
+                        (cw - 168. - left_shift) * 0.54
+                    } else {
+                        (w - 114. - text_x).max(84.)
+                    };
+                    area.weight("SST Medium").glow_label(
+                        text_x + 2. * lift,
+                        y + 20.,
+                        title_w,
+                        14.8,
+                        if active { GOLD } else { mix(WHITE, GOLD, 0.48 * lift) },
+                        GOLD,
+                        0.65 * lift,
+                        song.text("title"),
+                        false,
+                    );
+                    area.glow_label(
+                        text_x + 2. * lift,
+                        y + 40.,
+                        title_w,
+                        12.,
+                        mix(rgba(185), GOLD, 0.35 * lift),
+                        GOLD,
+                        0.3 * lift,
+                        &artist_disp,
+                        false,
+                    );
+                    area.glow_text(
+                        w - 90.,
+                        y + 20.,
+                        11.5,
+                        GOLD,
+                        GOLD,
+                        0.45 * lift,
+                        &clock(song.duration()),
+                    );
                 }
                 if !c.held {
-                    let (src, dst) = self.shell.queue_drag.take().unwrap();
+                    let qd = self.shell.queue_drag.take().unwrap();
                     self.shell.hold_consumed = true;
-                    if src != dst {
+                    let rest_y = top + qd.target as f32 * height - self.scroll;
+                    self.shell.queue_drop_settle = Some((qd.target, qd.drag_y - rest_y));
+                    if qd.from != qd.target {
                         self.q = self
                             .queue
-                            .update(&json!({"op":"move","from":src,"to":dst}));
+                            .update(&json!({"op":"move","from":qd.from,"to":qd.target}));
                         self.sync_bg_deck();
                         self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
                         self.save();
@@ -954,11 +1199,91 @@ impl App {
         }
     }
 }
-// Credit separators require whitespace except metadata delimiters. Keep AC/DC, R&B,
-// surname-first credits, and established artist names with an ampersand intact.
+// Smart Artist Divider Identifier: splits multi-artist credits (including `, `, `;`, `feat.`,
+// `ft.`, `x`, `×`, ` / `, ` + `, and comma-list ` & `) while protecting compound band/artist
+// names (`Tyler, The Creator`, `Earth, Wind & Fire`, `Daryl Hall & John Oates`, `AC/DC`) and
+// generational/article suffixes (`, Jr.`, `, Sr.`, `, The`).
+const PROTECTED_ARTISTS: &[&str] = &[
+    "crosby, stills, nash & young",
+    "crosby, stills & nash",
+    "tyler, the creator",
+    "earth, wind & fire",
+    "emerson, lake & palmer",
+    "blood, sweat & tears",
+    "peter, bjorn and john",
+    "peter, paul and mary",
+    "black country, new road",
+    "daryl hall & john oates",
+    "hall & oates",
+    "simon & garfunkel",
+    "kool & the gang",
+    "florence + the machine",
+    "mike + the mechanics",
+    "dan + shay",
+    "sly & the family stone",
+    "bob marley & the wailers",
+    "huey lewis & the news",
+    "gladys knight & the pips",
+    "smokey robinson & the miracles",
+    "echo & the bunnymen",
+    "mumford & sons",
+    "above & beyond",
+    "brooks & dunn",
+    "tears for fears",
+    "guns n' roses",
+    "ac/dc",
+    "r&b",
+];
+
+fn is_word_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || idx >= bytes.len() || !bytes[idx].is_ascii_alphanumeric()
+}
+
+fn is_protected_comma_suffix(after_comma: &str) -> bool {
+    let trimmed = after_comma.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    // Inverted article ("Beatles, The") only applies when "The" ends the segment,
+    // NOT when followed by another word like "Phil Collins, The Emotions" or "Daft Punk, The Weeknd".
+    if lower == "the" {
+        return true;
+    }
+    for suffix in [
+        "jr.", "jr", "sr.", "sr", "ii", "iii", "iv", "ph.d.", "phd", "inc.", "inc", "llc", "ltd.",
+        "ltd",
+    ] {
+        if let Some(rest) = lower.strip_prefix(suffix) {
+            if rest.is_empty()
+                || rest.starts_with([' ', ',', ';', '(', '[', '&', '/'])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn credits(s: &str) -> Vec<&str> {
     let lowered = s.to_ascii_lowercase();
-    let mut ids = vec![];
+    let lbytes = lowered.as_bytes();
+    // 1. Mark character byte spans belonging to protected compound artist/group names.
+    let mut protected = vec![false; lowered.len()];
+    for &entity in PROTECTED_ARTISTS {
+        let mut search_from = 0;
+        while let Some(rel) = lowered[search_from..].find(entity) {
+            let pos = search_from + rel;
+            let end = pos + entity.len();
+            let left_ok = pos == 0 || is_word_boundary(lbytes, pos - 1);
+            let right_ok = end == lbytes.len() || is_word_boundary(lbytes, end);
+            if left_ok && right_ok {
+                protected[pos..end].fill(true);
+            }
+            search_from = pos + 1;
+        }
+    }
+
+    let mut ids: Vec<(usize, usize)> = Vec::new();
+    let mut has_comma_split = false;
+
     for separator in [
         ";",
         "\0",
@@ -971,33 +1296,84 @@ fn credits(s: &str) -> Vec<&str> {
         " / ",
         " × ",
         " vs. ",
+        " vs ",
         " with ",
+        " + ",
         "、",
+        "，",
+        ", ",
         " (feat. ",
         " (ft. ",
+        " [feat. ",
+        " [ft. ",
+        " (with ",
     ] {
         for (pos, _) in lowered.match_indices(separator) {
-            ids.push((pos, separator.len()))
+            let end = pos + separator.len();
+            if protected[pos..end].iter().any(|&p| p) {
+                continue;
+            }
+            if separator == ", " && is_protected_comma_suffix(&s[end..]) {
+                continue;
+            }
+            if matches!(separator, ", " | "，" | "、") {
+                has_comma_split = true;
+            }
+            ids.push((pos, separator.len()));
         }
     }
-    ids.sort();
+
+    // Split `" & "` when it appears inside a comma-delimited multi-artist list
+    // (e.g., "Calvin Harris, Dua Lipa & Young Thug") while leaving standalone duos intact!
+    if has_comma_split {
+        for (pos, _) in lowered.match_indices(" & ") {
+            let end = pos + 3;
+            if !protected[pos..end].iter().any(|&p| p) {
+                ids.push((pos, 3));
+            }
+        }
+    }
+
+    ids.sort_unstable();
     let mut start = 0;
-    let mut names = vec![];
+    let mut names: Vec<&str> = Vec::new();
     for (pos, n) in ids {
         if pos >= start {
-            names.push(s[start..pos].trim());
+            let seg = s[start..pos].trim().trim_end_matches([')', ']']).trim();
+            if !seg.is_empty() {
+                names.push(seg);
+            }
             start = pos + n;
         }
     }
     let last = s[start..].trim();
-    names.push(if start > 0 && s.contains(" (") {
-        last.trim_end_matches(')')
+    let cleaned_last = if start > 0 && (s.contains(" (") || s.contains(" [")) {
+        last.trim_end_matches([')', ']']).trim()
     } else {
         last
-    });
-    names.retain(|s| !s.is_empty());
-    names
+    };
+    if !cleaned_last.is_empty() {
+        names.push(cleaned_last);
+    }
+    // Deduplicate case-insensitively while preserving original order & casing
+    let mut dedup: Vec<&str> = Vec::with_capacity(names.len());
+    for name in names {
+        if !dedup.iter().any(|x| x.eq_ignore_ascii_case(name)) {
+            dedup.push(name);
+        }
+    }
+    dedup
 }
+
+fn format_artists(s: &str) -> String {
+    let parts = credits(s);
+    if parts.len() > 1 {
+        parts.join(" · ")
+    } else {
+        s.to_owned()
+    }
+}
+
 #[test]
 fn split_credits() {
     assert_eq!(credits("AC/DC"), ["AC/DC"]);
@@ -1006,4 +1382,26 @@ fn split_credits() {
         ["Daryl Hall & John Oates"]
     );
     assert_eq!(credits("One (feat. Two x Three)"), ["One", "Two", "Three"]);
+    assert_eq!(credits("Phil Collins, Disney"), ["Phil Collins", "Disney"]);
+    assert_eq!(
+        format_artists("Phil Collins, Disney"),
+        "Phil Collins · Disney"
+    );
+    assert_eq!(
+        credits("Tyler, The Creator, Kali Uchis"),
+        ["Tyler, The Creator", "Kali Uchis"]
+    );
+    assert_eq!(
+        credits("Earth, Wind & Fire, The Emotions"),
+        ["Earth, Wind & Fire", "The Emotions"]
+    );
+    assert_eq!(
+        credits("Calvin Harris, Dua Lipa & Young Thug"),
+        ["Calvin Harris", "Dua Lipa", "Young Thug"]
+    );
+    assert_eq!(credits("Sammy Davis, Jr."), ["Sammy Davis, Jr."]);
+    assert_eq!(
+        credits("Florence + The Machine"),
+        ["Florence + The Machine"]
+    );
 }

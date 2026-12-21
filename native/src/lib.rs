@@ -2,11 +2,15 @@ mod analysis;
 #[cfg(target_os = "android")]
 mod android_bt;
 mod app;
+mod artist_art;
 mod artwork;
 #[cfg(any(windows, target_os = "linux"))]
 mod disc;
 mod draw;
+mod dsd_mod;
 mod dsp;
+#[cfg(windows)]
+mod asio;
 #[cfg(windows)]
 mod exclusive;
 #[cfg(windows)]
@@ -106,18 +110,23 @@ fn launch(mut opts: eframe::NativeOptions, assets: PathBuf, folder: PathBuf) {
     opts.stencil_buffer = 0;
     opts.viewport = egui::ViewportBuilder::default()
         .with_title("Walkman")
-        .with_inner_size([444., 750.])
+        .with_inner_size([1180., 760.])
         .with_min_inner_size([308., 490.])
         .with_icon(icon);
     opts.run_and_return = false;
-    if std::env::var("WM_PREVIEW").as_deref() == Ok("tablet") {
+    let preview = std::env::var("WM_PREVIEW").ok();
+    if preview.as_deref() == Some("tablet") {
         opts.viewport = opts.viewport.with_inner_size([850., 682.]);
-    }
-    if std::env::var("WM_PREVIEW")
-        .unwrap_or_default()
-        .starts_with("wide")
-    {
+    } else if preview.as_deref().is_some_and(|p| p.starts_with("wide")) {
         opts.viewport = opts.viewport.with_inner_size([1100., 780.]);
+    } else if preview.is_some() {
+        opts.viewport = opts.viewport.with_inner_size([444., 750.]);
+    } else {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            // WMC-style immersive borderless fullscreen on desktop launch (F11 / Alt+Enter to toggle).
+            opts.viewport = opts.viewport.with_fullscreen(true);
+        }
     }
     let result = eframe::run_native(
         "Walkman",

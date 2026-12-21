@@ -21,7 +21,7 @@ impl App {
         );
         c.text(180., y + 152., 13., GOLD, &self.song().label());
         let why = if dsd {
-            "This file needs conversion to 88.2 kHz PCM. Native DSD output is unavailable."
+            "This DSD track plays natively on DSD-capable DACs (ASIO / DoP / USB Bit-Perfect), or via Near-DSD DXD PCM otherwise."
         } else if self.opts.exclusive {
             "The device could not open this format in exclusive mode. Playback is paused."
         } else {
@@ -534,7 +534,7 @@ impl App {
             }
             self.save();
             self.route.clear();
-            if self.player.is_some() {
+            if self.is_playing() {
                 self.start();
             }
         }
@@ -543,7 +543,7 @@ impl App {
             if self.choice(b, y + 18., "WASAPI exclusive", self.opts.exclusive) {
                 if !self.opts.exclusive && !self.can_exclusive() {
                     self.notice(
-                        "Exclusive mode requires the default device, volume 120 and no IEM limit.",
+                        "Exclusive mode requires volume 120 and no IEM limit.",
                     );
                 } else {
                     self.allow_session = false;
@@ -551,7 +551,9 @@ impl App {
                     if self.opts.exclusive {
                         self.opts.equalize = false;
                         self.opts.strict = true;
-                        self.player = None;
+                        self.stop_player();
+                        self.sync_bg_deck();
+                        self.sync_os_media(true);
                         self.notice(
                             "Exclusive output may bypass volume. Lower your amplifier before pressing play.",
                         );
@@ -592,7 +594,7 @@ impl App {
         let is_current = target_id == self.id;
         let fields = [
             ("Track", t.text("title").to_string()),
-            ("Artist", t.text("artist").to_string()),
+            ("Artist", format_artists(t.text("artist"))),
             ("Album", t.text("album").to_string()),
             ("Source", t.label().to_owned()),
             (
@@ -1121,24 +1123,82 @@ impl eframe::App for App {
             self.time = time;
         }
         let (h, scale, p) = (c.h, c.s, c.p.clone());
-        if self.time < self.until {
-            let g = p.layout(
-                self.message.clone(),
-                FontId::proportional(14. * scale),
-                WHITE,
-                294. * scale,
-            );
-            let yy = h - 178. - g.size().y / scale;
-            c.fill(
-                16.,
-                yy,
-                328.,
-                g.size().y / scale + 20.,
-                14.,
-                Color32::from_black_alpha(228),
-            );
-            p.galley(c.at(30., yy + 10.), g, WHITE);
-            ctx.request_repaint_after(Duration::from_secs_f64(self.until - self.time));
+        if self.time < self.until && !self.message.is_empty() {
+            let enter = ease(((self.time - self.notice_at) / 0.24).clamp(0., 1.) as f32);
+            let exit = ease(((self.until - self.time) / 0.26).clamp(0., 1.) as f32);
+            let alpha = enter.min(exit);
+            if alpha > 0.01 {
+                let mut tc = c.clone();
+                let dy = (1. - enter) * 14. + (1. - exit) * 8.;
+                let sc = 0.95 + 0.05 * enter;
+                let max_text_w = 266.;
+                let font = FontId::new(13.2 * scale, FontFamily::Name("SST Medium".into()));
+                let g = p.layout(self.message.clone(), font, WHITE, max_text_w * scale);
+                let text_w = (g.size().x / scale).min(max_text_w);
+                let text_h = g.size().y / scale;
+                let pill_w = (text_w + 42.).clamp(124., 324.);
+                let pill_h = (text_h + 18.).max(36.);
+                let base_y = if self.shell.wide {
+                    h - 32. - pill_h
+                } else if matches!(self.page, Now | Lyrics | Tape | Volume | Welcome) {
+                    h - 116. - pill_h
+                } else {
+                    h - 94. - pill_h
+                };
+                let cx = 180.;
+                let cy = base_y + pill_h * 0.5 + dy;
+                tc.s = scale * sc;
+                tc.start = c.at(cx, cy) - vec2(cx, cy) * tc.s;
+                tc.fade(alpha);
+                let px = cx - pill_w * 0.5;
+                let py = cy - pill_h * 0.5;
+                let rad = (pill_h * 0.5).min(18.);
+                let pill_rect = tc.rect(px, py, pill_w, pill_h);
+                // Soft elevated ambient shadow + dark frosted Walkman obsidian capsule + luminous gold rim
+                tc.p.rect_filled(
+                    pill_rect.expand(2.5 * tc.s).translate(vec2(0., 3. * tc.s)),
+                    (rad + 2.5) * tc.s,
+                    Color32::from_black_alpha((118. * alpha) as u8),
+                );
+                tc.fill(
+                    px,
+                    py,
+                    pill_w,
+                    pill_h,
+                    rad,
+                    Color32::from_rgba_unmultiplied(15, 16, 21, 242),
+                );
+                tc.p.rect_stroke(
+                    pill_rect,
+                    rad * tc.s,
+                    Stroke::new(
+                        1.0 * tc.s,
+                        Color32::from_rgba_unmultiplied(245, 206, 121, (148. * alpha) as u8),
+                    ),
+                    StrokeKind::Inside,
+                );
+                // Leading Walkman gold status pulse dot
+                let dot_x = px + 16.;
+                tc.ambient_glow(tc.at(dot_x, cy), 11. * tc.s, GOLD, 0.28 * alpha);
+                tc.circle(dot_x, cy, 3.0, GOLD);
+                let tx = px + 26.;
+                let ty = cy - text_h * 0.5;
+                tc.p.galley(tc.at(tx, ty), g, WHITE);
+                // Tap or click anywhere on the toast capsule to dismiss early
+                if ctx.input(|i| i.pointer.primary_clicked()) {
+                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                        if pill_rect.contains(pos) {
+                            self.until = self.time + 0.24;
+                        }
+                    }
+                }
+            }
+            if enter < 0.999 || exit < 0.999 {
+                ctx.request_repaint();
+            } else {
+                let wait = ((self.until - self.time) - 0.26).max(0.016);
+                ctx.request_repaint_after(Duration::from_secs_f64(wait));
+            }
         }
         if let Some(t0) = bench_t0 {
             self.shell.bench.push(t0.elapsed().as_secs_f32() * 1000.);

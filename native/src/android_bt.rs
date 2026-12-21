@@ -720,6 +720,26 @@ pub fn pretty_path(path: &std::path::Path) -> String {
 }
 
 static LAST_UI_FRAME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEDIA_WAKE: std::sync::OnceLock<
+    std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+> = std::sync::OnceLock::new();
+
+pub fn register_media_wake(wake: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>) {
+    let _ = MEDIA_WAKE.set(wake);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_wm_nativeplayer_WmActivity_nativeWakeMediaController(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    if let Some(w) = MEDIA_WAKE.get() {
+        if let Ok(mut seq) = w.0.lock() {
+            *seq = seq.wrapping_add(1);
+            w.1.notify_all();
+        }
+    }
+}
 
 fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -732,7 +752,21 @@ pub fn note_ui_frame() {
     LAST_UI_FRAME_MS.store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn is_activity_foreground() -> bool {
+    java(|e, a| {
+        let cls = e.get_object_class(a)?;
+        Ok(e
+            .call_static_method(cls, "isForeground", "()Z", &[])?
+            .z()?)
+    })
+    .unwrap_or(true)
+}
+
+#[allow(dead_code)]
 pub fn ui_is_backgrounded() -> bool {
+    if !is_activity_foreground() {
+        return true;
+    }
     let last = LAST_UI_FRAME_MS.load(std::sync::atomic::Ordering::Relaxed);
     last > 0 && epoch_ms().saturating_sub(last) >= 350
 }
@@ -745,6 +779,8 @@ pub fn update_media_notification(
     pos_ms: i64,
     dur_ms: i64,
     art_bytes: Option<&[u8]>,
+    shuffled: bool,
+    repeat_mode: u8,
 ) {
     let _ = java(|e, a| {
         let j_title = e.new_string(title)?;
@@ -757,7 +793,7 @@ pub fn update_media_notification(
         e.call_method(
             a,
             "updateMediaNotification",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ[B)V",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ[BZI)V",
             &[
                 JValue::Object(&j_title),
                 JValue::Object(&j_artist),
@@ -766,10 +802,114 @@ pub fn update_media_notification(
                 JValue::Long(pos_ms.max(0)),
                 JValue::Long(dur_ms.max(0)),
                 JValue::Object(&j_art),
+                JValue::Bool(u8::from(shuffled)),
+                JValue::Int(i32::from(repeat_mode.min(2))),
             ],
         )?;
         Ok(())
     });
+}
+
+/// Android 14+ Bit-Perfect USB DAC DoP v1.1 bridge (`WmDsdAudioTrack`).
+pub fn open_bitperfect_dop(dop_rate: u32, channels: u16) -> usize {
+    java(|e, a| {
+        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+        let n = e
+            .call_static_method(
+                cls,
+                "openBitPerfectDop",
+                "(Landroid/content/Context;II)I",
+                &[
+                    JValue::Object(a),
+                    JValue::Int(dop_rate as i32),
+                    JValue::Int(i32::from(channels)),
+                ],
+            )?
+            .i()?;
+        Ok(n.max(0) as usize)
+    })
+    .unwrap_or(0)
+}
+
+pub fn write_bitperfect_dop(bytes: &[u8]) -> i32 {
+    java(|e, a| {
+        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+        let arr = e.byte_array_from_slice(bytes)?;
+        let arr_obj = JObject::from(arr);
+        let n = e
+            .call_static_method(
+                cls,
+                "writeBytes",
+                "([B)I",
+                &[JValue::Object(&arr_obj)],
+            )?
+            .i()?;
+        Ok(n)
+    })
+    .unwrap_or(-1)
+}
+
+pub fn pause_bitperfect_dop() {
+    let _ = java(|e, a| {
+        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+        e.call_static_method(cls, "pause", "()V", &[])?;
+        Ok(())
+    });
+}
+
+pub fn resume_bitperfect_dop() {
+    let _ = java(|e, a| {
+        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+        e.call_static_method(cls, "resume", "()V", &[])?;
+        Ok(())
+    });
+}
+
+pub fn flush_bitperfect_dop() {
+    let _ = java(|e, a| {
+        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+        e.call_static_method(cls, "flush", "()V", &[])?;
+        Ok(())
+    });
+}
+
+pub fn played_bitperfect_dop() -> u64 {
+    java(|e, a| {
+        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+        let n = e
+            .call_static_method(cls, "getPlaybackFrames", "()J", &[])?
+            .j()?;
+        Ok(n.max(0) as u64)
+    })
+    .unwrap_or(0)
+}
+
+pub fn close_bitperfect_dop() {
+    let _ = java(|e, a| {
+        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+        e.call_static_method(cls, "close", "()V", &[])?;
+        Ok(())
+    });
+}
+
+fn find_app_class<'a, 'b>(
+    e: &mut jni::JNIEnv<'a>,
+    activity: &JObject<'b>,
+    class_name: &str,
+) -> jni::errors::Result<jni::objects::JClass<'a>> {
+    let loader = e
+        .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let j_name = e.new_string(class_name)?;
+    let cls_obj = e
+        .call_method(
+            &loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&j_name)],
+        )?
+        .l()?;
+    Ok(jni::objects::JClass::from(cls_obj))
 }
 
 pub fn poll_media_command() -> Option<String> {
@@ -835,6 +975,33 @@ pub fn https_get_text(url: &str) -> Result<String, String> {
     } else {
         Err("Unable to reach GitHub Releases.".into())
     }
+}
+
+pub fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let bytes = java(|e, a| {
+        let cls = e.get_object_class(a)?;
+        let j_url = e.new_string(url)?;
+        let j_acc = e.new_string(accept)?;
+        let obj = e
+            .call_static_method(
+                cls,
+                "httpsGetBytes",
+                "(Ljava/lang/String;Ljava/lang/String;I)[B",
+                &[
+                    JValue::Object(&j_url),
+                    JValue::Object(&j_acc),
+                    JValue::Int(max_bytes.min(4 * 1024 * 1024) as i32),
+                ],
+            )?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let arr = jni::objects::JByteArray::from(obj);
+        let data = e.convert_byte_array(arr)?;
+        Ok(Some(data))
+    })?;
+    bytes.ok_or_else(|| "HTTPS fetch returned empty response".into())
 }
 
 pub fn download_and_install_apk(

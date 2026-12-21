@@ -123,12 +123,14 @@ impl App {
     }
     fn apply_dsp(&mut self) {
         self.save();
-        if let Some(player) = &self.player {
-            player.update_dsp(crate::dsp::LiveConfig {
-                direct: !self.opts.equalize || self.opts.exclusive,
-                bands: self.opts.bands,
-                fx: self.opts.fx,
-            });
+        if let Ok(guard) = self.player.lock() {
+            if let Some(player) = guard.as_ref() {
+                player.update_dsp(crate::dsp::LiveConfig {
+                    direct: !self.opts.equalize || self.opts.exclusive,
+                    bands: self.opts.bands,
+                    fx: self.opts.fx,
+                });
+            }
         }
     }
     fn use_dsp(&mut self, on: bool) {
@@ -139,7 +141,16 @@ impl App {
             self.opts.strict = false;
             self.allow_session = false;
         }
-        if was_exclusive && self.player.is_some() {
+        // Only restart stream on Bluetooth/speakers if required (exclusive/native DSD transition);
+        // on DSD-capable DACs at unity volume, hand off seamlessly when toggling DSD Remastering ON.
+        let need_dsd_dac_handoff = on
+            && self.opts.fx.dsd_remastering
+            && self.song().bits() != 1
+            && !self.route.starts_with("PCM → Native DSD")
+            && self.volume() == 120
+            && self.shell.ceiling == 120
+            && crate::playback::has_native_dsd_dac(&self.opts);
+        if (was_exclusive || self.song().bits() == 1 || need_dsd_dac_handoff) && self.is_playing() {
             self.save();
             self.route.clear();
             self.start();

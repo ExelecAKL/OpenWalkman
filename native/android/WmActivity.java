@@ -32,14 +32,21 @@ public class WmActivity extends NativeActivity {
     private static final ConcurrentLinkedQueue<String> PICKED_FOLDERS = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<String> MEDIA_COMMANDS = new ConcurrentLinkedQueue<>();
     private static volatile boolean RUNNING = false;
+    private static volatile boolean FOREGROUND = false;
     private static volatile long UPDATE_DONE_BYTES = 0L;
     private static volatile long UPDATE_TOTAL_BYTES = 0L;
     private static volatile int UPDATE_PHASE = 0; // 0=idle, 1=downloading, 2=launched, 3=error
     private static volatile String UPDATE_ERROR = "";
     private static volatile String PENDING_APK_NAME = null;
 
+    private static native void nativeWakeMediaController();
+
     public static boolean isRunning() {
         return RUNNING;
+    }
+
+    public static boolean isForeground() {
+        return FOREGROUND;
     }
 
     public static String pollPickedFolder() {
@@ -49,6 +56,10 @@ public class WmActivity extends NativeActivity {
     public static void enqueueMediaCommand(String cmd) {
         if (cmd != null && !cmd.isEmpty()) {
             MEDIA_COMMANDS.add(cmd);
+            try {
+                nativeWakeMediaController();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -65,6 +76,9 @@ public class WmActivity extends NativeActivity {
     }
 
     private void ensurePersistentService() {
+        if (WmMediaService.isRunning()) {
+            return;
+        }
         try {
             Context ctx = getApplicationContext();
             SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -73,9 +87,11 @@ public class WmActivity extends NativeActivity {
             svc.putExtra("title", prefs.getString("title", "Walkman"));
             svc.putExtra("artist", prefs.getString("artist", "Ready to play"));
             svc.putExtra("format", prefs.getString("format", "WALKMAN"));
-            svc.putExtra("playing", false);
+            svc.putExtra("playing", prefs.getBoolean("playing", false));
             svc.putExtra("pos_ms", prefs.getLong("pos_ms", 0L));
             svc.putExtra("dur_ms", prefs.getLong("dur_ms", 0L));
+            svc.putExtra("shuffled", prefs.getBoolean("shuffled", false));
+            svc.putExtra("repeat", prefs.getInt("repeat", 0));
             if (Build.VERSION.SDK_INT >= 26) {
                 ctx.startForegroundService(svc);
             } else {
@@ -124,7 +140,20 @@ public class WmActivity extends NativeActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        FOREGROUND = true;
+    }
+
+    @Override
+    protected void onPause() {
+        FOREGROUND = false;
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        FOREGROUND = false;
         RUNNING = false;
         super.onDestroy();
     }
@@ -147,7 +176,9 @@ public class WmActivity extends NativeActivity {
         final boolean playing,
         final long posMs,
         final long durMs,
-        final byte[] artBytes
+        final byte[] artBytes,
+        final boolean shuffled,
+        final int repeatMode
     ) {
         try {
             final Context ctx = getApplicationContext();
@@ -177,33 +208,47 @@ public class WmActivity extends NativeActivity {
                 .putBoolean("playing", playing)
                 .putLong("pos_ms", posMs)
                 .putLong("dur_ms", durMs)
+                .putBoolean("shuffled", shuffled)
+                .putInt("repeat", repeatMode)
                 .putBoolean("has_art", artBytes != null && artBytes.length > 0)
                 .apply();
 
-            Intent svc = new Intent(ctx, WmMediaService.class);
-            svc.setAction(WmMediaService.ACTION_UPDATE);
-            svc.putExtra("title", safeTitle);
-            svc.putExtra("artist", safeArtist);
-            svc.putExtra("format", safeFormat);
-            svc.putExtra("playing", playing);
-            svc.putExtra("pos_ms", posMs);
-            svc.putExtra("dur_ms", durMs);
+            if (!WmMediaService.updateInProcess(
+                safeTitle,
+                safeArtist,
+                safeFormat,
+                playing,
+                posMs,
+                durMs,
+                shuffled,
+                repeatMode
+            )) {
+                Intent svc = new Intent(ctx, WmMediaService.class);
+                svc.setAction(WmMediaService.ACTION_UPDATE);
+                svc.putExtra("title", safeTitle);
+                svc.putExtra("artist", safeArtist);
+                svc.putExtra("format", safeFormat);
+                svc.putExtra("playing", playing);
+                svc.putExtra("pos_ms", posMs);
+                svc.putExtra("dur_ms", durMs);
+                svc.putExtra("shuffled", shuffled);
+                svc.putExtra("repeat", repeatMode);
 
-            try {
-                if (Build.VERSION.SDK_INT >= 26) {
-                    ctx.startForegroundService(svc);
-                } else {
-                    ctx.startService(svc);
-                }
-            } catch (Throwable ignored) {
                 try {
-                    ctx.startService(svc);
-                } catch (Throwable ignored2) {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        ctx.startForegroundService(svc);
+                    } else {
+                        ctx.startService(svc);
+                    }
+                } catch (Throwable ignored) {
+                    try {
+                        ctx.startService(svc);
+                    } catch (Throwable ignored2) {
+                    }
                 }
+                WmCassetteWidget.updateAll(ctx);
+                WmStandardWidget.updateAll(ctx);
             }
-
-            WmCassetteWidget.updateAll(ctx);
-            WmStandardWidget.updateAll(ctx);
         } catch (Throwable ignored) {
         }
     }
@@ -344,7 +389,7 @@ public class WmActivity extends NativeActivity {
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(12000);
             conn.setReadTimeout(15000);
-            conn.setRequestProperty("User-Agent", "OpenWalkman/1.0.0");
+            conn.setRequestProperty("User-Agent", "OpenWalkman/1.5.0");
             conn.setRequestProperty("Accept", "application/vnd.github+json");
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
@@ -362,6 +407,40 @@ public class WmActivity extends NativeActivity {
             }
         } catch (Throwable t) {
             return "ERR:" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    public static byte[] httpsGetBytes(String urlStr, String accept, int maxBytes) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("User-Agent", "OpenWalkman/1.5.0");
+            if (accept != null && !accept.isEmpty()) {
+                conn.setRequestProperty("Accept", accept);
+            }
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                return null;
+            }
+            int cap = Math.max(4096, Math.min(maxBytes, 4 * 1024 * 1024));
+            try (InputStream is = new BufferedInputStream(conn.getInputStream());
+                 ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    baos.write(buf, 0, n);
+                    if (baos.size() > cap) return null;
+                }
+                return baos.toByteArray();
+            }
+        } catch (Throwable t) {
+            return null;
         } finally {
             if (conn != null) conn.disconnect();
         }

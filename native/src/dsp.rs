@@ -204,7 +204,7 @@ impl Effects {
         if direct {
             "Direct"
         } else if self.dsd_remastering {
-            "DSD Remastering"
+            "DSD64 Remastering → PCM"
         } else if self.clear_audio_plus {
             "ClearAudio+"
         } else {
@@ -289,6 +289,7 @@ impl Biquad {
         self.a2 = (1.0 - alpha) / norm;
         self.active = true;
     }
+    #[allow(dead_code)]
     fn set_lowpass(&mut self, hz: f64, rate: f64, q: f64) {
         let f = hz.clamp(10.0, rate * 0.46);
         let w = std::f64::consts::TAU * f / rate;
@@ -357,13 +358,8 @@ pub struct Chain {
     // ClearAudio+ VPT Studio stage side high-pass
     vpt_side_hp: Biquad,
 
-    // DSD Remastering: 2x oversampled 2nd-order noise-shaped Sigma-Delta + analog reconstruction LPF
-    dsd_prev_in: [f64; 2],
-    dsd_int1: [f64; 2],
-    dsd_int2: [f64; 2],
-    dsd_last_q: [f64; 2],
-    dsd_lpf1: Biquad,
-    dsd_lpf2: Biquad,
+    // Universal 1-bit DSD64 Remastering engine (lazily allocated when enabled: 5th-order 1-bit ΔΣ + Kaiser FIR).
+    dsd_remaster: Option<Box<crate::dsd_mod::UniversalDsdRemaster>>,
 }
 
 impl Chain {
@@ -411,21 +407,17 @@ impl Chain {
 
             vpt_side_hp: Biquad::identity(),
 
-            dsd_prev_in: [0.0; 2],
-            dsd_int1: [0.0; 2],
-            dsd_int2: [0.0; 2],
-            dsd_last_q: [0.0; 2],
-            dsd_lpf1: Biquad::identity(),
-            dsd_lpf2: Biquad::identity(),
+            dsd_remaster: if !cfg.direct && cfg.fx.dsd_remastering {
+                Some(Box::new(crate::dsd_mod::UniversalDsdRemaster::new(
+                    rate.max(8000),
+                )))
+            } else {
+                None
+            },
         };
         s.dsee_hp_in.set_highpass(4200.0, f, 0.707);
         s.dsee_hp_air.set_highpass(9500.0, f, 0.707);
         s.vpt_side_hp.set_highpass(180.0, f, 0.707);
-        // 2x oversampled analog-style reconstruction low-pass (smooth Bessel-like Q=0.58)
-        let os_rate = f * 2.0;
-        let lpf_hz = (f * 0.44).min(26000.0);
-        s.dsd_lpf1.set_lowpass(lpf_hz, os_rate, 0.58);
-        s.dsd_lpf2.set_lowpass(lpf_hz * 1.08, os_rate, 0.58);
         s.apply_coefficients();
         s
     }
@@ -438,9 +430,13 @@ impl Chain {
         let reset_dsd = !self.cfg.fx.dsd_remastering && cfg.fx.dsd_remastering;
         self.cfg = cfg;
         if reset_dsd {
-            self.dsd_int1 = [0.0; 2];
-            self.dsd_int2 = [0.0; 2];
-            self.dsd_last_q = [0.0; 2];
+            if let Some(eng) = &mut self.dsd_remaster {
+                eng.reset();
+            } else {
+                self.dsd_remaster = Some(Box::new(crate::dsd_mod::UniversalDsdRemaster::new(
+                    self.rate,
+                )));
+            }
         }
         self.apply_coefficients();
     }
@@ -491,30 +487,13 @@ impl Chain {
             let mut r = dry[1] as f64;
 
             if fx.dsd_remastering {
-                // Exclusive DSD Remastering Engine:
-                // 2x oversampled 2nd-order noise-shaped ΔΣ stage + analog reconstruction LPF.
-                let ins = [l, r];
-                let mut outs = [0.0f64; 2];
-                for ch in 0..2 {
-                    let mid_in = 0.5 * (self.dsd_prev_in[ch] + ins[ch]);
-                    self.dsd_prev_in[ch] = ins[ch];
-                    let mut y = 0.0;
-                    for &sample in &[mid_in, ins[ch]] {
-                        // Gently scaled input into 2nd-order ΔΣ loop with ultra-fine soft-step quantizer
-                        // (32-level noise-shaped analog dither at 2x rate pushes error into ultrasonic band).
-                        let err = sample - self.dsd_last_q[ch];
-                        self.dsd_int1[ch] = (self.dsd_int1[ch] + 0.5 * err).clamp(-1.5, 1.5);
-                        self.dsd_int2[ch] =
-                            (self.dsd_int2[ch] + 0.5 * (self.dsd_int1[ch] - self.dsd_last_q[ch]))
-                                .clamp(-1.5, 1.5);
-                        let q = (self.dsd_int2[ch] * 24.0).round() / 24.0;
-                        self.dsd_last_q[ch] = q;
-                        let f1 = self.dsd_lpf1.tick(ch, q);
-                        y = self.dsd_lpf2.tick(ch, f1);
-                    }
-                    // Gentle analog linearity warmth
-                    outs[ch] = y / (1.0 + 0.012 * y * y);
-                }
+                // Universal 1-bit DSD64 Remastering Engine:
+                // Genuine 5th-order 1-bit ΔΣ modulator + 2-stage Kaiser FIR PCM reconstruction (< -115 dBFS).
+                let rate = self.rate;
+                let eng = self.dsd_remaster.get_or_insert_with(|| {
+                    Box::new(crate::dsd_mod::UniversalDsdRemaster::new(rate))
+                });
+                let outs = eng.tick_stereo(l, r);
                 l = outs[0];
                 r = outs[1];
             } else if fx.clear_audio_plus {

@@ -15,7 +15,8 @@
 [![Release](https://img.shields.io/github/v/release/ExelecAKL/OpenWalkman?color=F5CE79&label=Walkman&style=for-the-badge)](https://github.com/ExelecAKL/OpenWalkman/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%20x64-Android%20ARM64-18191E?style=for-the-badge&logoColor=F5CE79)](#downloads)
 [![Built with Rust](https://img.shields.io/badge/Built%20in-Rust-F5CE79?style=for-the-badge&logo=rust&logoColor=14110B)](#architecture--signal-path)
-[![Audio](https://img.shields.io/badge/PCM%20384kHz%20%7C%20DSD256-Bit--Transparent-18191E?style=for-the-badge)](#audiophile-specifications)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F5CE79?style=for-the-badge)](LICENSE)
+[![Audio](https://img.shields.io/badge/PCM%20384kHz%20%7C%20Native%20DSD512-Bit--Transparent-18191E?style=for-the-badge)](#audiophile-specifications)
 
 <br />
 
@@ -67,7 +68,7 @@ Instead of wrapping a browser engine, every pixel and every audio sample runs di
 - **Playlists, Drag-to-Reorder Queue & Quick Actions** — Long-press, right-click, or tap `⋮` on any track to Play Next, queue, favorite, create custom playlists, or inspect bit-depth and sample-rate details.
 - **Timed Lyrics & Word Sync** — Drop `.lrc`, enhanced `.elrc`, or `.ttml` files alongside your tracks for gold word-by-word highlighting, tap-to-seek, and `±0.1 s` offset nudging.
 - **Sony Headphone Integration** — Displays transparent studio renders and live battery/codec/listening-mode controls for paired Sony WH/WF/LinkBuds/ULT peripherals.
-- **Persistent Background Playback & OS Media Controls** — Native Windows SMTC & Android foreground playback service with lock-screen artwork, notification controls, and wake-lock persistence.
+- **Persistent Background Playback & Full Lock-Screen Controls** — Native Windows SMTC & Android foreground playback service with lock-screen artwork, Play/Pause, Next/Previous, **Shuffle**, **Repeat (`Off / All / Once`)**, timeline scrubbing, and wake-lock persistence.
 - **Seamless Auto-Updates** — Quietly checks GitHub Releases on launch and presents an obsidian update prompt with a golden sound-pulse updater on both Windows (automatic handoff) and Android (native APK upgrade prompt).
 
 ---
@@ -78,14 +79,15 @@ For audiophiles who care about what happens to every bit between storage and hea
 
 ```mermaid
 flowchart LR
-    A["Storage\nFLAC · WAV · AIFF · ALAC\nDSF · DFF · MP3 · AAC · OGG"] --> B["Dedicated Decode Thread\nExact PCM / DSD64-256\n0 ms Gapless Preload"]
-    B --> C{"Direct Source\nEnabled?"}
-    C -- "Yes (Bit-Exact)" --> D["Zero-Modification\nPass-Through"]
-    C -- "No (DSP Active)" --> E["64-bit f64 DSP Engine\n10-Band EQ · DSEE Ultimate™\nDC Phase · Vinyl · Dynamic Norm\nΔΣ DSD Remastering"]
-    D --> F{"Output Route"}
-    E --> F
-    F -- "Windows Exclusive" --> G["WASAPI Exclusive\nExact 16/24-bit Packing\nStrict Sample-Rate Lock"]
-    F -- "Shared / Mobile" --> H["WASAPI Shared / Android Oboe\nFFT Resampler (only when required)\n120-Step Walkman Volume Dial"]
+    A["Storage\nFLAC · WAV · AIFF · ALAC\nDSF · DFF (DSD64–512) · MP3 · AAC"] --> B{"Source Type"}
+    B -- "Native 1-Bit DSD\n(DSD-Capable DAC)" --> C["RawDsd Bit-Exact Stream\nWindows ASIO Native DSD\nWASAPI Exclusive DoP v1.1\nAndroid 14+ Bit-Perfect USB DoP"]
+    B -- "DSD on Non-DSD Output\n(Auto Near-DSD)" --> D["64-bit Sinc FIR Near-DSD\n352.8 kHz DXD → 176.4 → 88.2 kHz\n+6 dB SACD Ref · Peak Guard"]
+    B -- "PCM" --> E{"Direct Source?"}
+    D --> E
+    E -- "Yes (Bit-Exact)" --> F["Zero-Modification\nPass-Through"]
+    E -- "No (DSP Active)" --> G["64-bit f64 DSP Engine\n10-Band EQ · DSEE Ultimate™\nDC Phase · Vinyl · Dynamic Norm\nΔΣ DSD Remastering"]
+    F --> H["WASAPI Exclusive / ASIO /\nShared PCM / Android Oboe"]
+    G --> H
 ```
 
 ---
@@ -96,7 +98,7 @@ flowchart LR
 | :--- | :--- |
 | **Supported Formats** | `FLAC`, `WAV`, `AIFF`, `ALAC`, `MP3`, `AAC`, `Ogg Vorbis`, plus `DSF` & uncompressed `DFF` |
 | **PCM Resolution** | **8 kHz – 384 kHz**, **16-bit / 24-bit** integer native path; strict sample-rate matching prevents silent OS resampling |
-| **DSD Support** | **DSD64 (2.8 MHz)**, **DSD128 (5.6 MHz)**, **DSD256 (11.2 MHz)** filtered cleanly to 88.2 kHz PCM with explicit user opt-in |
+| **Native DSD Playback** | Automatic zero-settings **1-bit Native DSD64 / DSD128 / DSD256 / DSD512** (separate from Sound → DSD Remastering): **Windows ASIO Native DSD** (`ASIOSTDSDInt8`), **Windows WASAPI Exclusive DoP v1.1** (`176.4 / 352.8 / 705.6 kHz`), and **Android 14+ Bit-Perfect USB DAC DoP** (`MIXER_BEHAVIOR_BIT_PERFECT`), with automatic **Near-DSD DXD (`352.8 → 176.4 → 88.2 kHz`)** fallback + embedded `.dsf` ID3v2 tags & cover art |
 | **WASAPI Exclusive (Windows)** | Direct hardware endpoint negotiation with verified 16-bit & 24-bit (including 24-in-32 container `wValidBitsPerSample`) packing — never silently downgrades to shared mode |
 | **Direct Source Mode** | Guaranteed bit-exact bypass verified by unit tests (`dsp::tests::direct_source_is_bit_exact_bypass`) |
 | **Gapless Playback** | Same-stream background track handoff (`0 ms` pause interval) with independent background queue progression |
@@ -104,7 +106,7 @@ flowchart LR
 | **DC Phase Linearizer** | 6 selectable low-frequency analog-amplifier phase models (`Type A` / `Type B` × `LOW` / `STANDARD` / `HIGH`) with `f64` biquad states |
 | **DSEE Ultimate™** | Real-time harmonic spectral envelope reconstruction for compressed/CD-rate sources (bit-silent on digital silence) |
 | **Vinyl Processor** | 4 selectable turntable acoustic resonance profiles (`Standard`, `Arm Resonance`, `Turntable`, `Surface Noise`) |
-| **DSD Remastering & ClearAudio+** | Real-time 1st-order `ΔΣ` oversampled remastering option & one-tap ClearAudio+ soundstage optimization |
+| **DSD Remastering & ClearAudio+** | **One Engine, Two Output Paths:** genuine real-time **5th-order 1-bit `ΔΣ` modulator** (`DSD64 / DSD128 / DSD256`, `-6.02 dB` SACD headroom, `-135 dBFS` TPDF dither) outputting raw 1-bit Native DSD / DoP directly to DSD-capable DACs, or reconstructing cleanly through a 2-stage Kaiser (`β = 12`) FIR filter (`< -110 dBFS` noise floor) on Bluetooth, speakers & standard headphones — plus one-tap ClearAudio+ |
 | **Dynamic Normalizer** | Loudness-tracking level stabilization across disparate album masters |
 | **Source Analysis** | Built-in real-time FFT spectrum, effective bit-depth inspection, peak meter, and bandwidth readout |
 | **Volume Architecture** | Iconic 120-step tactile rotary Walkman volume dial with optional **IEM Volume Limit** protection |
@@ -135,6 +137,7 @@ Grab the latest signed release from [**GitHub Releases**](https://github.com/Exe
 | `H` · `B` · `Q` · `F` | Home · Library · Play Queue · Favorites |
 | `S` · `D` · `L` · `I` · `V` | Sound & EQ · Connected Device · Lyrics · Song Info · Volume Dial |
 | `O` · `Esc` / `Backspace` | Import files · Navigate back |
+| `F11` / `Alt+Enter` | Toggle borderless PC fullscreen / windowed mode |
 | Swipe album art left / right | Fluid spring carousel track switching with next/prev peek |
 | Swipe up / down on Now Playing | Open Sound Adjustment / Open Library |
 | Long-press / Right-click / `⋮` | Open Song Action Sheet |
@@ -158,6 +161,13 @@ cargo run --locked --release --manifest-path native/Cargo.toml --bin wm-native
 - **Android ARM64 APK:** With Android SDK, NDK, and JDK configured, run `./tools/build-android-apk.ps1` to produce a zipaligned v2+v3 signed `dist/Walkman-Android-arm64.apk`.
 
 For technical deep-dives, see [Verification Notes](docs/verification.md) and [Design & Asset Reference](docs/reference.md).
+
+---
+
+## License
+
+OpenWalkman's original source code is open-sourced under the **[MIT License](LICENSE)**.
+Third-party Rust crates and fonts are documented in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), and trademark / non-code asset boundaries are detailed in [NOTICE](NOTICE).
 
 ---
 

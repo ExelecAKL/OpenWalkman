@@ -688,7 +688,7 @@ impl App {
         });
         let center = c.at(x, y);
         let half_px = half * c.s;
-        let breath = if self.player.is_some() {
+        let breath = if self.is_playing() {
             0.052 + 0.018 * (self.time as f32 * 1.4).sin()
         } else {
             0.036

@@ -56,7 +56,7 @@ pub struct App {
     id: usize,
     opts: Options,
     allow_session: bool,
-    player: Option<Player>,
+    player: std::sync::Arc<std::sync::Mutex<Option<Player>>>,
     position: f64,
     route: String,
     codec: String,
@@ -74,6 +74,7 @@ pub struct App {
     dir: f32,
     pulse: f64,
     message: String,
+    notice_at: f64,
     until: f64,
     down: Option<Pos2>,
     seek: Option<f64>,
@@ -257,7 +258,7 @@ impl App {
             allow_session: false,
             q,
             id,
-            player: None,
+            player: std::sync::Arc::new(std::sync::Mutex::new(None)),
             position: 0.,
             route: String::new(),
             codec: String::new(),
@@ -275,6 +276,7 @@ impl App {
             dir: 1.,
             pulse: -1.,
             message: String::new(),
+            notice_at: -1.,
             until: -1.,
             down: None,
             seek: None,
@@ -424,6 +426,8 @@ impl App {
             };
         }
         if std::env::var_os("WM_PREVIEW").is_none() {
+            app.sync_bg_deck();
+            app.spawn_media_supervisor(ctx.clone());
             app.scan(false);
         } else {
             app.shell.ready = true;
@@ -513,7 +517,8 @@ impl App {
     }
     fn notice(&mut self, text: impl Into<String>) {
         self.message = text.into();
-        self.until = self.time + 3.5;
+        self.notice_at = self.time;
+        self.until = self.time + 3.0;
     }
     fn goto(&mut self, page: Page) {
         if page == Headphones {
@@ -617,6 +622,27 @@ impl App {
             }
         }
     }
+    fn is_playing(&self) -> bool {
+        self.player
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| !p.is_paused()))
+            .unwrap_or(false)
+    }
+    fn has_player(&self) -> bool {
+        self.player.lock().ok().is_some_and(|g| g.is_some())
+    }
+    fn stop_player(&mut self) {
+        let old = self.player.lock().ok().and_then(|mut g| g.take());
+        drop(old);
+    }
+    fn set_player(&mut self, p: Player) {
+        let old = self.player.lock().ok().and_then(|mut g| g.replace(p));
+        drop(old);
+    }
+    fn take_player(&mut self) -> Option<Player> {
+        self.player.lock().ok().and_then(|mut g| g.take())
+    }
     fn sync_bg_deck(&self) {
         if let Ok(mut deck) = self.shell.bg_deck.lock() {
             let order: Vec<usize> = self.q["order"]
@@ -625,12 +651,28 @@ impl App {
                 .flatten()
                 .filter_map(|v| v.as_u64().map(|x| x as usize))
                 .collect();
+            let original: Vec<usize> = self.q["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect();
             deck.index = self.q["index"].as_u64().unwrap_or(0) as usize;
+            deck.preload_index = deck.index;
             deck.repeat = self.q["repeat"].as_u64().unwrap_or(0) as u8;
+            deck.shuffled = self.q["shuffled"] == true;
+            deck.saved_position = self.position;
+            let mut opts = self.opts.clone();
+            opts.iem_limited = self.shell.ceiling < 120;
+            deck.saved_opts = opts;
             deck.live_id = None;
             deck.live_index = None;
+            deck.queue_dirty = false;
             deck.tracks.clear();
-            for &tid in &order {
+            for &tid in order.iter().chain(original.iter()) {
+                if deck.tracks.contains_key(&tid) {
+                    continue;
+                }
                 if let Some(s) = self.lib.songs.get(tid) {
                     deck.tracks.insert(
                         tid,
@@ -649,14 +691,482 @@ impl App {
                 }
             }
             deck.order = order;
+            deck.original = original;
         }
+    }
+    fn push_os_media_info(
+        info: &BgTrackInfo,
+        playing: bool,
+        pos_s: f64,
+        shuffled: bool,
+        repeat: u8,
+        #[cfg(windows)] win_tx: Option<&std::sync::mpsc::Sender<crate::win_media::MediaMeta>>,
+    ) {
+        let cover_bytes = (!info.cover_path.as_os_str().is_empty())
+            .then(|| std::fs::read(&info.cover_path).ok())
+            .flatten();
+        #[cfg(windows)]
+        if let Some(tx) = win_tx {
+            let _ = tx.send(crate::win_media::MediaMeta {
+                title: info.title.clone(),
+                artist: info.artist.clone(),
+                album: info.album.clone(),
+                playing,
+                position_s: pos_s,
+                duration_s: info.duration,
+                art_bytes: cover_bytes.clone(),
+                shuffled,
+                repeat,
+            });
+        }
+        #[cfg(target_os = "android")]
+        crate::android_bt::update_media_notification(
+            &info.title,
+            &info.artist,
+            &info.format,
+            playing,
+            (pos_s * 1000.0) as i64,
+            (info.duration * 1000.0) as i64,
+            cover_bytes.as_deref(),
+            shuffled,
+            repeat,
+        );
+        #[cfg(not(any(windows, target_os = "android")))]
+        let _ = (info, playing, pos_s, shuffled, repeat, cover_bytes);
+    }
+    fn build_player_from_deck(
+        info: &BgTrackInfo,
+        start_sec: f64,
+        mut play_opts: Options,
+        deck: std::sync::Arc<std::sync::Mutex<BackgroundDeck>>,
+        #[cfg(windows)] win_tx: Option<std::sync::mpsc::Sender<crate::win_media::MediaMeta>>,
+    ) -> Player {
+        play_opts.track_id = info.id;
+        let my_gen = deck
+            .lock()
+            .map(|mut d| d.bump_generation())
+            .unwrap_or(1);
+        let deck_adv = deck.clone();
+        play_opts.auto_advance = Some(std::sync::Arc::new(move || {
+            let mut d = deck_adv.lock().ok()?;
+            let next = d.preload_next_for_gen(my_gen)?;
+            Some(crate::playback::NextTrack {
+                id: next.id,
+                path: next.path,
+                bits: next.bits,
+            })
+        }));
+        let deck_live = deck.clone();
+        #[cfg(windows)]
+        let win_live = win_tx.clone();
+        play_opts.on_track_live = Some(std::sync::Arc::new(move |new_id| {
+            let snap = deck_live
+                .lock()
+                .ok()
+                .and_then(|mut d| d.commit_track_live_for_gen(my_gen, new_id));
+            if let Some((info, shuffled, repeat)) = snap {
+                Self::push_os_media_info(
+                    &info,
+                    true,
+                    0.0,
+                    shuffled,
+                    repeat,
+                    #[cfg(windows)]
+                    win_live.as_ref(),
+                );
+            }
+        }));
+        let deck_pause = deck;
+        #[cfg(windows)]
+        let win_pause = win_tx;
+        play_opts.on_pause_changed = Some(std::sync::Arc::new(move |paused, cur_sec| {
+            let snap = deck_pause.lock().ok().and_then(|mut d| {
+                if d.active_gen != my_gen {
+                    return None;
+                }
+                d.saved_position = cur_sec;
+                let info = d.current_info()?;
+                Some((info, d.shuffled, d.repeat))
+            });
+            if let Some((info, shuffled, repeat)) = snap {
+                Self::push_os_media_info(
+                    &info,
+                    !paused,
+                    cur_sec,
+                    shuffled,
+                    repeat,
+                    #[cfg(windows)]
+                    win_pause.as_ref(),
+                );
+            }
+        }));
+        Player::play(info.path.clone(), start_sec, info.bits, play_opts)
+    }
+    fn spawn_media_supervisor(&self, ctx: Context) {
+        #[derive(Clone, Copy, Debug)]
+        #[allow(dead_code)]
+        enum BgCmd {
+            Play,
+            Pause,
+            Toggle,
+            Next,
+            Prev,
+            SeekMs(i64),
+            ToggleShuffle,
+            SetShuffle(bool),
+            CycleRepeat,
+            SetRepeat(u8),
+        }
+        let wake = self.shell.media_wake.clone();
+        let deck = self.shell.bg_deck.clone();
+        let player_slot = self.player.clone();
+        #[cfg(windows)]
+        let win_rx = self.shell.win_media.as_ref().map(|b| b.clone_receiver());
+        #[cfg(windows)]
+        let win_tx = self.shell.win_media.as_ref().map(|b| b.clone_sender());
+
+        let _ = std::thread::Builder::new()
+            .name("wm-media-supervisor".into())
+            .spawn(move || {
+                let mut seen_seq = 0u64;
+                loop {
+                    {
+                        let Ok(guard) = wake.0.lock() else { break };
+                        if *guard == seen_seq {
+                            let (g, _) = wake
+                                .1
+                                .wait_timeout(guard, Duration::from_millis(250))
+                                .unwrap_or_else(|e| e.into_inner());
+                            seen_seq = *g;
+                        } else {
+                            seen_seq = *guard;
+                        }
+                    }
+                    let mut batch: Vec<BgCmd> = Vec::new();
+                    #[cfg(windows)]
+                    if let Some(rx_arc) = &win_rx {
+                        if let Ok(rx) = rx_arc.lock() {
+                            while let Ok(c) = rx.try_recv() {
+                                batch.push(match c {
+                                    crate::win_media::MediaCommand::Play => BgCmd::Play,
+                                    crate::win_media::MediaCommand::Pause
+                                    | crate::win_media::MediaCommand::Stop => BgCmd::Pause,
+                                    crate::win_media::MediaCommand::Toggle => BgCmd::Toggle,
+                                    crate::win_media::MediaCommand::Next => BgCmd::Next,
+                                    crate::win_media::MediaCommand::Prev => BgCmd::Prev,
+                                    crate::win_media::MediaCommand::SetShuffle(v) => {
+                                        BgCmd::SetShuffle(v)
+                                    }
+                                    crate::win_media::MediaCommand::SetRepeat(m) => {
+                                        BgCmd::SetRepeat(m)
+                                    }
+                                    crate::win_media::MediaCommand::SeekMs(ms) => {
+                                        BgCmd::SeekMs(ms)
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    while let Some(raw) = crate::android_bt::poll_media_command() {
+                        match raw.as_str() {
+                            "play" => batch.push(BgCmd::Play),
+                            "pause" | "stop" => batch.push(BgCmd::Pause),
+                            "toggle" => batch.push(BgCmd::Toggle),
+                            "next" => batch.push(BgCmd::Next),
+                            "prev" => batch.push(BgCmd::Prev),
+                            "shuffle" => batch.push(BgCmd::ToggleShuffle),
+                            "repeat" => batch.push(BgCmd::CycleRepeat),
+                            other => {
+                                if let Some(ms_str) = other.strip_prefix("seek:") {
+                                    if let Ok(ms) = ms_str.parse::<i64>() {
+                                        batch.push(BgCmd::SeekMs(ms));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    for cmd in batch {
+                        let (has_p, is_playing_now, live_sec) = player_slot
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref().map(|p| {
+                                    let m = p.meter.lock().ok();
+                                    let paused = m.as_ref().is_some_and(|x| x.paused);
+                                    let sec = m.as_ref().map_or(0.0, |x| x.seconds);
+                                    (true, !paused, sec)
+                                })
+                            })
+                            .unwrap_or((false, false, 0.0));
+
+                        let resolved = match cmd {
+                            BgCmd::Toggle => {
+                                if is_playing_now {
+                                    BgCmd::Pause
+                                } else {
+                                    BgCmd::Play
+                                }
+                            }
+                            other => other,
+                        };
+
+                        match resolved {
+                            BgCmd::Pause => {
+                                if has_p && is_playing_now {
+                                    if let Ok(mut d) = deck.lock() {
+                                        d.saved_position = live_sec;
+                                    }
+                                    if let Ok(g) = player_slot.lock() {
+                                        if let Some(p) = g.as_ref() {
+                                            p.set_paused(true);
+                                        }
+                                    }
+                                    if let Some((info, shuf, rep)) = deck
+                                        .lock()
+                                        .ok()
+                                        .and_then(|d| Some((d.current_info()?, d.shuffled, d.repeat)))
+                                    {
+                                        Self::push_os_media_info(
+                                            &info,
+                                            false,
+                                            live_sec,
+                                            shuf,
+                                            rep,
+                                            #[cfg(windows)]
+                                            win_tx.as_ref(),
+                                        );
+                                    }
+                                }
+                            }
+                            BgCmd::Play => {
+                                if has_p {
+                                    if !is_playing_now {
+                                        if let Ok(g) = player_slot.lock() {
+                                            if let Some(p) = g.as_ref() {
+                                                p.set_paused(false);
+                                            }
+                                        }
+                                        if let Some((info, shuf, rep)) = deck
+                                            .lock()
+                                            .ok()
+                                            .and_then(|d| {
+                                                Some((d.current_info()?, d.shuffled, d.repeat))
+                                            })
+                                        {
+                                            Self::push_os_media_info(
+                                                &info,
+                                                true,
+                                                live_sec,
+                                                shuf,
+                                                rep,
+                                                #[cfg(windows)]
+                                                win_tx.as_ref(),
+                                            );
+                                        }
+                                    }
+                                } else if let Some((info, pos, opts, shuf, rep)) = deck
+                                    .lock()
+                                    .ok()
+                                    .and_then(|d| {
+                                        let info = d.current_info()?;
+                                        let pos = d.saved_position.clamp(0.0, info.duration.max(0.0));
+                                        Some((
+                                            info,
+                                            pos,
+                                            d.saved_opts.clone(),
+                                            d.shuffled,
+                                            d.repeat,
+                                        ))
+                                    })
+                                {
+                                    let new_p = Self::build_player_from_deck(
+                                        &info,
+                                        pos,
+                                        opts,
+                                        deck.clone(),
+                                        #[cfg(windows)]
+                                        win_tx.clone(),
+                                    );
+                                    let old = player_slot.lock().ok().and_then(|mut g| g.replace(new_p));
+                                    drop(old);
+                                    Self::push_os_media_info(
+                                        &info,
+                                        true,
+                                        pos,
+                                        shuf,
+                                        rep,
+                                        #[cfg(windows)]
+                                        win_tx.as_ref(),
+                                    );
+                                }
+                            }
+                            BgCmd::Next => {
+                                if let Some((info, shuf, rep)) = deck.lock().ok().and_then(|mut d| {
+                                    let info = d.step_next(false)?;
+                                    Some((info, d.shuffled, d.repeat))
+                                }) {
+                                    if has_p {
+                                        if let Ok(g) = player_slot.lock() {
+                                            if let Some(p) = g.as_ref() {
+                                                p.send_action(crate::playback::BgAction::Jump(
+                                                    crate::playback::NextTrack {
+                                                        id: info.id,
+                                                        path: info.path.clone(),
+                                                        bits: info.bits,
+                                                    },
+                                                    0.0,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Self::push_os_media_info(
+                                        &info,
+                                        has_p,
+                                        0.0,
+                                        shuf,
+                                        rep,
+                                        #[cfg(windows)]
+                                        win_tx.as_ref(),
+                                    );
+                                }
+                            }
+                            BgCmd::Prev => {
+                                let cur_sec = if has_p {
+                                    live_sec
+                                } else {
+                                    deck.lock().map(|d| d.saved_position).unwrap_or(0.0)
+                                };
+                                if let Some((info, sec, shuf, rep)) =
+                                    deck.lock().ok().and_then(|mut d| {
+                                        let (info, s) = d.step_prev(cur_sec)?;
+                                        Some((info, s, d.shuffled, d.repeat))
+                                    })
+                                {
+                                    if has_p {
+                                        if let Ok(g) = player_slot.lock() {
+                                            if let Some(p) = g.as_ref() {
+                                                p.send_action(crate::playback::BgAction::Jump(
+                                                    crate::playback::NextTrack {
+                                                        id: info.id,
+                                                        path: info.path.clone(),
+                                                        bits: info.bits,
+                                                    },
+                                                    sec,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Self::push_os_media_info(
+                                        &info,
+                                        has_p,
+                                        sec,
+                                        shuf,
+                                        rep,
+                                        #[cfg(windows)]
+                                        win_tx.as_ref(),
+                                    );
+                                }
+                            }
+                            BgCmd::SeekMs(ms) => {
+                                if let Some((info, sec, shuf, rep)) =
+                                    deck.lock().ok().and_then(|mut d| {
+                                        let info = d.current_info()?;
+                                        let s = (ms as f64 / 1000.0).clamp(0.0, info.duration.max(0.0));
+                                        d.saved_position = s;
+                                        d.queue_dirty = true;
+                                        Some((info, s, d.shuffled, d.repeat))
+                                    })
+                                {
+                                    if has_p && is_playing_now {
+                                        if let Ok(g) = player_slot.lock() {
+                                            if let Some(p) = g.as_ref() {
+                                                p.send_action(crate::playback::BgAction::Jump(
+                                                    crate::playback::NextTrack {
+                                                        id: info.id,
+                                                        path: info.path.clone(),
+                                                        bits: info.bits,
+                                                    },
+                                                    sec,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Self::push_os_media_info(
+                                        &info,
+                                        is_playing_now,
+                                        sec,
+                                        shuf,
+                                        rep,
+                                        #[cfg(windows)]
+                                        win_tx.as_ref(),
+                                    );
+                                }
+                            }
+                            BgCmd::ToggleShuffle | BgCmd::SetShuffle(_) => {
+                                if let Some((info, pos, shuf, rep)) =
+                                    deck.lock().ok().and_then(|mut d| {
+                                        match resolved {
+                                            BgCmd::SetShuffle(v) => d.set_shuffle(v),
+                                            _ => d.toggle_shuffle(),
+                                        }
+                                        let info = d.current_info()?;
+                                        let pos = if has_p { live_sec } else { d.saved_position };
+                                        Some((info, pos, d.shuffled, d.repeat))
+                                    })
+                                {
+                                    Self::push_os_media_info(
+                                        &info,
+                                        is_playing_now,
+                                        pos,
+                                        shuf,
+                                        rep,
+                                        #[cfg(windows)]
+                                        win_tx.as_ref(),
+                                    );
+                                }
+                            }
+                            BgCmd::CycleRepeat | BgCmd::SetRepeat(_) => {
+                                if let Some((info, pos, shuf, rep)) =
+                                    deck.lock().ok().and_then(|mut d| {
+                                        match resolved {
+                                            BgCmd::SetRepeat(m) => d.set_repeat(m),
+                                            _ => d.cycle_repeat(),
+                                        }
+                                        let info = d.current_info()?;
+                                        let pos = if has_p { live_sec } else { d.saved_position };
+                                        Some((info, pos, d.shuffled, d.repeat))
+                                    })
+                                {
+                                    Self::push_os_media_info(
+                                        &info,
+                                        is_playing_now,
+                                        pos,
+                                        shuf,
+                                        rep,
+                                        #[cfg(windows)]
+                                        win_tx.as_ref(),
+                                    );
+                                }
+                            }
+                            BgCmd::Toggle => {}
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            });
     }
     fn sync_os_media(&mut self, force: bool) {
         if std::env::var_os("WM_PREVIEW").is_some() {
             return;
         }
-        let playing = self.player.is_some();
-        let key = (self.id, playing, self.lib.songs.len());
+        let playing = self.is_playing();
+        let shuffled = self.q["shuffled"] == true;
+        let repeat = self.q["repeat"].as_u64().unwrap_or(0) as u8;
+        let key = (self.id, playing, self.lib.songs.len(), shuffled, repeat);
         if !force && self.shell.media_sync_key == key {
             return;
         }
@@ -665,283 +1175,66 @@ impl App {
             return;
         }
         let s = self.song();
-        let title = s.text("title").to_owned();
-        let artist = s.text("artist").to_owned();
-        let album = s.text("album").to_owned();
-        let _format = s.label().to_owned();
-        let dur = s.duration();
-        let pos = self.position;
-        let art_bytes = (!s.cover.as_os_str().is_empty())
-            .then(|| std::fs::read(&s.cover).ok())
-            .flatten();
+        let info = BgTrackInfo {
+            id: self.id,
+            path: s.path.clone(),
+            bits: s.bits(),
+            title: s.text("title").to_owned(),
+            artist: s.text("artist").to_owned(),
+            album: s.text("album").to_owned(),
+            format: s.label().to_owned(),
+            duration: s.duration(),
+            cover_path: s.cover.clone(),
+        };
         #[cfg(windows)]
-        if let Some(bridge) = &self.shell.win_media {
-            bridge.update(crate::win_media::MediaMeta {
-                title: title.clone(),
-                artist: artist.clone(),
-                album: album.clone(),
-                playing,
-                position_s: pos,
-                duration_s: dur,
-                art_bytes: art_bytes.clone(),
-            });
-        }
-        #[cfg(target_os = "android")]
-        {
-            let _ = (&album,);
-            crate::android_bt::update_media_notification(
-                &title,
-                &artist,
-                &_format,
-                playing,
-                (pos * 1000.0) as i64,
-                (dur * 1000.0) as i64,
-                art_bytes.as_deref(),
-            );
-        }
-        #[cfg(not(any(windows, target_os = "android")))]
-        let _ = (title, artist, album, _format, dur, pos, art_bytes);
-    }
-    fn poll_os_media(&mut self) {
-        #[cfg(windows)]
-        {
-            let mut cmds = Vec::new();
-            if let Some(bridge) = &self.shell.win_media {
-                while let Some(cmd) = bridge.poll() {
-                    cmds.push(cmd);
-                }
-            }
-            for cmd in cmds {
-                match cmd {
-                    crate::win_media::MediaCommand::Play => {
-                        if self.player.is_none() {
-                            self.toggle();
-                        }
-                    }
-                    crate::win_media::MediaCommand::Pause => {
-                        if self.player.is_some() {
-                            self.toggle();
-                        }
-                    }
-                    crate::win_media::MediaCommand::Toggle => self.toggle(),
-                    crate::win_media::MediaCommand::Next => self.step("next"),
-                    crate::win_media::MediaCommand::Prev => self.step("prev"),
-                    crate::win_media::MediaCommand::Stop => {
-                        if self.player.is_some() {
-                            self.toggle();
-                        }
-                    }
-                }
-            }
-        }
-        #[cfg(target_os = "android")]
-        {
-            while let Some(cmd) = crate::android_bt::poll_media_command() {
-                match cmd.as_str() {
-                    "play" => {
-                        if self.player.is_none() {
-                            self.toggle();
-                        }
-                    }
-                    "pause" | "stop" => {
-                        if self.player.is_some() {
-                            self.toggle();
-                        }
-                    }
-                    "toggle" => self.toggle(),
-                    "next" => self.step("next"),
-                    "prev" => self.step("prev"),
-                    other => {
-                        if let Some(ms_str) = other.strip_prefix("seek:") {
-                            if let Ok(ms) = ms_str.parse::<f64>() {
-                                self.jump(ms / 1000.0);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let win_tx = self.shell.win_media.as_ref().map(|b| b.clone_sender());
+        Self::push_os_media_info(
+            &info,
+            playing,
+            self.position,
+            shuffled,
+            repeat,
+            #[cfg(windows)]
+            win_tx.as_ref(),
+        );
     }
     fn start(&mut self) {
         self.shell.tail = None;
-        self.player = None;
+        self.stop_player();
         if self.lib.songs.is_empty() {
             return;
         }
         if self.opts.exclusive && !self.can_exclusive() {
             self.opts.exclusive = false;
-            self.notice("Exclusive mode requires unity volume and the default device");
+            self.notice("Exclusive mode requires unity volume and no IEM limit");
             return;
         }
         self.sync_bg_deck();
         let mut play_opts = self.opts.clone();
-        play_opts.track_id = self.id;
-        let deck_adv = self.shell.bg_deck.clone();
-        play_opts.auto_advance = Some(std::sync::Arc::new(move || {
-            let mut d = deck_adv.lock().ok()?;
-            if d.order.is_empty() {
-                return None;
-            }
-            let next_idx = if d.repeat == 2 {
-                d.index
-            } else if d.index + 1 < d.order.len() {
-                d.index + 1
-            } else if d.repeat == 1 {
-                0
-            } else {
-                return None;
-            };
-            let next_id = *d.order.get(next_idx)?;
-            let info = d.tracks.get(&next_id)?.clone();
-            d.index = next_idx;
-            Some(crate::playback::NextTrack {
-                id: info.id,
-                path: info.path,
-                bits: info.bits,
-            })
-        }));
-        let deck_live = self.shell.bg_deck.clone();
+        play_opts.iem_limited = self.shell.ceiling < 120;
+        let s = self.song();
+        let info = BgTrackInfo {
+            id: self.id,
+            path: s.path.clone(),
+            bits: s.bits(),
+            title: s.text("title").to_owned(),
+            artist: s.text("artist").to_owned(),
+            album: s.text("album").to_owned(),
+            format: s.label().to_owned(),
+            duration: s.duration(),
+            cover_path: s.cover.clone(),
+        };
         #[cfg(windows)]
-        let win_handle = self.shell.win_media.as_ref().map(|b| b.clone_sender());
-        play_opts.on_track_live = Some(std::sync::Arc::new(move |new_id| {
-            let info = if let Ok(mut d) = deck_live.lock() {
-                d.live_id = Some(new_id);
-                if let Some(pos) = d.order.iter().position(|&x| x == new_id) {
-                    d.live_index = Some(pos);
-                }
-                d.tracks.get(&new_id).cloned()
-            } else {
-                None
-            };
-            if let Some(info) = info {
-                let cover_bytes = (!info.cover_path.as_os_str().is_empty())
-                    .then(|| std::fs::read(&info.cover_path).ok())
-                    .flatten();
-                #[cfg(target_os = "android")]
-                crate::android_bt::update_media_notification(
-                    &info.title,
-                    &info.artist,
-                    &info.format,
-                    true,
-                    0,
-                    (info.duration * 1000.0) as i64,
-                    cover_bytes.as_deref(),
-                );
-                #[cfg(windows)]
-                if let Some(tx) = &win_handle {
-                    let _ = tx.send(crate::win_media::MediaMeta {
-                        title: info.title,
-                        artist: info.artist,
-                        album: info.album,
-                        playing: true,
-                        position_s: 0.0,
-                        duration_s: info.duration,
-                        art_bytes: cover_bytes,
-                    });
-                }
-                #[cfg(not(any(windows, target_os = "android")))]
-                let _ = (info, cover_bytes);
-            }
-        }));
-        #[cfg(target_os = "android")]
-        {
-            let deck_cmd = self.shell.bg_deck.clone();
-            play_opts.bg_command = Some(std::sync::Arc::new(move |cur_sec| {
-                if !crate::android_bt::ui_is_backgrounded() {
-                    return None;
-                }
-                let cmd = crate::android_bt::poll_media_command()?;
-                match cmd.as_str() {
-                    "pause" | "stop" => Some(crate::playback::BgAction::Pause),
-                    "play" => Some(crate::playback::BgAction::Play),
-                    "toggle" => Some(crate::playback::BgAction::Toggle),
-                    "next" => {
-                        let mut d = deck_cmd.lock().ok()?;
-                        if d.order.is_empty() {
-                            return None;
-                        }
-                        let next_idx = (d.index + 1) % d.order.len();
-                        let next_id = *d.order.get(next_idx)?;
-                        let info = d.tracks.get(&next_id)?.clone();
-                        d.index = next_idx;
-                        Some(crate::playback::BgAction::Jump(
-                            crate::playback::NextTrack {
-                                id: info.id,
-                                path: info.path,
-                                bits: info.bits,
-                            },
-                            0.0,
-                        ))
-                    }
-                    "prev" => {
-                        let mut d = deck_cmd.lock().ok()?;
-                        if d.order.is_empty() {
-                            return None;
-                        }
-                        let target_idx = if cur_sec > 3.0 {
-                            d.index
-                        } else if d.index > 0 {
-                            d.index - 1
-                        } else {
-                            d.order.len() - 1
-                        };
-                        let target_id = *d.order.get(target_idx)?;
-                        let info = d.tracks.get(&target_id)?.clone();
-                        d.index = target_idx;
-                        Some(crate::playback::BgAction::Jump(
-                            crate::playback::NextTrack {
-                                id: info.id,
-                                path: info.path,
-                                bits: info.bits,
-                            },
-                            0.0,
-                        ))
-                    }
-                    other => {
-                        let ms_str = other.strip_prefix("seek:")?;
-                        let ms = ms_str.parse::<f64>().ok()?;
-                        let d = deck_cmd.lock().ok()?;
-                        let cur_id = *d.order.get(d.index)?;
-                        let info = d.tracks.get(&cur_id)?.clone();
-                        Some(crate::playback::BgAction::Jump(
-                            crate::playback::NextTrack {
-                                id: info.id,
-                                path: info.path,
-                                bits: info.bits,
-                            },
-                            (ms / 1000.0).clamp(0.0, info.duration.max(0.0)),
-                        ))
-                    }
-                }
-            }));
-            let deck_pause = self.shell.bg_deck.clone();
-            play_opts.on_pause_changed = Some(std::sync::Arc::new(move |paused, cur_sec| {
-                let info = deck_pause.lock().ok().and_then(|d| {
-                    let id = d.live_id.or_else(|| d.order.get(d.index).copied())?;
-                    d.tracks.get(&id).cloned()
-                });
-                if let Some(info) = info {
-                    let cover_bytes = (!info.cover_path.as_os_str().is_empty())
-                        .then(|| std::fs::read(&info.cover_path).ok())
-                        .flatten();
-                    crate::android_bt::update_media_notification(
-                        &info.title,
-                        &info.artist,
-                        &info.format,
-                        !paused,
-                        (cur_sec * 1000.0) as i64,
-                        (info.duration * 1000.0) as i64,
-                        cover_bytes.as_deref(),
-                    );
-                }
-            }));
-        }
-        self.player = Some(Player::play(
-            self.song().path.clone(),
+        let win_tx = self.shell.win_media.as_ref().map(|b| b.clone_sender());
+        let p = Self::build_player_from_deck(
+            &info,
             self.position,
-            self.song().bits(),
             play_opts,
-        ));
+            self.shell.bg_deck.clone(),
+            #[cfg(windows)]
+            win_tx,
+        );
+        self.set_player(p);
         self.route.clear();
         self.sync_os_media(true);
     }
@@ -952,8 +1245,32 @@ impl App {
             self.choose_folder();
             return;
         }
-        if self.player.is_some() {
-            self.player = None;
+        if self.is_playing() {
+            // Instant (< 5 ms), click-free in-place pause keeping decoder & hardware warm.
+            if self.opts.exclusive {
+                self.stop_player();
+                if let Ok(mut d) = self.shell.bg_deck.lock() {
+                    d.saved_position = self.position;
+                }
+                self.sync_bg_deck();
+            } else {
+                if let Ok(g) = self.player.lock() {
+                    if let Some(p) = g.as_ref() {
+                        p.set_paused(true);
+                    }
+                }
+                if let Ok(mut d) = self.shell.bg_deck.lock() {
+                    d.saved_position = self.position;
+                }
+            }
+            self.sync_os_media(true);
+        } else if self.has_player() {
+            // Instant (< 5 ms) resume directly from exact paused sample!
+            if let Ok(g) = self.player.lock() {
+                if let Some(p) = g.as_ref() {
+                    p.set_paused(false);
+                }
+            }
             self.sync_os_media(true);
         } else {
             self.start();
@@ -964,8 +1281,12 @@ impl App {
             return;
         }
         self.position = seconds.clamp(0., self.song().duration());
-        if self.player.is_some() {
+        if self.is_playing() {
             self.start();
+        } else {
+            self.stop_player();
+            self.sync_bg_deck();
+            self.sync_os_media(true);
         }
         self.manual_until = 0.;
     }
@@ -977,7 +1298,7 @@ impl App {
         self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
         self.q = self.queue.update(&msg);
         let id = self.q["id"].as_u64().unwrap_or(0) as usize;
-        self.player = None;
+        self.stop_player();
         if self.id != id && id < self.lib.songs.len() {
             self.shell.graph = None;
             self.shell.analysis = None;
@@ -1000,7 +1321,7 @@ impl App {
     fn step(&mut self, op: &str) {
         self.command(
             json!({"op":op,"seconds":self.position}),
-            self.player.is_some() || op == "end",
+            self.is_playing() || op == "end",
         );
     }
     fn select(&mut self, id: usize, page: Page, items: &[usize]) {
@@ -1097,49 +1418,84 @@ impl App {
         }
         #[cfg(target_os = "android")]
         crate::android_bt::note_ui_frame();
-        self.poll_os_media();
-        // Reconcile if the gapless background audio thread auto-advanced tracks while UI slept!
-        let bg_switched = self
-            .shell
-            .bg_deck
-            .lock()
-            .ok()
-            .and_then(|mut d| d.live_id.take());
-        if let Some(new_id) = bg_switched {
-            if new_id < self.lib.songs.len() && new_id != self.id {
-                self.prev = self.id;
-                self.id = new_id;
-                self.q = self.queue.update(&json!({"op": "select", "id": new_id}));
-                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
-                self.shell.graph = None;
-                self.shell.analysis = None;
-                self.change = self.time;
-                self.dir = 1.;
-                self.lines = self.song().lyrics();
-                self.manual_until = 0.;
-                self.sync_os_media(false);
+        // Reconcile any background/lock-screen Shuffle, Repeat, Seek, or Track switches!
+        let bg_sync = self.shell.bg_deck.lock().ok().and_then(|mut d| {
+            let dirty = d.queue_dirty;
+            let live_id = d.live_id.take();
+            if dirty || live_id.is_some() {
+                d.queue_dirty = false;
+                Some((
+                    dirty,
+                    live_id.or_else(|| d.current_id()),
+                    d.order.clone(),
+                    d.original.clone(),
+                    d.shuffled,
+                    d.repeat,
+                    d.seed,
+                    d.saved_position,
+                ))
+            } else {
+                None
             }
+        });
+        if let Some((dirty, new_id_opt, order, original, shuffled, repeat, seed, saved_pos)) =
+            bg_sync
+        {
+            if dirty && !original.is_empty() {
+                let target_id = new_id_opt
+                    .filter(|&x| x < self.lib.songs.len())
+                    .unwrap_or(self.id);
+                self.q = self.queue.update(&json!({
+                    "op": "restore",
+                    "items": original,
+                    "order": order,
+                    "id": target_id,
+                    "seed": seed,
+                    "repeat": repeat,
+                    "shuffled": shuffled,
+                }));
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                if !self.has_player() {
+                    self.position = saved_pos;
+                }
+            }
+            if let Some(new_id) = new_id_opt {
+                if new_id < self.lib.songs.len() && new_id != self.id {
+                    self.prev = self.id;
+                    self.id = new_id;
+                    if !dirty {
+                        self.q = self.queue.update(&json!({"op": "select", "id": new_id}));
+                    }
+                    self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                    self.shell.graph = None;
+                    self.shell.analysis = None;
+                    self.change = self.time;
+                    self.dir = 1.;
+                    self.lines = self.song().lyrics();
+                    self.manual_until = 0.;
+                }
+            }
+            self.sync_os_media(false);
         }
         let mut ended = false;
-        let mut paused_in_bg = false;
         let mut error = None;
-        if let Some(player) = &self.player {
-            let mut m = player.meter.lock().unwrap();
-            self.position = m.seconds;
-            self.route = m.path.clone();
-            if self.volume() != 120 && !self.opts.exclusive {
-                self.route = self.route.replace("Direct", "Volume");
+        if let Ok(guard) = self.player.lock() {
+            if let Some(player) = guard.as_ref() {
+                let mut m = player.meter.lock().unwrap();
+                self.position = m.seconds;
+                self.route = m.path.clone();
+                if self.volume() != 120
+                    && !self.opts.exclusive
+                    && !self.route.starts_with("Native DSD")
+                {
+                    self.route = self.route.replace("Direct", "Volume");
+                }
+                ended = m.ended;
+                error = m.error.take();
             }
-            ended = m.ended;
-            paused_in_bg = m.paused;
-            error = m.error.take();
-        }
-        if paused_in_bg {
-            self.player = None;
-            self.sync_os_media(true);
         }
         if let Some(err) = error {
-            self.player = None;
+            self.stop_player();
             self.sync_os_media(true);
             if err.starts_with("Output format mismatch")
                 || err.starts_with("Exclusive output unavailable")
@@ -1152,7 +1508,7 @@ impl App {
                 self.notice(err);
             }
         }
-        if self.player.is_none() {
+        if !self.is_playing() {
             self.shell.tail = None;
         }
         if ended {
@@ -1168,8 +1524,9 @@ impl App {
             } else if !self.route.is_empty() {
                 self.route.push_str(" · Crossfade")
             }
-        } else if self.player.is_some()
+        } else if self.is_playing()
             && !self.opts.exclusive
+            && self.song().bits() != 1
             && self.shell.fade_secs > 0
             && self.q["repeat"] != 2
         {
@@ -1180,22 +1537,27 @@ impl App {
                         || self.q["repeat"] == 1)
             });
             if more
+                && self.song().duration() > self.shell.fade_secs as f64 + 1.0
                 && self.position > self.shell.fade_secs as f64
                 && left > 0.2
                 && left <= self.shell.fade_secs as f64
             {
-                let old = self.player.take().unwrap();
-                self.opts.fade_from = Some((old.fader(), left));
-                self.command(json!({"op":"end"}), true);
-                self.opts.fade_from = None;
-                if self.player.is_some() {
-                    self.shell.tail = Some((old, left));
+                if let Some(old) = self.take_player() {
+                    // Immediately detach old stream as a fade-out tail so it can NEVER
+                    // fire auto_advance, play the N+2 track, or overwrite UI/queue state!
+                    old.detach_as_tail();
+                    self.opts.fade_from = Some((old.fader(), left));
+                    self.command(json!({"op":"end"}), true);
+                    self.opts.fade_from = None;
+                    if self.is_playing() {
+                        self.shell.tail = Some((old, left));
+                    }
                 }
             }
         }
     }
     fn showing_playback(&self) -> bool {
-        self.player.is_some() || (self.motion_preview && (0.5..4.6).contains(&self.time))
+        self.is_playing() || (self.motion_preview && (0.5..4.6).contains(&self.time))
     }
     fn cover_layout(h: f32) -> (f32, f32) {
         let cover = (h - 291.).clamp(217., 322.);
@@ -1295,7 +1657,7 @@ impl App {
                     } else if (dx >= 46. || vx >= 300.) && self.queue_neighbor(-1).is_some() {
                         self.command(
                             json!({"op": "prev", "seconds": 0.0}),
-                            self.player.is_some(),
+                            self.is_playing(),
                         );
                         self.change = -2.;
                         self.shell.album_drag_x = dx - stride;
@@ -1413,14 +1775,13 @@ impl App {
         let song = self.song();
         let star = song.favorite;
         let ticks = self.time - self.change - 2.;
-        let title_feel = c.feel(Id::new(("now-title", c.start.x as i32)), 43., meta + 7., 258., 34., GOLD);
-        let artist_feel = c.feel(Id::new(("now-artist", c.start.x as i32)), 25., meta + 41., 310., 23., GOLD);
+        let title_feel = c.feel(Id::new(("now-title", c.start.x as i32)), 41., meta + 7., 266., 34., GOLD);
         let album_feel = c.feel(Id::new(("now-album", c.start.x as i32)), 25., meta + 65., 310., 22., GOLD);
         a.face = FontFamily::Name("SST Bold".into());
         a.glow_marquee(
             41.,
             meta + 26.,
-            278.,
+            266.,
             22.,
             mix(WHITE, GOLD, title_feel.glow * 0.55),
             GOLD,
@@ -1429,17 +1790,107 @@ impl App {
             ticks,
         );
         a.face = FontFamily::Name("SST Medium".into());
-        a.glow_marquee(
-            21.,
-            meta + 53.,
-            318.,
-            15.,
-            mix(rgba(224), GOLD, artist_feel.glow * 0.72),
-            GOLD,
-            artist_feel.glow,
-            song.text("artist"),
-            ticks - 0.4,
-        );
+        let artist_raw = song.text("artist").to_owned();
+        let artist_parts: Vec<String> = credits(&artist_raw)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let artist_formatted = format_artists(&artist_raw);
+        let mut artist_clicked: Option<String> = None;
+        let mut artist_pick_all = false;
+        if artist_parts.len() > 1 {
+            let font = FontId::new(15. * a.s, FontFamily::Name("SST Medium".into()));
+            let full_w = a
+                .p
+                .layout_no_wrap(artist_formatted.clone(), font.clone(), WHITE)
+                .size()
+                .x
+                / a.s;
+            if full_w <= 314. {
+                let sep = " · ";
+                let sep_w = a
+                    .p
+                    .layout_no_wrap(sep.to_owned(), font.clone(), DIM)
+                    .size()
+                    .x
+                    / a.s;
+                let part_ws: Vec<f32> = artist_parts
+                    .iter()
+                    .map(|p| a.p.layout_no_wrap(p.clone(), font.clone(), WHITE).size().x / a.s)
+                    .collect();
+                let total_w: f32 =
+                    part_ws.iter().sum::<f32>() + sep_w * (artist_parts.len().saturating_sub(1) as f32);
+                let mut cur_x = 180. - total_w * 0.5;
+                for (i, (part, pw)) in artist_parts.iter().zip(part_ws.iter()).enumerate() {
+                    let pf = c.feel(
+                        Id::new(("now-artist-part", c.start.x as i32, i)),
+                        cur_x - 3.,
+                        meta + 41.,
+                        pw + 6.,
+                        23.,
+                        GOLD,
+                    );
+                    a.glow_label(
+                        cur_x,
+                        meta + 53.,
+                        pw + 2.,
+                        15.,
+                        mix(rgba(224), GOLD, pf.glow * 0.82),
+                        GOLD,
+                        pf.glow,
+                        part,
+                        false,
+                    );
+                    if pf.clicked {
+                        artist_clicked = Some(part.clone());
+                    }
+                    cur_x += pw;
+                    if i + 1 < artist_parts.len() {
+                        a.label(cur_x, meta + 53., sep_w + 1., 15., rgba(132), sep, false);
+                        cur_x += sep_w;
+                    }
+                }
+            } else {
+                let artist_feel =
+                    c.feel(Id::new(("now-artist", c.start.x as i32)), 21., meta + 41., 318., 23., GOLD);
+                a.glow_marquee(
+                    21.,
+                    meta + 53.,
+                    318.,
+                    15.,
+                    mix(rgba(224), GOLD, artist_feel.glow * 0.72),
+                    GOLD,
+                    artist_feel.glow,
+                    &artist_formatted,
+                    ticks - 0.4,
+                );
+                if artist_feel.clicked {
+                    artist_pick_all = true;
+                }
+            }
+        } else {
+            let artist_feel =
+                c.feel(Id::new(("now-artist", c.start.x as i32)), 25., meta + 41., 310., 23., GOLD);
+            a.glow_marquee(
+                21.,
+                meta + 53.,
+                318.,
+                15.,
+                mix(rgba(224), GOLD, artist_feel.glow * 0.72),
+                GOLD,
+                artist_feel.glow,
+                &artist_formatted,
+                ticks - 0.4,
+            );
+            if artist_feel.clicked {
+                artist_clicked = Some(
+                    artist_parts
+                        .first()
+                        .cloned()
+                        .unwrap_or(artist_raw),
+                );
+            }
+        }
         c.glow_marquee(
             21.,
             meta + 75.,
@@ -1454,8 +1905,10 @@ impl App {
         if title_feel.clicked {
             self.goto(Info)
         }
-        if artist_feel.clicked {
-            self.collection("artist", self.song().text("artist").to_owned());
+        if let Some(chosen_artist) = artist_clicked {
+            self.collection("artist", chosen_artist);
+        } else if artist_pick_all {
+            self.open_artist_picker(artist_parts);
         }
         if album_feel.clicked {
             self.collection("album", self.song().text("album").to_owned());
@@ -1656,9 +2109,13 @@ impl App {
         if shuf_feel.clicked {
             self.q = self.queue.update(&json!({"op":"shuffle"}));
             self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+            self.sync_bg_deck();
+            self.sync_os_media(true);
         }
         if rep_feel.clicked {
             self.q = self.queue.update(&json!({"op":"repeat"}));
+            self.sync_bg_deck();
+            self.sync_os_media(true);
         }
     }
     fn mini(&mut self, c: &Canvas) {
@@ -1698,7 +2155,7 @@ impl App {
             318.,
             y,
             c.p.ctx()
-                .animate_bool_with_time(Id::new("play"), self.player.is_some(), 0.34),
+                .animate_bool_with_time(Id::new("play"), self.is_playing(), 0.34),
             0.66 + play_feel.bounce * 0.04,
         );
         if play_feel.clicked || c.hit(290., y - 28., 56., 56.) {
@@ -1754,14 +2211,25 @@ mod polish_tests {
         let mut s = ScrollPhysics {
             offset: 100.,
             vel: 1000.,
-            target: None,
-            last_drag: 0.,
+            ..Default::default()
         };
         for _ in 0..90 {
             let _ = s.step(&ctx, false, false, 1., 500., 1.);
         }
         assert!(s.offset >= 100. && s.offset <= 500.);
         assert!(s.vel.abs() < 1000.);
+
+        // Verify VelocityTracker computes accurate high-speed fling velocity ignoring trailing pause < 90ms
+        let mut vt = ScrollPhysics::default();
+        vt.samples[0] = (1.000, 32.);
+        vt.samples[1] = (1.016, 36.);
+        vt.samples[2] = (1.032, 34.);
+        vt.sample_len = 3;
+        vt.last_drag = 1.032;
+        let v = vt.compute_fling_velocity(1.048);
+        assert!(v > 2500. && v <= 7200., "Unexpected fling velocity: {v}");
+        // Deliberate stop (>110ms stationary before lift) produces zero fling
+        assert_eq!(vt.compute_fling_velocity(1.200), 0.);
     }
     #[test]
     fn saved_sound_setting_json_round_trip() {
@@ -1785,5 +2253,104 @@ mod polish_tests {
         assert!(summary[0].1.contains("Relaxed"));
         assert!(summary[2].1.contains("Type B HIGH"));
         assert!(summary[4].1.contains("Turntable"));
+    }
+    #[test]
+    fn background_deck_shuffle_repeat_and_skip_work_in_background() {
+        let mut d = BackgroundDeck::default();
+        d.order = vec![0, 1, 2, 3];
+        d.original = vec![0, 1, 2, 3];
+        d.index = 1;
+        for id in 0..4 {
+            d.tracks.insert(
+                id,
+                BgTrackInfo {
+                    id,
+                    path: PathBuf::from(format!("t{id}.flac")),
+                    bits: 24,
+                    title: format!("Track {id}"),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    format: "FLAC".into(),
+                    duration: 180.0,
+                    cover_path: PathBuf::new(),
+                },
+            );
+        }
+        // Reversible shuffle keeps current track (id=1) active at index 0
+        d.toggle_shuffle();
+        assert!(d.shuffled);
+        assert_eq!(d.current_id(), Some(1));
+        assert!(d.queue_dirty);
+        d.toggle_shuffle();
+        assert!(!d.shuffled);
+        assert_eq!(d.order, vec![0, 1, 2, 3]);
+        assert_eq!(d.current_id(), Some(1));
+
+        // Repeat cycles Off (0) -> All (1) -> Once (2) -> Off (0)
+        d.cycle_repeat();
+        assert_eq!(d.repeat, 1);
+        d.cycle_repeat();
+        assert_eq!(d.repeat, 2);
+        // Repeat Once repeats same track on auto-advance (from_end=true)
+        assert_eq!(d.step_next(true).unwrap().id, 1);
+        // Manual Next skips forward even in Repeat Once
+        assert_eq!(d.step_next(false).unwrap().id, 2);
+        d.cycle_repeat();
+        assert_eq!(d.repeat, 0);
+    }
+    #[test]
+    fn crossfade_tail_and_gapless_preload_never_double_advance_or_skip_track() {
+        let mut d = BackgroundDeck::default();
+        d.order = vec![10, 11, 12]; // 10=Rapp Snitch Knishes, 11=Private Eyes, 12=Out of Touch
+        d.original = vec![10, 11, 12];
+        d.index = 0;
+        d.preload_index = 0;
+        for id in [10, 11, 12] {
+            d.tracks.insert(
+                id,
+                BgTrackInfo {
+                    id,
+                    path: PathBuf::from(format!("t{id}.flac")),
+                    bits: 24,
+                    title: format!("Track {id}"),
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    format: "FLAC".into(),
+                    duration: 200.0,
+                    cover_path: PathBuf::new(),
+                },
+            );
+        }
+        // Track 10 starts as generation G1
+        let g1 = d.bump_generation();
+
+        // 1) Without crossfade: preloading next track (11) at EOF must NOT mutate live track (10) early
+        let pre = d.preload_next_for_gen(g1).unwrap();
+        assert_eq!(pre.id, 11);
+        assert_eq!(d.current_id(), Some(10));
+        assert!(d.live_id.is_none());
+        assert!(!d.queue_dirty);
+        // Only when audio reaches boundary does commit_track_live switch to 11
+        let (live_info, _, _) = d.commit_track_live_for_gen(g1, 11).unwrap();
+        assert_eq!(live_info.id, 11);
+        assert_eq!(d.current_id(), Some(11));
+
+        // 2) With crossfade: reset to Track 10 (g_a), then crossfade advances to Track 11 (g_b)
+        d.index = 0;
+        d.preload_index = 0;
+        d.live_id = None;
+        d.queue_dirty = false;
+        let g_a = d.bump_generation();
+        // Crossfade starts Track 11 -> index becomes 1 and generation bumps to g_b
+        d.index = 1;
+        let g_b = d.bump_generation();
+        assert_ne!(g_a, g_b);
+        // Stale Track 10 crossfade tail hitting EOF MUST NOT advance to Track 12 or hijack UI!
+        assert!(d.preload_next_for_gen(g_a).is_none());
+        assert!(d.commit_track_live_for_gen(g_a, 12).is_none());
+        assert_eq!(d.current_id(), Some(11));
+        assert!(d.live_id.is_none());
+        // Meanwhile active Track 11 (g_b) cleanly preloads Track 12 when IT reaches EOF
+        assert_eq!(d.preload_next_for_gen(g_b).unwrap().id, 12);
     }
 }

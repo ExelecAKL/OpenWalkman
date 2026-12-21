@@ -46,7 +46,8 @@ $javaFiles = @(
     "$root\native\android\WmMediaService.java",
     "$root\native\android\WmCassetteWidget.java",
     "$root\native\android\WmStandardWidget.java",
-    "$root\native\android\WmApkProvider.java"
+    "$root\native\android\WmApkProvider.java",
+    "$root\native\android\WmDsdAudioTrack.java"
 )
 & "$javaHome\bin\javac.exe" --release 11 -cp $androidJar -d "$work\classes" @javaFiles
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

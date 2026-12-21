@@ -323,6 +323,50 @@ fn win_http_open_request(
     Ok((session, connect, req, content_len))
 }
 
+/// Reusable zero-crate native HTTPS binary GET (Windows WinHTTP / Android HttpURLConnection).
+/// Used for lightweight background fetches such as artist portraits.
+pub fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        win_https_get_bytes(url, accept, max_bytes)
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_bt::https_get_bytes(url, accept, max_bytes)
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        let _ = (url, accept, max_bytes);
+        Err("HTTPS fetch unavailable on this target".into())
+    }
+}
+
+#[cfg(windows)]
+fn win_https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use windows::Win32::Networking::WinHttp::{WinHttpReadData, WinHttpSetTimeouts};
+    let (_s, _c, req, _) = win_http_open_request(url, accept)?;
+    unsafe {
+        let _ = WinHttpSetTimeouts(req.0, 5000, 6000, 6000, 8000);
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let mut read = 0u32;
+        unsafe {
+            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
+                .map_err(|e| format!("Failed reading HTTPS body: {e}"))?;
+        }
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+        if out.len() > max_bytes {
+            return Err("HTTPS response exceeded size cap".into());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(windows)]
 fn win_https_get_text(url: &str) -> Result<String, String> {
     use windows::Win32::Networking::WinHttp::WinHttpReadData;

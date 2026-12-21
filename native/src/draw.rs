@@ -430,6 +430,35 @@ impl Canvas {
         self.p.add(m);
     }
 
+    /// Renders crisp 4-tap luminous glyph edges + core text WITHOUT adding an unclipped ambient smoke bloom.
+    /// Used by `glow_marquee` strips so edge fading never multiplies unclipped background smoke.
+    pub fn glow_galley_glyphs(
+        &self,
+        pos: Pos2,
+        galley: std::sync::Arc<text::Galley>,
+        col: Color32,
+        glow_col: Color32,
+        glow: f32,
+    ) {
+        let g = glow.clamp(0., 1.3);
+        if g > 0.015 {
+            if self.glint < 0.02 || g > self.glint * 0.90 {
+                let edge = add_glow(mix(glow_col, WHITE, 0.28), 0.046 * g);
+                if edge != Color32::TRANSPARENT {
+                    let d = 0.95 * self.s;
+                    for off in [vec2(d, d), vec2(-d, d), vec2(d, -d), vec2(-d, -d)] {
+                        self.p
+                            .galley_with_override_text_color(pos + off, galley.clone(), edge);
+                    }
+                }
+            }
+            let core = mix(col, WHITE, (0.14 * g).min(0.22));
+            self.p.galley_with_override_text_color(pos, galley, core);
+            return;
+        }
+        self.p.galley(pos, galley, col);
+    }
+
     pub fn glow_galley(
         &self,
         pos: Pos2,
@@ -449,20 +478,7 @@ impl Canvas {
                 glow_col,
                 0.042 * g,
             );
-            // Skip multi-tap glyph scatter during full-screen entrance wavefront glint for 120fps reveals;
-            // keep 4 balanced micro-taps on active hover/click for crisp luminous letter edges.
-            if self.glint < 0.02 || g > self.glint * 0.90 {
-                let edge = add_glow(mix(glow_col, WHITE, 0.28), 0.046 * g);
-                if edge != Color32::TRANSPARENT {
-                    let d = 0.95 * self.s;
-                    for off in [vec2(d, d), vec2(-d, d), vec2(d, -d), vec2(-d, -d)] {
-                        self.p
-                            .galley_with_override_text_color(pos + off, galley.clone(), edge);
-                    }
-                }
-            }
-            let core = mix(col, WHITE, (0.14 * g).min(0.22));
-            self.p.galley_with_override_text_color(pos, galley, core);
+            self.glow_galley_glyphs(pos, galley, col, glow_col, g);
             return;
         }
         self.p.galley(pos, galley, col);
@@ -975,39 +991,65 @@ impl Canvas {
         let pos = self.at(x - run * t, y) - vec2(0., g.size().y / 2.);
         let viewport_limit = self.p.clip_rect();
         let viewport = self.rect(x, y - size * 1.45, w, size * 2.9);
-        let fade = (12. * self.s).round();
+        // Emit AT MOST ONE restrained luminance glow strictly constrained inside the visible marquee
+        // viewport (never centered on off-screen title length, never stacked across fade strips!).
+        let g_clamped = glow.clamp(0., 1.3);
+        if g_clamped > 0.015 {
+            self.ambient_ellipse(
+                viewport.center(),
+                (w * 0.44).min(length * 0.48).max(18.) * self.s,
+                (g.size().y * 0.85).max(11. * self.s),
+                glow_col,
+                0.026 * g_clamped,
+            );
+        }
+        let fade = (16. * self.s).round().min(viewport.width() * 0.24);
         let left = if t > 0.005 { fade } else { 0. };
         let right = fade;
         let strip = |l: f32, r: f32, a: f32| {
-            if r > l {
+            if r > l && a > 0.01 {
+                let clip = Rect::from_min_max(pos2(l, viewport.top()), pos2(r, viewport.bottom()))
+                    .intersect(viewport_limit);
+                if !clip.is_positive() {
+                    return;
+                }
                 let mut sub = self.clone();
-                sub.p = self.p.with_clip_rect(
-                    Rect::from_min_max(pos2(l, viewport.top()), pos2(r, viewport.bottom()))
-                        .intersect(viewport_limit),
-                );
+                sub.p = self.p.with_clip_rect(clip);
                 sub.p.multiply_opacity(a);
-                sub.glow_galley(pos, g.clone(), col, glow_col, glow * a);
+                sub.glow_galley_glyphs(pos, g.clone(), col, glow_col, g_clamped * a);
                 if run * (1. - t) < w {
-                    sub.glow_galley(
+                    sub.glow_galley_glyphs(
                         pos + vec2(run * self.s, 0.),
                         g.clone(),
                         col,
                         glow_col,
-                        glow * a,
+                        g_clamped * a,
                     );
                 }
             }
         };
         strip(viewport.left() + left, viewport.right() - right, 1.);
-        for i in 0..5 {
-            let a = i as f32 / 5.;
-            let b = (i + 1) as f32 / 5.;
-            strip(viewport.left() + a * left, viewport.left() + b * left, a);
-            strip(
-                viewport.right() - b * right,
-                viewport.right() - a * right,
-                a,
-            );
+        const STEPS: usize = 10;
+        for i in 0..STEPS {
+            let u0 = i as f32 / STEPS as f32;
+            let u1 = (i + 1) as f32 / STEPS as f32;
+            let mid = (u0 + u1) * 0.5;
+            // Smoothstep alpha dissolve — silky transparent fade with zero banding or smoke.
+            let alpha = mid * mid * (3. - 2. * mid);
+            if left > 0.5 {
+                strip(
+                    viewport.left() + u0 * left,
+                    viewport.left() + u1 * left,
+                    alpha,
+                );
+            }
+            if right > 0.5 {
+                strip(
+                    viewport.right() - u1 * right,
+                    viewport.right() - u0 * right,
+                    alpha,
+                );
+            }
         }
         // Native VSync repaint while actively scrolling; wait cleanly during the stationary rest pause.
         if phase >= 1.50 {
@@ -1017,6 +1059,74 @@ impl Canvas {
                 (1.55 - phase).max(0.016),
             ));
         }
+    }
+
+    /// Crisp 360-degree luminous rounded-pill outline glow (used for Search pill & elevated cards).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pill_outline_glow(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        tint: Color32,
+        glow: f32,
+    ) {
+        let rect = self.rect(x, y, w, h);
+        let rad = (r * self.s).clamp(1., rect.height().min(rect.width()) * 0.5);
+        // Clean subtle idle perimeter border
+        let idle_a = (26. * (1. - glow.clamp(0., 1.) * 0.5) * self.opacity) as u8;
+        if idle_a > 1 {
+            self.p.rect_stroke(
+                rect,
+                rad,
+                Stroke::new(0.85 * self.s, Color32::from_rgba_unmultiplied(255, 255, 255, idle_a)),
+                StrokeKind::Inside,
+            );
+        }
+        let g = glow.clamp(0., 1.35) * self.opacity;
+        if g < 0.01 {
+            return;
+        }
+        // Trace exact rounded-pill perimeter into a single smooth multi-ring additive glow mesh!
+        const PER_CORNER: usize = 12;
+        const TOTAL: usize = PER_CORNER * 4;
+        let corners = [
+            (pos2(rect.right() - rad, rect.top() + rad), -std::f32::consts::FRAC_PI_2),
+            (pos2(rect.right() - rad, rect.bottom() - rad), 0.0),
+            (pos2(rect.left() + rad, rect.bottom() - rad), std::f32::consts::FRAC_PI_2),
+            (pos2(rect.left() + rad, rect.top() + rad), std::f32::consts::PI),
+        ];
+        let mut pts = [(Pos2::ZERO, Vec2::ZERO); TOTAL];
+        for (ci, &(cc, a0)) in corners.iter().enumerate() {
+            for k in 0..PER_CORNER {
+                let t = k as f32 / (PER_CORNER - 1) as f32;
+                let ang = a0 + t * std::f32::consts::FRAC_PI_2;
+                let n = vec2(ang.cos(), ang.sin());
+                pts[ci * PER_CORNER + k] = (cc + n * rad, n);
+            }
+        }
+        let hot_col = mix(tint, WHITE, (0.34 * g).min(0.42));
+        let outer_w = (4.6 + 2.8 * g.min(1.2)) * self.s;
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve(TOTAL * 4);
+        mesh.indices.reserve(TOTAL * 18);
+        for &(pt, n) in &pts {
+            mesh.colored_vertex(pt - n * (1.8 * self.s), Color32::TRANSPARENT);
+            mesh.colored_vertex(pt - n * (0.25 * self.s), add_glow(hot_col, (0.76 * g).min(0.95)));
+            mesh.colored_vertex(pt + n * (1.15 * self.s), add_glow(tint, (0.42 * g).min(0.75)));
+            mesh.colored_vertex(pt + n * outer_w, Color32::TRANSPARENT);
+        }
+        for k in 0..TOTAL {
+            let a = (k * 4) as u32;
+            let b = (((k + 1) % TOTAL) * 4) as u32;
+            for band in 0..3u32 {
+                mesh.add_triangle(a + band, a + band + 1, b + band + 1);
+                mesh.add_triangle(a + band, b + band + 1, b + band);
+            }
+        }
+        self.p.add(mesh);
     }
 
     pub fn glass(&self, x: f32, y: f32, r: f32, main: bool) -> Feel {

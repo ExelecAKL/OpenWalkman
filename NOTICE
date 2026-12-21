@@ -1,0 +1,37 @@
+OpenWalkman — Legal Notice, Trademarks & Asset Scope
+====================================================
+
+1. Scope of the MIT License
+---------------------------
+The MIT License in the root `LICENSE` file applies strictly to all original
+source code, DSP algorithms, build scripts, installer manifests, and
+documentation authored for the OpenWalkman project (`src/`, `native/src/`,
+`native/android/`, `setup/src/`, `tools/`, `installer/`, `docs/`).
+
+2. Trademarks & Non-Affiliation
+-------------------------------
+OpenWalkman is an independent, non-commercial, community-built open-source
+tribute project. It is NOT affiliated with, endorsed by, sponsored by, or
+officially connected with Sony Group Corporation, Sony Corporation, or any of
+their subsidiaries.
+
+The following names, marks, and logos are registered trademarks or trademarks
+of their respective owners and are NOT licensed under the MIT License:
+- Sony®, Walkman®, DSEE Ultimate™, ClearAudio+™, LDAC™, and associated product
+  names / industrial design marks — Sony Group Corporation / Sony Corporation.
+- SST™ typeface — Sony Corporation / Monotype Imaging Inc.
+- Hi-Res Audio logo — Japan Audio Society (JAS) / Sony Corporation.
+
+3. Third-Party Branded Visual & Font Assets
+-------------------------------------------
+Any third-party trademarks, product renders, icons, or font files referenced or
+bundled for tribute fidelity remain the exclusive property of their respective
+copyright and trademark holders and are excluded from the MIT License grant.
+If you fork, rebrand, or commercially redistribute this project, you must
+replace all third-party trademarks, logos, device renders, and non-OFL fonts
+with your own original assets.
+
+4. Third-Party Open-Source Software
+-----------------------------------
+OpenWalkman builds on open-source libraries listed in `THIRD_PARTY_LICENSES.md`.
+All third-party libraries remain governed by their respective licenses.

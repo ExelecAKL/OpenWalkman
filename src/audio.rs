@@ -23,13 +23,23 @@ pub enum Stream {
     },
 }
 impl Stream {
-    pub fn new(mut source: impl MediaSource + 'static, start: f64) -> Result<(Self, Value), String> {
+    pub fn new(source: impl MediaSource + 'static, start: f64) -> Result<(Self, Value), String> {
+        Self::new_with_dsd_pcm(source, start, dsd::PCM, 0.0)
+    }
+    pub fn new_with_dsd_pcm(
+        mut source: impl MediaSource + 'static,
+        start: f64,
+        dsd_pcm_rate: u32,
+        dsd_gain_db: f32,
+    ) -> Result<(Self, Value), String> {
         if let Some(h) = dsd::Header::parse(&mut source) {
-            let reader = BufReader::with_capacity(256 * 1024, Box::new(source) as Box<dyn MediaSource>);
-            return Ok((
-                Self::Dsd(dsd::Dsd::open(reader, h, start).ok_or("Invalid DSD stream")?),
-                h.info(),
-            ));
+            let reader =
+                BufReader::with_capacity(256 * 1024, Box::new(source) as Box<dyn MediaSource>);
+            let mut info = h.info();
+            let stream = dsd::Dsd::open_at_rate(reader, h, start, dsd_pcm_rate, dsd_gain_db)
+                .ok_or("Invalid DSD stream")?;
+            info["pcm"] = stream.pcm_rate().into();
+            return Ok((Self::Dsd(stream), info));
         }
         source.rewind().map_err(|e| e.to_string())?;
         let stream = MediaSourceStream::new(Box::new(source), Default::default());

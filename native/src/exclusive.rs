@@ -1,5 +1,9 @@
-//! Windows only. Exclusive event-independent WASAPI rendering on a dedicated
-//! COM thread. Never open the shared endpoint as a fallback.
+//! Windows only. Exclusive WASAPI rendering on a dedicated COM thread.
+//! Supports:
+//! - Bit-exact 16/24-bit integer PCM (8 kHz – 768 kHz, including 352.8 kHz DXD)
+//! - Bit-exact DoP v1.1 (DSD over PCM: DSD64 @ 176.4 kHz, DSD128 @ 352.8 kHz, DSD256 @ 705.6 kHz)
+//! - Real pause/resume/flush (`IAudioClient::Stop` / `Start` / `Reset`) for background/lock-screen controls
+//! Never opens a shared endpoint as a silent fallback.
 
 use std::{
     collections::VecDeque,
@@ -9,61 +13,135 @@ use std::{
 };
 use windows::{
     core::GUID,
-    Win32::{Media::Audio::*, System::Com::*},
+    Win32::{
+        Foundation::PROPERTYKEY,
+        Media::Audio::*,
+        System::Com::*,
+    },
+};
+
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
 };
 
 #[derive(Default)]
 struct Pipe {
     data: VecDeque<u8>,
     played: u64,
+    paused: bool,
+    flush: bool,
     close: bool,
     error: Option<String>,
 }
+
 pub struct Output {
     pipe: Arc<Mutex<Pipe>>,
     thread: Option<thread::JoinHandle<()>>,
     bits: u16,
     container: u16,
 }
+
 impl Drop for Output {
     fn drop(&mut self) {
-        self.pipe.lock().unwrap().close = true;
+        if let Ok(mut p) = self.pipe.lock() {
+            p.close = true;
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
 }
+
 impl Output {
+    #[allow(dead_code)]
     pub fn open(rate: u32, bits: u16, channels: u16) -> Result<Self, String> {
+        Self::open_with_device(rate, bits, channels, "")
+    }
+
+    pub fn open_with_device(
+        rate: u32,
+        bits: u16,
+        channels: u16,
+        device_name: &str,
+    ) -> Result<Self, String> {
         if !matches!(bits, 16 | 24)
-            || !(8000..=384000).contains(&rate)
+            || !(8_000..=768_000).contains(&rate)
             || !(1..=2).contains(&channels)
         {
             return Err("Exclusive output requires 16- or 24-bit mono or stereo PCM".into());
         }
+        Self::spawn(rate, bits, channels, device_name.to_owned())
+    }
 
+    /// Opens a strict 24-bit WASAPI Exclusive stream for bit-exact DoP v1.1 transport
+    /// (`176.4 kHz` DSD64, `352.8 kHz` DSD128, `705.6 kHz` DSD256).
+    pub fn open_dop(dop_rate: u32, channels: u16, device_name: &str) -> Result<Self, String> {
+        if !matches!(dop_rate, 176_400 | 352_800 | 705_600) || !(1..=2).contains(&channels) {
+            return Err("Unsupported DoP carrier rate for WASAPI Exclusive".into());
+        }
+        Self::spawn(dop_rate, 24, channels, device_name.to_owned())
+    }
+
+    /// Non-destructively probes whether the target WASAPI endpoint supports 24-bit Exclusive DoP at `dop_rate`.
+    #[allow(dead_code)]
+    pub fn probe_dop(dop_rate: u32, channels: u16, device_name: &str) -> bool {
+        if !matches!(dop_rate, 176_400 | 352_800 | 705_600) || !(1..=2).contains(&channels) {
+            return false;
+        }
+        let dev = device_name.to_owned();
+        thread::spawn(move || unsafe {
+            let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let ok = probe_format_exclusive(dop_rate, 24, channels, &dev);
+            if init {
+                CoUninitialize();
+            }
+            ok
+        })
+        .join()
+        .unwrap_or(false)
+    }
+
+    /// Probes the highest supported exclusive PCM rate from `candidates` on the target endpoint.
+    pub fn probe_best_rate(candidates: &[u32], bits: u16, channels: u16, device_name: &str) -> Option<u32> {
+        let list = candidates.to_vec();
+        let dev = device_name.to_owned();
+        thread::spawn(move || unsafe {
+            let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let found = list
+                .into_iter()
+                .find(|&r| probe_format_exclusive(r, bits, channels, &dev));
+            if init {
+                CoUninitialize();
+            }
+            found
+        })
+        .join()
+        .ok()
+        .flatten()
+    }
+
+    fn spawn(rate: u32, bits: u16, channels: u16, device_name: String) -> Result<Self, String> {
         let pipe = Arc::new(Mutex::new(Pipe::default()));
         let worker = Arc::clone(&pipe);
         let (tx, rx) = mpsc::channel();
-        let thread = thread::spawn(move || {
-            // All COM interfaces live on this thread and are dropped before uninitializing.
-            unsafe {
-                let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-                if !initialized {
-                    return;
-                }
-                if let Err(err) = render(&worker, rate, bits, channels, &tx) {
-                    let msg = format!(
-                        "Exclusive output unavailable at {} Hz / {} bit ({})",
-                        rate,
-                        bits,
-                        err.code()
-                    );
-                    worker.lock().unwrap().error = Some(msg.clone());
-                    let _ = tx.send(Err(msg));
-                }
-                CoUninitialize();
+        let thread = thread::spawn(move || unsafe {
+            let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if !initialized {
+                let _ = tx.send(Err("Could not initialize Windows COM audio".into()));
+                return;
             }
+            if let Err(err) = render(&worker, rate, bits, channels, &device_name, &tx) {
+                let msg = format!(
+                    "Exclusive output unavailable at {} Hz / {} bit ({})",
+                    rate,
+                    bits,
+                    err.code()
+                );
+                worker.lock().unwrap().error = Some(msg.clone());
+                let _ = tx.send(Err(msg));
+            }
+            CoUninitialize();
         });
         let container = rx.recv().map_err(|_| "Could not open Windows audio")??;
         Ok(Self {
@@ -73,6 +151,11 @@ impl Output {
             container,
         })
     }
+
+    pub fn container_bytes(&self) -> usize {
+        (self.container / 8) as usize
+    }
+
     pub fn push(&self, block: &[f32]) -> Result<(), String> {
         // The source is interleaved float32 on little-endian Windows.
         let bytes = unsafe {
@@ -82,6 +165,36 @@ impl Output {
         self.pipe.lock().unwrap().data.extend(data);
         Ok(())
     }
+
+    /// Enqueues pre-packed raw hardware bytes (used by DoP v1.1 for 100% bit-exact 1-bit DSD).
+    pub fn push_raw(&self, bytes: &[u8]) -> Result<(), String> {
+        let mut guard = self.pipe.lock().unwrap();
+        if let Some(err) = &guard.error {
+            return Err(err.clone());
+        }
+        guard.data.extend(bytes);
+        Ok(())
+    }
+
+    pub fn pause(&self) {
+        if let Ok(mut guard) = self.pipe.lock() {
+            guard.paused = true;
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Ok(mut guard) = self.pipe.lock() {
+            guard.paused = false;
+        }
+    }
+
+    pub fn flush(&self) {
+        if let Ok(mut guard) = self.pipe.lock() {
+            guard.data.clear();
+            guard.flush = true;
+        }
+    }
+
     pub fn played(&self) -> Result<u64, String> {
         let guard = self.pipe.lock().unwrap();
         if let Some(err) = &guard.error {
@@ -90,36 +203,91 @@ impl Output {
         Ok(guard.played)
     }
 }
+
+unsafe fn find_endpoint(
+    enumerator: &IMMDeviceEnumerator,
+    device_name: &str,
+) -> windows::core::Result<IMMDevice> {
+    if !device_name.is_empty() {
+        if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            let count = collection.GetCount().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = collection.Item(i) {
+                    if let Ok(store) = dev.OpenPropertyStore(STGM_READ) {
+                        if let Ok(val) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) {
+                            let label = val.to_string();
+                            if label == device_name {
+                                return Ok(dev);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)
+}
+
+unsafe fn make_wave_format(rate: u32, bits: u16, width: u16, channels: u16) -> WAVEFORMATEXTENSIBLE {
+    let stride = channels * (width / 8);
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: 0xfffe,
+            nChannels: channels,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * stride as u32,
+            nBlockAlign: stride,
+            wBitsPerSample: width,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 {
+            wValidBitsPerSample: bits,
+        },
+        dwChannelMask: if channels == 2 { 3 } else { 4 },
+        SubFormat: GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71),
+    }
+}
+
+unsafe fn probe_format_exclusive(rate: u32, bits: u16, channels: u16, device_name: &str) -> bool {
+    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    else {
+        return false;
+    };
+    let Ok(device) = find_endpoint(&enumerator, device_name) else {
+        return false;
+    };
+    let Ok(client): windows::core::Result<IAudioClient> = device.Activate(CLSCTX_ALL, None) else {
+        return false;
+    };
+    for width in [bits, 32] {
+        let f = make_wave_format(rate, bits, width, channels);
+        if client
+            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &f.Format, None)
+            .0
+            == 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe fn render(
     pipe: &Mutex<Pipe>,
     rate: u32,
     bits: u16,
     channels: u16,
+    device_name: &str,
     ready: &mpsc::Sender<Result<u16, String>>,
 ) -> windows::core::Result<()> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+    let device = find_endpoint(&enumerator, device_name)?;
     let mut client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     let mode = AUDCLNT_SHAREMODE_EXCLUSIVE;
     let mut chosen = None;
     for width in [bits, 32] {
-        let stride = channels * (width / 8);
-        let f = WAVEFORMATEXTENSIBLE {
-            Format: WAVEFORMATEX {
-                wFormatTag: 0xfffe,
-                nChannels: channels,
-                nSamplesPerSec: rate,
-                nAvgBytesPerSec: rate * stride as u32,
-                nBlockAlign: stride,
-                wBitsPerSample: width,
-                cbSize: 22,
-            },
-            Samples: WAVEFORMATEXTENSIBLE_0 {
-                wValidBitsPerSample: bits,
-            },
-            dwChannelMask: if channels == 2 { 3 } else { 4 },
-            SubFormat: GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71),
-        };
+        let f = make_wave_format(rate, bits, width, channels);
         if client.IsFormatSupported(mode, &f.Format, None).0 == 0 {
             chosen = Some((width, f));
             break;
@@ -146,15 +314,41 @@ unsafe fn render(
     let mut running = false;
     loop {
         let padding = client.GetCurrentPadding()?;
-        let mut state = pipe.lock().unwrap();
-        state.played = sent.saturating_sub(padding as u64);
-        if state.close {
+        let (want_close, want_pause, want_flush) = {
+            let mut state = pipe.lock().unwrap();
+            state.played = sent.saturating_sub(padding as u64);
+            let f = state.flush;
+            state.flush = false;
+            (state.close, state.paused, f)
+        };
+        if want_close {
             break;
         }
+        if want_flush {
+            if running {
+                let _ = client.Stop();
+                running = false;
+            }
+            let _ = client.Reset();
+            sent = 0;
+            if let Ok(mut state) = pipe.lock() {
+                state.played = 0;
+            }
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+        if want_pause {
+            if running {
+                let _ = client.Stop();
+                running = false;
+            }
+            thread::sleep(Duration::from_millis(12));
+            continue;
+        }
+        let mut state = pipe.lock().unwrap();
         let frames =
             (state.data.len() / bytes_per_frame).min(capacity.saturating_sub(padding) as usize);
         if frames > 0 {
-            // GetBuffer returns space for exactly this many whole PCM frames.
             let buffer = output.GetBuffer(frames as u32)?;
             let dst = std::slice::from_raw_parts_mut(buffer, frames * bytes_per_frame);
             let (a, b) = state.data.as_slices();
@@ -169,12 +363,15 @@ unsafe fn render(
                 client.Start()?;
                 running = true;
             }
+        } else if !running && padding > 0 {
+            client.Start()?;
+            running = true;
         }
         drop(state);
         thread::sleep(Duration::from_millis(4));
     }
     if running {
-        client.Stop()?;
+        let _ = client.Stop();
     }
     Ok(())
 }

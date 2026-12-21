@@ -44,7 +44,7 @@ impl App {
     fn inear(&mut self) {
         if self.shell.ceiling == 120 {
             if self.opts.exclusive {
-                self.player = None;
+                self.stop_player();
                 self.opts.exclusive = false;
                 self.route.clear()
             }
@@ -1122,7 +1122,7 @@ impl App {
                 304.,
                 11.2,
                 DIM,
-                "Software ΔΣ remastering  ·  Overrides other effects.",
+                "1-bit ΔΣ engine  ·  Native DSD on DACs, clean PCM everywhere.",
                 false,
             );
             y += card_h + 16.;
@@ -1568,12 +1568,14 @@ impl App {
                 false,
             );
             if !selected && feel.clicked {
-                self.player = None;
+                self.stop_player();
                 self.opts.exclusive = false;
                 self.opts.device = key;
                 self.route.clear();
                 self.codec.clear();
                 self.save();
+                self.sync_bg_deck();
+                self.sync_os_media(true);
                 self.notice("Output changed. Press play to resume.");
             }
         }
@@ -1647,9 +1649,9 @@ impl App {
         } else if cfg!(target_os = "linux") {
             "Headset controls use sony-headphones. LDAC requests the system default device profile."
         } else if cfg!(target_os = "android") {
-            "Active route and Bluetooth codecs follow Android system audio routing."
+            "Active route follows Android audio routing. DSD plays natively over Android 14+ Bit-Perfect USB DACs, or converts to Near-DSD DXD."
         } else {
-            "Connected Sony headphones are detected automatically. Codecs depend on the Bluetooth driver."
+            "DSD plays natively via ASIO or WASAPI Exclusive DoP on capable DACs, and converts to Near-DSD DXD automatically otherwise."
         };
         let mut line = String::new();
         let mut n = 0;
@@ -1883,6 +1885,95 @@ impl App {
             self.render_playlist_dialog_modal(&mc);
         } else if let Some(list_idx) = self.shell.playlist_menu {
             self.render_playlist_menu_modal(&mc, list_idx);
+        } else if let Some(artists) = self.shell.artist_picker.clone() {
+            self.render_artist_picker_modal(&mc, &artists);
+        }
+    }
+
+    fn render_artist_picker_modal(&mut self, c: &Canvas, artists: &[String]) {
+        let count = artists.len().min(6);
+        let cw = 320.;
+        let cx = (360. - cw) * 0.5;
+        let row_h = 52.;
+        let ch = 66. + count as f32 * row_h + 12.;
+        let cy = ((c.h - ch) * 0.5).max(18.);
+        let card = Self::draw_modal_card(c, cx, cy, cw, ch);
+
+        c.weight("SST Bold")
+            .label(cx + 18., cy + 28., cw - 58., 15.5, WHITE, "Artists", false);
+        let close_feel = c.feel(
+            Id::new("art-pick-close"),
+            cx + cw - 38.,
+            cy + 10.,
+            30.,
+            30.,
+            GOLD,
+        );
+        self.glow_icon(
+            c,
+            "btn_audio_play_popup_close_normal",
+            cx + cw - 23.,
+            cy + 25.,
+            20.,
+            20.,
+            mix(rgba(165), GOLD, close_feel.glow),
+            GOLD,
+            close_feel.glow,
+        );
+        if close_feel.clicked {
+            self.dismiss_modal();
+            return;
+        }
+        c.hairline_h(cx + 16., cy + 54., cw - 32., 34);
+
+        let mut picked: Option<String> = None;
+        for (i, name) in artists.iter().take(count).enumerate() {
+            let ry = cy + 62. + i as f32 * row_h;
+            let feel = c.feel(
+                Id::new(("art-pick-row", i)),
+                cx + 8.,
+                ry,
+                cw - 16.,
+                row_h,
+                GOLD,
+            );
+            c.surface_glow(cx + 8., ry + row_h * 0.5, cw - 16., row_h, feel, false, GOLD);
+            if let Some(pp) = self.shell.artist_art.portrait_for(name) {
+                let (tex, _) = self.lib.cover(c.p.ctx(), &pp);
+                c.art(&tex, cx + 34., ry + row_h * 0.5, 34., 17.);
+            } else {
+                self.glow_icon(
+                    c,
+                    "btn_music_library_filter_artists_normal",
+                    cx + 34.,
+                    ry + row_h * 0.5,
+                    22.,
+                    22.,
+                    mix(rgba(185), GOLD, feel.glow * 0.85),
+                    GOLD,
+                    feel.glow,
+                );
+            }
+            c.weight("SST Medium").glow_label(
+                cx + 60. + feel.hover * 1.5,
+                ry + row_h * 0.5,
+                cw - 76.,
+                14.2,
+                mix(WHITE, GOLD, feel.glow * 0.85),
+                GOLD,
+                feel.glow,
+                name,
+                false,
+            );
+            if feel.clicked {
+                picked = Some(name.clone());
+            }
+        }
+        if let Some(name) = picked {
+            self.dismiss_modal();
+            self.collection("artist", name);
+        } else if c.clicked && !card.contains(c.at(c.pointer.x, c.pointer.y)) {
+            self.dismiss_modal();
         }
     }
 
@@ -1965,8 +2056,9 @@ impl App {
         let text_w = cw - 114.;
         c.weight("SST Bold")
             .label(text_x, cy + 24., text_w, 15.0, WHITE, &title, false);
+        let artist_disp = format_artists(&artist);
         c.weight("SST Medium")
-            .label(text_x, cy + 43., text_w, 12.5, rgba(196), &artist, false);
+            .label(text_x, cy + 43., text_w, 12.5, rgba(196), &artist_disp, false);
         let spec = if format_str.is_empty() {
             dur_str
         } else {
@@ -2168,13 +2260,15 @@ impl App {
                     });
                 }
                 4 => {
-                    self.dismiss_modal();
-                    let primary = credits(&artist)
-                        .into_iter()
-                        .next()
-                        .unwrap_or(&artist)
-                        .to_owned();
-                    self.collection("artist", primary);
+                    let parts: Vec<String> =
+                        credits(&artist).into_iter().map(str::to_owned).collect();
+                    if parts.len() > 1 {
+                        self.open_artist_picker(parts);
+                    } else {
+                        self.dismiss_modal();
+                        let primary = parts.into_iter().next().unwrap_or(artist);
+                        self.collection("artist", primary);
+                    }
                 }
                 5 => {
                     self.dismiss_modal();

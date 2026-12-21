@@ -1,15 +1,19 @@
 //! Native Windows System Media Transport Controls (SMTC) bridge.
-//! Exposes Walkman track metadata, album art, timeline, and hardware/flyout
-//! Play/Pause/Next/Previous controls in Windows Action Center and Lock Screen.
+//! Exposes Walkman track metadata, album art, timeline, Shuffle, Repeat (Off/All/Once),
+//! and hardware/lock-screen/flyout controls with instant background wake.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    mpsc::{self, Receiver, Sender},
+    Arc, Condvar, Mutex,
+};
 use windows::{
     core::HSTRING,
     Foundation::{TimeSpan, TypedEventHandler},
     Media::{
-        MediaPlaybackStatus, MediaPlaybackType, Playback::MediaPlayer,
-        SystemMediaTransportControls, SystemMediaTransportControlsButton,
-        SystemMediaTransportControlsButtonPressedEventArgs,
+        AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode, MediaPlaybackStatus,
+        MediaPlaybackType, Playback::MediaPlayer, PlaybackPositionChangeRequestedEventArgs,
+        ShuffleEnabledChangeRequestedEventArgs, SystemMediaTransportControls,
+        SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
         SystemMediaTransportControlsTimelineProperties,
     },
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference},
@@ -25,6 +29,9 @@ pub enum MediaCommand {
     Next,
     Prev,
     Stop,
+    SetShuffle(bool),
+    SetRepeat(u8), // 0 = Off, 1 = All, 2 = Once
+    SeekMs(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -36,15 +43,17 @@ pub struct MediaMeta {
     pub position_s: f64,
     pub duration_s: f64,
     pub art_bytes: Option<Vec<u8>>,
+    pub shuffled: bool,
+    pub repeat: u8, // 0 = Off, 1 = All, 2 = Once
 }
 
 pub struct MediaBridge {
     meta_tx: Sender<MediaMeta>,
-    cmd_rx: Receiver<MediaCommand>,
+    cmd_rx: Arc<Mutex<Receiver<MediaCommand>>>,
 }
 
 impl MediaBridge {
-    pub fn start() -> Option<Self> {
+    pub fn start(wake: Arc<(Mutex<u64>, Condvar)>) -> Option<Self> {
         if std::env::var_os("WM_PREVIEW").is_some() {
             return None;
         }
@@ -52,21 +61,32 @@ impl MediaBridge {
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
         std::thread::Builder::new()
             .name("wm-win-smtc".into())
-            .spawn(move || run_smtc(meta_rx, cmd_tx))
+            .spawn(move || run_smtc(meta_rx, cmd_tx, wake))
             .ok()?;
-        Some(Self { meta_tx, cmd_rx })
+        Some(Self {
+            meta_tx,
+            cmd_rx: Arc::new(Mutex::new(cmd_rx)),
+        })
     }
 
+    #[allow(dead_code)]
     pub fn update(&self, meta: MediaMeta) {
         let _ = self.meta_tx.send(meta);
     }
 
-    pub fn poll(&self) -> Option<MediaCommand> {
-        self.cmd_rx.try_recv().ok()
-    }
-
     pub fn clone_sender(&self) -> Sender<MediaMeta> {
         self.meta_tx.clone()
+    }
+
+    pub fn clone_receiver(&self) -> Arc<Mutex<Receiver<MediaCommand>>> {
+        self.cmd_rx.clone()
+    }
+}
+
+fn trigger_wake(wake: &Arc<(Mutex<u64>, Condvar)>) {
+    if let Ok(mut seq) = wake.0.lock() {
+        *seq = seq.wrapping_add(1);
+        wake.1.notify_all();
     }
 }
 
@@ -100,9 +120,31 @@ fn secs_to_timespan(s: f64) -> TimeSpan {
     }
 }
 
-fn run_smtc(meta_rx: Receiver<MediaMeta>, cmd_tx: Sender<MediaCommand>) {
+fn repeat_to_win(mode: u8) -> MediaPlaybackAutoRepeatMode {
+    match mode {
+        1 => MediaPlaybackAutoRepeatMode::List,
+        2 => MediaPlaybackAutoRepeatMode::Track,
+        _ => MediaPlaybackAutoRepeatMode::None,
+    }
+}
+
+fn win_to_repeat(mode: MediaPlaybackAutoRepeatMode) -> u8 {
+    if mode == MediaPlaybackAutoRepeatMode::Track {
+        2
+    } else if mode == MediaPlaybackAutoRepeatMode::List {
+        1
+    } else {
+        0
+    }
+}
+
+fn run_smtc(
+    meta_rx: Receiver<MediaMeta>,
+    cmd_tx: Sender<MediaCommand>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+) {
     let init_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-    let _ = run_smtc_inner(meta_rx, cmd_tx);
+    let _ = run_smtc_inner(meta_rx, cmd_tx, wake);
     if init_ok {
         unsafe { RoUninitialize() };
     }
@@ -111,6 +153,7 @@ fn run_smtc(meta_rx: Receiver<MediaMeta>, cmd_tx: Sender<MediaCommand>) {
 fn run_smtc_inner(
     meta_rx: Receiver<MediaMeta>,
     cmd_tx: Sender<MediaCommand>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
 ) -> windows::core::Result<()> {
     let player = MediaPlayer::new()?;
     let _ = player.CommandManager().and_then(|cm| cm.SetIsEnabled(false));
@@ -122,8 +165,9 @@ fn run_smtc_inner(
     smtc.SetIsPreviousEnabled(true)?;
     smtc.SetIsStopEnabled(true)?;
 
-    let tx_cb = cmd_tx.clone();
-    let handler = TypedEventHandler::<
+    let tx_btn = cmd_tx.clone();
+    let wake_btn = wake.clone();
+    let btn_handler = TypedEventHandler::<
         SystemMediaTransportControls,
         SystemMediaTransportControlsButtonPressedEventArgs,
     >::new(move |_sender, args| {
@@ -138,19 +182,68 @@ fn run_smtc_inner(
                     _ => None,
                 };
                 if let Some(c) = cmd {
-                    let _ = tx_cb.send(c);
+                    let _ = tx_btn.send(c);
+                    trigger_wake(&wake_btn);
                 }
             }
         }
         Ok(())
     });
-    let token = smtc.ButtonPressed(&handler)?;
+    let btn_token = smtc.ButtonPressed(&btn_handler)?;
+
+    let tx_shuf = cmd_tx.clone();
+    let wake_shuf = wake.clone();
+    let shuf_handler = TypedEventHandler::<
+        SystemMediaTransportControls,
+        ShuffleEnabledChangeRequestedEventArgs,
+    >::new(move |_sender, args| {
+        if let Some(args) = args.as_ref() {
+            if let Ok(want) = args.RequestedShuffleEnabled() {
+                let _ = tx_shuf.send(MediaCommand::SetShuffle(want));
+                trigger_wake(&wake_shuf);
+            }
+        }
+        Ok(())
+    });
+    let shuf_token = smtc.ShuffleEnabledChangeRequested(&shuf_handler).ok();
+
+    let tx_rep = cmd_tx.clone();
+    let wake_rep = wake.clone();
+    let rep_handler = TypedEventHandler::<
+        SystemMediaTransportControls,
+        AutoRepeatModeChangeRequestedEventArgs,
+    >::new(move |_sender, args| {
+        if let Some(args) = args.as_ref() {
+            if let Ok(mode) = args.RequestedAutoRepeatMode() {
+                let _ = tx_rep.send(MediaCommand::SetRepeat(win_to_repeat(mode)));
+                trigger_wake(&wake_rep);
+            }
+        }
+        Ok(())
+    });
+    let rep_token = smtc.AutoRepeatModeChangeRequested(&rep_handler).ok();
+
+    let tx_pos = cmd_tx.clone();
+    let wake_pos = wake.clone();
+    let pos_handler = TypedEventHandler::<
+        SystemMediaTransportControls,
+        PlaybackPositionChangeRequestedEventArgs,
+    >::new(move |_sender, args| {
+        if let Some(args) = args.as_ref() {
+            if let Ok(ts) = args.RequestedPlaybackPosition() {
+                let ms = (ts.Duration / 10_000).max(0);
+                let _ = tx_pos.send(MediaCommand::SeekMs(ms));
+                trigger_wake(&wake_pos);
+            }
+        }
+        Ok(())
+    });
+    let pos_token = smtc.PlaybackPositionChangeRequested(&pos_handler).ok();
 
     let mut last_art: (usize, u64) = (0, 0);
     let mut cached_thumb: Option<RandomAccessStreamReference> = None;
 
     while let Ok(mut meta) = meta_rx.recv() {
-        // Coalesce burst updates (e.g. rapid skips) to latest state.
         while let Ok(newer) = meta_rx.try_recv() {
             meta = newer;
         }
@@ -160,6 +253,8 @@ fn run_smtc_inner(
             MediaPlaybackStatus::Paused
         };
         let _ = smtc.SetPlaybackStatus(status);
+        let _ = smtc.SetShuffleEnabled(meta.shuffled);
+        let _ = smtc.SetAutoRepeatMode(repeat_to_win(meta.repeat));
 
         if let Ok(updater) = smtc.DisplayUpdater() {
             let _ = updater.SetType(MediaPlaybackType::Music);
@@ -197,7 +292,16 @@ fn run_smtc_inner(
         }
     }
 
-    let _ = smtc.RemoveButtonPressed(token);
+    let _ = smtc.RemoveButtonPressed(btn_token);
+    if let Some(t) = shuf_token {
+        let _ = smtc.RemoveShuffleEnabledChangeRequested(t);
+    }
+    if let Some(t) = rep_token {
+        let _ = smtc.RemoveAutoRepeatModeChangeRequested(t);
+    }
+    if let Some(t) = pos_token {
+        let _ = smtc.RemovePlaybackPositionChangeRequested(t);
+    }
     let _ = smtc.SetIsEnabled(false);
     drop(player);
     Ok(())

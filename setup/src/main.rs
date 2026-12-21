@@ -528,9 +528,9 @@ impl eframe::App for SetupApp {
             let caption = match &self.stage {
                 Stage::Ready => {
                     if cfg!(target_os = "windows") {
-                        "Walkman 1.0.0  ·  Windows x64"
+                        concat!("Walkman ", env!("CARGO_PKG_VERSION"), "  ·  Windows x64")
                     } else {
-                        "Walkman 1.0.0  ·  Linux x64"
+                        concat!("Walkman ", env!("CARGO_PKG_VERSION"), "  ·  Linux x64")
                     }
                 }
                 Stage::Installing(_) => {

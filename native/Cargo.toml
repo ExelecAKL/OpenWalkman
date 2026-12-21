@@ -1,7 +1,8 @@
 [package]
 name="wm-native"
 edition="2021"
-version="1.0.0"
+version="1.5.0"
+license="MIT"
 publish=false
 
 [lib]
@@ -29,7 +30,7 @@ rfd="0.15"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="0.61.2",features=["Win32_Foundation","Win32_Devices_Bluetooth","Win32_Networking_WinSock"]}
-windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams", "Win32_Media_Audio", "Win32_Networking_WinHttp", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_WinRT"] }
+windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams", "Win32_Media_Audio", "Win32_Networking_WinHttp", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Shell_PropertiesSystem"] }
 
 [target.'cfg(target_os="android")'.dependencies]
 winit={version="0.30",features=["android-native-activity"]}

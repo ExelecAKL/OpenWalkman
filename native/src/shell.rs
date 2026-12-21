@@ -41,12 +41,26 @@ struct LyricCache {
     layouts: Vec<(f32, std::sync::Arc<text::Galley>, f32)>,
     total: f32,
 }
+#[derive(Clone, Copy, Debug)]
+struct QueueDrag {
+    from: usize,
+    target: usize,
+    grab_offset_y: f32,
+    drag_y: f32,
+    lift_t: f32,
+}
+
 #[derive(Default, Clone, Copy)]
 struct ScrollPhysics {
     offset: f32,
     vel: f32,
     target: Option<f32>,
     last_drag: f64,
+    dragging: bool,
+    braked: bool,
+    samples: [(f64, f32); 8],
+    sample_len: usize,
+    sample_idx: usize,
 }
 impl ScrollPhysics {
     fn reset(&mut self) {
@@ -54,9 +68,49 @@ impl ScrollPhysics {
         self.vel = 0.;
         self.target = None;
         self.last_drag = 0.;
+        self.dragging = false;
+        self.braked = false;
+        self.sample_len = 0;
+        self.sample_idx = 0;
     }
     fn is_moving(&self) -> bool {
-        self.vel.abs() > 8. || self.target.is_some()
+        self.vel.abs() > 6. || self.target.is_some()
+    }
+    /// Computes weighted touch-fling velocity (dp/s) over the trailing 90 ms sample window,
+    /// matching Android VelocityTracker / iOS UIScrollView behavior (ignores tiny lift-off pauses).
+    fn compute_fling_velocity(&self, now: f64) -> f32 {
+        if self.sample_len == 0 {
+            return 0.;
+        }
+        // If finger sat completely still for > 110 ms before lift, treat as a deliberate stop (no fling).
+        if now - self.last_drag > 0.110 {
+            return 0.;
+        }
+        let mut total_dy = 0.0f32;
+        let mut t_min = f64::MAX;
+        let mut t_max = f64::MIN;
+        let mut count = 0usize;
+        for i in 0..self.sample_len {
+            let (ts, dy) = self.samples[i];
+            if now - ts <= 0.105 {
+                total_dy += dy;
+                t_min = t_min.min(ts);
+                t_max = t_max.max(ts);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0.;
+        }
+        // Span at least 16 ms so a single-frame flick computes realistic velocity without dividing by ~0.
+        let span = (t_max - t_min).max(0.016) as f32;
+        let v = total_dy / span;
+        let max_v = if MOBILE { 7200. } else { 4200. };
+        if v.abs() < 45. {
+            0.
+        } else {
+            v.clamp(-max_v, max_v)
+        }
     }
     fn step(
         &mut self,
@@ -68,51 +122,76 @@ impl ScrollPhysics {
         now: f64,
     ) -> f32 {
         let max_scroll = max_scroll.max(0.);
-        let (wheel, drag_dy, dt) = ctx.input(|i| {
+        let (wheel, drag_dy, just_pressed, dt) = ctx.input(|i| {
             (
                 i.smooth_scroll_delta.y,
                 if held { i.pointer.delta().y } else { 0. },
+                i.pointer.primary_pressed(),
                 i.stable_dt.clamp(0.001, 0.05),
             )
         });
+        // Preserve PC mouse-wheel scrolling 100% untouched.
         if inside && wheel.abs() > 0.01 {
             let base = self.target.unwrap_or(self.offset);
             self.target = Some((base - wheel / scale).clamp(0., max_scroll));
             self.vel = 0.;
         }
-        if inside && held {
+        // Capture drag ownership on press inside viewport so sliding thumb past top/bottom header never aborts scroll.
+        if just_pressed && inside {
+            self.braked = self.vel.abs() > 140.;
+            self.dragging = true;
+            self.vel = 0.;
+            self.target = None;
+            self.sample_len = 0;
+            self.sample_idx = 0;
+        }
+        if !held {
+            if self.dragging {
+                self.vel = self.compute_fling_velocity(now);
+                self.dragging = false;
+            }
+            self.braked = false;
+        } else if !self.dragging && inside && drag_dy.abs() > 0.01 {
+            // Secondary drag entry (e.g., programmatic or touch drag starting mid-frame).
+            self.dragging = true;
+            self.vel = 0.;
+            self.target = None;
+            self.sample_len = 0;
+            self.sample_idx = 0;
+        }
+
+        if self.dragging && held {
             self.target = None;
             if drag_dy.abs() > 0.01 {
                 let delta = -drag_dy / scale;
                 self.offset += delta;
-                let inst = (delta / dt).clamp(-2400., 2400.);
-                let alpha = 1. - (-22. * dt).exp();
-                self.vel += (inst - self.vel) * alpha;
+                self.samples[self.sample_idx] = (now, delta);
+                self.sample_idx = (self.sample_idx + 1) % self.samples.len();
+                self.sample_len = (self.sample_len + 1).min(self.samples.len());
                 self.last_drag = now;
-            } else if now - self.last_drag > 0.065 {
-                self.vel *= (-18. * dt).exp();
+            }
+        } else if let Some(target) = self.target {
+            let diff = target - self.offset;
+            if diff.abs() < 0.35 {
+                self.offset = target;
+                self.target = None;
+            } else {
+                self.offset += diff * (1. - (-19. * dt).exp());
+                ctx.request_repaint();
+            }
+        } else if self.vel.abs() > 6. {
+            // Native mobile deceleration (k = 2.15/s ~ iOS UIScrollView / Android OverScroller);
+            // crisp controlled decay on desktop click-drag (k = 3.4/s).
+            let friction = if MOBILE { 2.15 } else { 3.4 };
+            self.offset += self.vel * dt;
+            self.vel *= (-friction * dt).exp();
+            if self.vel.abs() <= 6. {
+                self.vel = 0.;
+            } else {
+                ctx.request_repaint();
             }
         } else {
-            if let Some(target) = self.target {
-                let diff = target - self.offset;
-                if diff.abs() < 0.35 {
-                    self.offset = target;
-                    self.target = None;
-                } else {
-                    self.offset += diff * (1. - (-19. * dt).exp());
-                    ctx.request_repaint();
-                }
-            } else if self.vel.abs() > 8. {
-                self.offset += self.vel * dt;
-                self.vel *= (-6.4 * dt).exp();
-                if self.vel.abs() <= 8. {
-                    self.vel = 0.;
-                } else {
-                    ctx.request_repaint();
-                }
-            } else {
-                self.vel = 0.;
-            }
+            self.vel = 0.;
         }
         let clamped = self.offset.clamp(0., max_scroll);
         if (clamped - self.offset).abs() > 0.05 {
@@ -226,23 +305,186 @@ struct BgTrackInfo {
 
 struct BackgroundDeck {
     order: Vec<usize>,
+    original: Vec<usize>,
     index: usize,
+    preload_index: usize,
+    active_gen: u64,
     repeat: u8,
+    shuffled: bool,
+    seed: u32,
+    saved_position: f64,
+    saved_opts: Options,
     tracks: HashMap<usize, BgTrackInfo>,
     live_id: Option<usize>,
     live_index: Option<usize>,
+    queue_dirty: bool,
 }
 
 impl Default for BackgroundDeck {
     fn default() -> Self {
         Self {
             order: vec![],
+            original: vec![],
             index: 0,
+            preload_index: 0,
+            active_gen: 1,
             repeat: 0,
+            shuffled: false,
+            seed: 4711,
+            saved_position: 0.0,
+            saved_opts: Options::default(),
             tracks: HashMap::new(),
             live_id: None,
             live_index: None,
+            queue_dirty: false,
         }
+    }
+}
+
+impl BackgroundDeck {
+    fn current_id(&self) -> Option<usize> {
+        self.order.get(self.index).copied()
+    }
+    fn current_info(&self) -> Option<BgTrackInfo> {
+        let id = self.current_id()?;
+        self.tracks.get(&id).cloned()
+    }
+    fn bump_generation(&mut self) -> u64 {
+        self.active_gen = self.active_gen.wrapping_add(1);
+        self.preload_index = self.index;
+        self.active_gen
+    }
+    fn shuffle_order(&mut self) {
+        if self.order.len() < 2 {
+            return;
+        }
+        let idx = self.index.min(self.order.len() - 1);
+        self.order.swap(0, idx);
+        self.index = 0;
+        self.preload_index = 0;
+        let mut r = self.seed.max(1);
+        for i in (2..self.order.len()).rev() {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            self.order.swap(i, 1 + (r as usize % i));
+        }
+        self.seed = r.max(1);
+    }
+    fn toggle_shuffle(&mut self) {
+        let cur = self.current_id();
+        self.shuffled = !self.shuffled;
+        if self.shuffled {
+            self.shuffle_order();
+        } else if !self.original.is_empty() {
+            self.order = self.original.clone();
+            if let Some(tid) = cur {
+                if let Some(pos) = self.order.iter().position(|&x| x == tid) {
+                    self.index = pos;
+                    self.preload_index = pos;
+                }
+            }
+        }
+        self.queue_dirty = true;
+    }
+    fn set_shuffle(&mut self, want: bool) {
+        if self.shuffled != want {
+            self.toggle_shuffle();
+        }
+    }
+    fn cycle_repeat(&mut self) {
+        self.repeat = (self.repeat + 1) % 3;
+        self.queue_dirty = true;
+    }
+    fn set_repeat(&mut self, mode: u8) {
+        self.repeat = mode.min(2);
+        self.queue_dirty = true;
+    }
+    /// Preloads the next gapless track ahead of EOF WITHOUT mutating the live visible
+    /// track (`index`, `live_id`, `queue_dirty`). Only commits at the exact audio boundary
+    /// via `commit_track_live` — and refuses any stale/crossfade-tail generation!
+    fn preload_next_for_gen(&mut self, gen: u64) -> Option<BgTrackInfo> {
+        if self.active_gen != gen || self.order.is_empty() {
+            return None;
+        }
+        let next_idx = if self.repeat == 2 {
+            self.preload_index
+        } else if self.preload_index + 1 < self.order.len() {
+            self.preload_index + 1
+        } else if self.repeat == 1 {
+            if self.shuffled && self.order.len() > 2 {
+                self.shuffle_order();
+                self.order.rotate_left(1);
+            }
+            0
+        } else {
+            return None;
+        };
+        let next_id = *self.order.get(next_idx)?;
+        self.preload_index = next_idx;
+        self.tracks.get(&next_id).cloned()
+    }
+    /// Commits a preloaded track when its first sample actually becomes audible (`played >= boundary`).
+    /// Ignores stale/crossfade-tail generations completely!
+    fn commit_track_live_for_gen(&mut self, gen: u64, new_id: usize) -> Option<(BgTrackInfo, bool, u8)> {
+        if self.active_gen != gen {
+            return None;
+        }
+        self.live_id = Some(new_id);
+        self.saved_position = 0.0;
+        if let Some(pos) = self.order.iter().position(|&x| x == new_id) {
+            self.index = pos;
+            self.live_index = Some(pos);
+        }
+        self.queue_dirty = true;
+        let info = self.tracks.get(&new_id).cloned()?;
+        Some((info, self.shuffled, self.repeat))
+    }
+    fn step_next(&mut self, from_end: bool) -> Option<BgTrackInfo> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let next_idx = if from_end && self.repeat == 2 {
+            self.index
+        } else if self.index + 1 < self.order.len() {
+            self.index + 1
+        } else if !from_end || self.repeat == 1 {
+            if self.shuffled && self.order.len() > 2 {
+                self.shuffle_order();
+                self.order.rotate_left(1);
+            }
+            0
+        } else {
+            return None;
+        };
+        let next_id = *self.order.get(next_idx)?;
+        self.index = next_idx;
+        self.preload_index = next_idx;
+        self.saved_position = 0.0;
+        self.live_id = Some(next_id);
+        self.live_index = Some(next_idx);
+        self.queue_dirty = true;
+        self.tracks.get(&next_id).cloned()
+    }
+    fn step_prev(&mut self, cur_sec: f64) -> Option<(BgTrackInfo, f64)> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let target_idx = if cur_sec > 3.0 {
+            self.index
+        } else if self.index > 0 {
+            self.index - 1
+        } else {
+            self.order.len() - 1
+        };
+        let target_id = *self.order.get(target_idx)?;
+        self.index = target_idx;
+        self.preload_index = target_idx;
+        self.saved_position = 0.0;
+        self.live_id = Some(target_id);
+        self.live_index = Some(target_idx);
+        self.queue_dirty = true;
+        Some((self.tracks.get(&target_id)?.clone(), 0.0))
     }
 }
 
@@ -288,6 +530,7 @@ struct Shell {
     next_read: f64,
     timer: Option<f64>,
     portrait: crate::artwork::Portrait,
+    artist_art: crate::artist_art::ArtistArt,
     catalog: Option<PathBuf>,
     fade_secs: u8,
     tail: Option<(Player, f64)>,
@@ -306,6 +549,7 @@ struct Shell {
     playlist_picker_song: Option<usize>,
     playlist_menu: Option<usize>,
     playlist_dialog: Option<PlaylistDialog>,
+    artist_picker: Option<Vec<String>>,
     update_modal: bool,
     modal_t: f32,
     modal_closing: bool,
@@ -320,9 +564,12 @@ struct Shell {
     info_song: Option<usize>,
     hold_row: Option<(usize, Option<usize>, f64, Pos2)>,
     hold_consumed: bool,
-    queue_drag: Option<(usize, usize)>,
+    queue_drag: Option<QueueDrag>,
+    queue_drop_settle: Option<(usize, f32)>,
+    fullscreen: bool,
     bg_deck: std::sync::Arc<std::sync::Mutex<BackgroundDeck>>,
-    media_sync_key: (usize, bool, usize),
+    media_wake: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    media_sync_key: (usize, bool, usize, bool, u8),
     #[cfg(windows)]
     win_media: Option<crate::win_media::MediaBridge>,
     ceiling: u8,
@@ -468,6 +715,14 @@ impl Shell {
         }
         #[cfg(target_os = "android")]
         saved_folders.retain(|p| !p.to_string_lossy().contains("/Android/data/"));
+        let media_wake = std::sync::Arc::new((
+            std::sync::Mutex::new(0u64),
+            std::sync::Condvar::new(),
+        ));
+        #[cfg(target_os = "android")]
+        crate::android_bt::register_media_wake(media_wake.clone());
+        #[cfg(windows)]
+        let win_media = crate::win_media::MediaBridge::start(media_wake.clone());
         Self {
             ready: saved["setup"].as_bool().unwrap_or(false),
             wide: false,
@@ -531,6 +786,7 @@ impl Shell {
             next_read: 0.,
             timer: None,
             portrait: Default::default(),
+            artist_art: crate::artist_art::ArtistArt::new(&lib.folder),
             catalog: saved["catalog"].as_str().map(PathBuf::from),
             fade_secs: match saved["crossfade"].as_u64() {
                 Some(n @ (2 | 4 | 6)) => n as u8,
@@ -552,6 +808,7 @@ impl Shell {
             playlist_picker_song: None,
             playlist_menu: None,
             playlist_dialog: None,
+            artist_picker: None,
             update_modal: false,
             modal_t: 0.,
             modal_closing: false,
@@ -567,10 +824,13 @@ impl Shell {
             hold_row: None,
             hold_consumed: false,
             queue_drag: None,
+            queue_drop_settle: None,
+            fullscreen: PC && std::env::var_os("WM_PREVIEW").is_none(),
             bg_deck: std::sync::Arc::new(std::sync::Mutex::new(BackgroundDeck::default())),
-            media_sync_key: (usize::MAX, false, 0),
+            media_wake,
+            media_sync_key: (usize::MAX, false, 0, false, 0),
             #[cfg(windows)]
-            win_media: crate::win_media::MediaBridge::start(),
+            win_media,
             ceiling,
             drag: false,
             group: ("album", String::new()),
@@ -620,7 +880,9 @@ impl App {
             .store(n.min(self.shell.ceiling), Ordering::Relaxed);
     }
     fn can_exclusive(&self) -> bool {
-        self.volume() == 120 && self.shell.ceiling == 120 && self.opts.device.is_empty()
+        self.volume() == 120
+            && self.shell.ceiling == 120
+            && !self.opts.device.starts_with("ASIO · ")
     }
     fn back(&mut self) {
         if matches!(self.page, Home | Welcome) {
@@ -832,14 +1094,18 @@ impl App {
     }
     fn tasks(&mut self, ctx: &Context) {
         self.pump_fonts(ctx);
+        if self.shell.artist_art.poll() {
+            ctx.request_repaint();
+        }
         #[cfg(target_os = "android")]
         while let Some(dir) = crate::android_bt::poll_picked_folder() {
             self.add_music_folder(dir);
         }
         if let Some(until) = self.shell.timer {
             if until <= self.time {
-                self.player = None;
+                self.stop_player();
                 self.shell.timer = None;
+                self.sync_os_media(true);
                 self.notice("Sleep timer finished");
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f64((until - self.time).min(15.)))
@@ -891,7 +1157,7 @@ impl App {
                 }
                 Err(_) => {
                     if self.shell.scanned > 0 {
-                        if self.player.is_none() && !self.lib.songs.is_empty() {
+                        if !self.has_player() && !self.lib.songs.is_empty() {
                             let items: Vec<usize> = (0..self.lib.songs.len()).collect();
                             let id = self.id.min(self.lib.songs.len() - 1);
                             self.id = id;
@@ -901,6 +1167,7 @@ impl App {
                                 "id": id,
                             }));
                             self.lines = self.song().lyrics();
+                            self.sync_bg_deck();
                         }
                         self.save();
                         self.notice(format!("Added {} tracks", self.shell.scanned));
@@ -1150,6 +1417,20 @@ impl App {
     }
     fn navigation(&mut self, ctx: &Context) {
         self.tasks(ctx);
+        if PC {
+            if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+                self.shell.fullscreen = fs;
+            }
+            let toggle_fs = ctx.input(|i| {
+                i.key_pressed(Key::F11) || (i.modifiers.alt && i.key_pressed(Key::Enter))
+            });
+            if toggle_fs {
+                let next = !self.shell.fullscreen;
+                self.shell.fullscreen = next;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(next));
+                return;
+            }
+        }
         let (escape_back, extra_back, backspace) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Escape),
@@ -1285,22 +1566,36 @@ impl App {
             || self.shell.playlist_picker_song.is_some()
             || self.shell.playlist_menu.is_some()
             || self.shell.playlist_dialog.is_some()
+            || self.shell.artist_picker.is_some()
             || self.shell.update_modal
     }
     fn open_song_menu(&mut self, song_id: usize, row_ctx: Option<usize>) {
         self.shell.playlist_picker_song = None;
         self.shell.playlist_menu = None;
         self.shell.playlist_dialog = None;
+        self.shell.artist_picker = None;
         self.shell.update_modal = false;
         self.shell.song_menu = Some((song_id, row_ctx));
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
+    }
+    fn open_artist_picker(&mut self, artists: Vec<String>) {
+        let was_open = self.has_modal() && !self.shell.modal_closing;
+        self.shell.song_menu = None;
+        self.shell.playlist_picker_song = None;
+        self.shell.playlist_menu = None;
+        self.shell.playlist_dialog = None;
+        self.shell.update_modal = false;
+        self.shell.artist_picker = Some(artists);
+        self.shell.modal_closing = false;
+        self.shell.modal_t = if was_open { 0.28 } else { 0.0 };
     }
     fn open_playlist_picker(&mut self, song_id: usize) {
         let was_open = self.has_modal() && !self.shell.modal_closing;
         self.shell.song_menu = None;
         self.shell.playlist_menu = None;
         self.shell.playlist_dialog = None;
+        self.shell.artist_picker = None;
         self.shell.update_modal = false;
         self.shell.playlist_picker_song = Some(song_id);
         self.shell.modal_closing = false;
@@ -1311,6 +1606,7 @@ impl App {
         self.shell.song_menu = None;
         self.shell.playlist_picker_song = None;
         self.shell.playlist_menu = None;
+        self.shell.artist_picker = None;
         self.shell.update_modal = false;
         self.shell.playlist_dialog = Some(dlg);
         self.shell.modal_closing = false;
@@ -1320,6 +1616,7 @@ impl App {
         self.shell.song_menu = None;
         self.shell.playlist_picker_song = None;
         self.shell.playlist_dialog = None;
+        self.shell.artist_picker = None;
         self.shell.update_modal = false;
         self.shell.playlist_menu = Some(list_idx);
         self.shell.modal_closing = false;
@@ -1330,6 +1627,7 @@ impl App {
         self.shell.playlist_picker_song = None;
         self.shell.playlist_menu = None;
         self.shell.playlist_dialog = None;
+        self.shell.artist_picker = None;
         self.shell.update_modal = true;
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
@@ -1344,6 +1642,7 @@ impl App {
         self.shell.playlist_picker_song = None;
         self.shell.playlist_menu = None;
         self.shell.playlist_dialog = None;
+        self.shell.artist_picker = None;
         self.shell.update_modal = false;
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
@@ -1353,9 +1652,9 @@ impl App {
         let wide = safe.width() >= 745. && safe.aspect_ratio() >= 1.08;
         self.shell.wide = wide;
         let mut scale = if wide && safe.width() >= 1000. {
-            (safe.width() / 1040.).min(safe.height() / 660.).min(1.65)
+            (safe.width() / 1040.).min(safe.height() / 660.).min(2.4)
         } else if wide {
-            (safe.width() / 800.).min(safe.height() / 622.).min(1.65)
+            (safe.width() / 800.).min(safe.height() / 622.).min(2.4)
         } else if cfg!(target_os = "android") {
             // Anchor portrait Android strictly to width so IME keyboards never shrink the UI.
             safe.width() / 360.
@@ -1441,7 +1740,9 @@ impl App {
         });
         if p_pressed {
             self.shell.drag_origin = p_pos;
-            self.shell.dragged = false;
+            self.shell.dragged = self.shell.scroll_main.vel.abs() > 140.
+                || self.shell.scroll_dev.vel.abs() > 140.
+                || self.shell.scroll_lyric.vel.abs() > 140.;
         } else if p_down {
             if let (Some(orig), Some(cur)) = (self.shell.drag_origin, p_pos) {
                 if orig.distance(cur) > 10. {
@@ -1669,7 +1970,7 @@ impl App {
                 || self.shell.update_modal);
         let active_anim = progress < 1.
             || modal_animating
-            || (page == Tape && self.player.is_some())
+            || (page == Tape && self.is_playing())
             || self.time - self.shell.sound_tab_at < 0.36
             || self.time - self.change < 0.85
             || self.time - self.pulse < 0.58
@@ -1683,12 +1984,13 @@ impl App {
             || self.shell.album_drag_vel.abs() > 3.5
             || self.shell.hold_row.is_some()
             || self.shell.queue_drag.is_some()
+            || self.shell.queue_drop_settle.is_some()
             || self.seek.is_some()
             || self.shell.drag
             || click;
         if active_anim {
             ctx.request_repaint();
-        } else if self.player.is_some() {
+        } else if self.is_playing() {
             if self.shell.idle > 0.99 && page != Lyrics && self.shell.tail.is_none() {
                 ctx.request_repaint_after(Duration::from_millis(120));
             } else {

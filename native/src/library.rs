@@ -35,7 +35,10 @@ impl Song {
         let rate = info["rate"].as_f64().unwrap_or_default();
         let bits = info["bits"].as_u64().unwrap_or_default() as u16;
         if format == "DSD" {
-            format!("DSD  {} MHz", rate / 1e6)
+            let mult = info["dsd_multiple"]
+                .as_u64()
+                .unwrap_or_else(|| (rate / 44_100.0).round() as u64);
+            format!("DSD{mult} · {:.1} MHz", rate / 1e6)
         } else if bits > 0 {
             format!("{}  {} kHz / {} bit", format, rate / 1000., bits)
         } else {
