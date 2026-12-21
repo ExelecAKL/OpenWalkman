@@ -1,21 +1,97 @@
 //! Paired classic audio accessories only. No discovery or background pairing.
 use jni::{
     errors::Result as JNIResult,
-    objects::{GlobalRef, JObject, JObjectArray, JString, JValue},
+    objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue},
     JNIEnv, JavaVM,
 };
 use std::{
     io::{self, Read, Write},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-fn java<T>(op: impl FnOnce(&mut JNIEnv, &JObject) -> JNIResult<T>) -> Result<T, String> {
-    let a = crate::peripheral::ACTIVITY
+
+struct ProcessJni {
+    vm_ptr: usize,
+    app_ctx: GlobalRef,
+    wm_activity_cls: GlobalRef,
+}
+
+static PROCESS_JNI: OnceLock<ProcessJni> = OnceLock::new();
+
+pub fn init_process_jni(app: &winit::platform::android::activity::AndroidApp) {
+    if PROCESS_JNI.get().is_some() {
+        return;
+    }
+    let vm_ptr = app.vm_as_ptr() as usize;
+    let act_ptr = app.activity_as_ptr();
+    if vm_ptr == 0 || act_ptr.is_null() {
+        return;
+    }
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let owner = unsafe { JObject::from_raw(act_ptr.cast()) };
+    let init_res = env.with_local_frame::<_, _, jni::errors::Error>(32, |e| {
+        let app_ctx = e
+            .call_method(
+                &owner,
+                "getApplicationContext",
+                "()Landroid/content/Context;",
+                &[],
+            )?
+            .l()?;
+        let cls = e.get_object_class(&owner)?;
+        Ok((e.new_global_ref(app_ctx)?, e.new_global_ref(cls)?))
+    });
+    match init_res {
+        Ok((app_ctx, wm_activity_cls)) => {
+            let _ = PROCESS_JNI.set(ProcessJni {
+                vm_ptr,
+                app_ctx,
+                wm_activity_cls,
+            });
+        }
+        Err(_) => {
+            let _ = env.exception_clear();
+        }
+    }
+}
+
+/// Process-lifetime JNI call using cached `ApplicationContext` + `WmActivity` class `GlobalRef`.
+/// Safe to call from background threads even when `WmActivity` has been destroyed!
+fn java_process<T>(
+    op: impl FnOnce(&mut JNIEnv, &JObject, &JClass) -> JNIResult<T>,
+) -> Result<T, String> {
+    let p = PROCESS_JNI
         .get()
-        .ok_or("Android activity unavailable")?;
-    // Both pointers are owned by NativeActivity. Attach this worker only for the JNI call.
+        .ok_or("Android process JNI unavailable")?;
+    let vm = unsafe { JavaVM::from_raw(p.vm_ptr as *mut jni::sys::JavaVM) }
+        .map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let cls = unsafe { JClass::from_raw(p.wm_activity_cls.as_raw()) };
+    let result =
+        env.with_local_frame::<_, _, jni::errors::Error>(96, |env| op(env, p.app_ctx.as_obj(), &cls));
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.map_err(|_| {
+        "Bluetooth access unavailable. Check Nearby devices permission and pairing.".into()
+    })
+}
+
+/// Activity-scoped JNI call for UI operations (`getWindow`, `pickFolder`, `requestPermissions`, etc.).
+fn java<T>(op: impl FnOnce(&mut JNIEnv, &JObject) -> JNIResult<T>) -> Result<T, String> {
+    let a = crate::peripheral::current_activity().ok_or("Android activity unavailable")?;
+    let act_ptr = a.activity_as_ptr();
+    if act_ptr.is_null() {
+        return Err("Android activity unavailable".into());
+    }
     let vm = unsafe { JavaVM::from_raw(a.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let owner = unsafe { JObject::from_raw(a.activity_as_ptr().cast()) };
+    let owner = unsafe { JObject::from_raw(act_ptr.cast()) };
     let result = env.with_local_frame::<_, _, jni::errors::Error>(96, |env| op(env, &owner));
     if result.is_err() {
         let _ = env.exception_clear();
@@ -42,7 +118,7 @@ fn sdk(e: &mut JNIEnv) -> JNIResult<i32> {
 }
 const PERM: &str = "android.permission.BLUETOOTH_CONNECT";
 pub fn has_bluetooth_permission() -> bool {
-    java(|e, a| {
+    java_process(|e, a, _| {
         if sdk(e)? < 31 {
             return Ok(true);
         }
@@ -90,8 +166,7 @@ pub fn launch_system_folder_picker() -> Result<(), String> {
 }
 /// Polls any folder returned from Android's native system folder picker (non-blocking).
 pub fn poll_picked_folder() -> Option<std::path::PathBuf> {
-    java(|e, a| {
-        let cls = e.get_object_class(a)?;
+    java_process(|e, _, cls| {
         let obj = e
             .call_static_method(cls, "pollPickedFolder", "()Ljava/lang/String;", &[])?
             .l()?;
@@ -120,7 +195,7 @@ fn is_sony_mdr_name(upper: &str) -> bool {
 }
 /// Returns the real active Android audio output name (Bluetooth model, USB DAC, Wired, or Phone speaker).
 pub fn active_output_name() -> String {
-    java(|e, a| {
+    java_process(|e, a, _| {
         let svc = e.new_string("audio")?;
         let audio = e
             .call_method(
@@ -182,7 +257,7 @@ fn get_text(e: &mut JNIEnv, obj: &JObject, method: &str) -> JNIResult<String> {
     Ok(v)
 }
 pub fn linked(_endpoint: &str) -> Result<(String, u64), String> {
-    java(|e, a| {
+    java_process(|e, a, _| {
         let version = sdk(e)?;
         if version < 28 {
             return Ok(Err("Use Sound Connect for Android 8 devices.".into()));
@@ -273,13 +348,20 @@ pub struct Link {
     sock: GlobalRef,
     rx: GlobalRef,
     tx: GlobalRef,
+    timeout_ms: u64,
+}
+impl Link {
+    pub fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
+        self.timeout_ms = dur.map_or(1400, |d| d.as_millis().clamp(10, 10_000) as u64);
+        Ok(())
+    }
 }
 pub fn connect_headset(addr: u64) -> Result<Link, String> {
     for service in [
         "956c7b26-d49a-4ba8-b03f-b17d393cb6e2",
         "96cc203e-5068-46ad-b32d-e316f5e069ba",
     ] {
-        let result = java(|e, _| {
+        let result = java_process(|e, _, _| {
             let peer = device(e, addr)?;
             let id = e.new_string(service)?;
             let uuid = e
@@ -313,6 +395,7 @@ pub fn connect_headset(addr: u64) -> Result<Link, String> {
                 sock: e.new_global_ref(sock)?,
                 rx: e.new_global_ref(rx)?,
                 tx: e.new_global_ref(tx)?,
+                timeout_ms: 450,
             })
         });
         if result.is_ok() {
@@ -323,7 +406,7 @@ pub fn connect_headset(addr: u64) -> Result<Link, String> {
 }
 impl Drop for Link {
     fn drop(&mut self) {
-        let _ = java(|e, _| {
+        let _ = java_process(|e, _, _| {
             e.call_method(self.sock.as_obj(), "close", "()V", &[])?;
             Ok(())
         });
@@ -335,29 +418,54 @@ impl Read for Link {
             return Ok(0);
         }
         let start = Instant::now();
-        let v = java(|e, _| {
-            while start.elapsed() < Duration::from_millis(1400) {
-                if e.call_method(self.rx.as_obj(), "available", "()I", &[])?
-                    .i()?
-                    > 0
-                {
-                    return e.call_method(self.rx.as_obj(), "read", "()I", &[])?.i();
+        let timeout = Duration::from_millis(self.timeout_ms);
+        let cap = out.len().min(512);
+        let chunk = java_process(|e, _, _| {
+            loop {
+                let avail = e
+                    .call_method(self.rx.as_obj(), "available", "()I", &[])?
+                    .i()?;
+                if avail > 0 {
+                    let want = (avail as usize).min(cap) as i32;
+                    let buf = e.new_byte_array(want)?;
+                    let n = e
+                        .call_method(
+                            self.rx.as_obj(),
+                            "read",
+                            "([BII)I",
+                            &[JValue::Object(&buf), JValue::Int(0), JValue::Int(want)],
+                        )?
+                        .i()?;
+                    if n <= 0 {
+                        return Ok(Some(Vec::new()));
+                    }
+                    let mut tmp = vec![0i8; n as usize];
+                    e.get_byte_array_region(&buf, 0, &mut tmp)?;
+                    let bytes: Vec<u8> = tmp.into_iter().map(|b| b as u8).collect();
+                    return Ok(Some(bytes));
                 }
-                std::thread::sleep(Duration::from_millis(6))
+                if start.elapsed() >= timeout {
+                    return Ok(None);
+                }
+                let rem = timeout.saturating_sub(start.elapsed());
+                std::thread::sleep(rem.min(Duration::from_millis(4)));
             }
-            Ok(-1)
         })
         .map_err(io::Error::other)?;
-        if v < 0 {
-            return Err(io::ErrorKind::TimedOut.into());
+        match chunk {
+            None => Err(io::ErrorKind::TimedOut.into()),
+            Some(bytes) if bytes.is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
+            Some(bytes) => {
+                let n = bytes.len().min(out.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            }
         }
-        out[0] = v as u8;
-        Ok(1)
     }
 }
 impl Write for Link {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        java(|e, _| {
+        java_process(|e, _, _| {
             let bytes = e.byte_array_from_slice(b)?;
             e.call_method(
                 self.tx.as_obj(),
@@ -382,19 +490,26 @@ pub fn move_to_back() {
     });
 }
 
+struct CachedInsets {
+    at: Instant,
+    size: (i32, i32),
+    insets: (f32, f32, f32, f32),
+}
+static INSETS_CACHE: OnceLock<Mutex<Option<CachedInsets>>> = OnceLock::new();
+
+pub fn clear_insets_cache() {
+    if let Some(c) = INSETS_CACHE.get() {
+        if let Ok(mut guard) = c.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// Returns `(top, bottom, left, right)` safe-area insets in physical pixels so the UI never
 /// overlaps Android's status bar, notifications, display cutout, or navigation bar.
 /// Cached for 250ms per `(win_w, win_h)` so 120Hz rendering has near-zero JNI overhead.
 pub fn system_insets_px() -> (f32, f32, f32, f32) {
-    use std::sync::{Mutex, OnceLock};
-    struct Cached {
-        at: Instant,
-        size: (i32, i32),
-        insets: (f32, f32, f32, f32),
-    }
-    static CACHE: OnceLock<Mutex<Option<Cached>>> = OnceLock::new();
-
-    let Some(app) = crate::peripheral::ACTIVITY.get() else {
+    let Some(app) = crate::peripheral::current_activity() else {
         return (0., 0., 0., 0.);
     };
     let (win_w, win_h) = app
@@ -402,7 +517,7 @@ pub fn system_insets_px() -> (f32, f32, f32, f32) {
         .map(|w| (w.width() as i32, w.height() as i32))
         .unwrap_or((0, 0));
 
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let cache = INSETS_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some(c) = guard.as_ref() {
             if c.size == (win_w, win_h)
@@ -564,7 +679,7 @@ pub fn system_insets_px() -> (f32, f32, f32, f32) {
         Err(_) => (cr_top as f32, cr_bottom as f32, cr_left as f32, cr_right as f32),
     };
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some(Cached {
+        *guard = Some(CachedInsets {
             at: Instant::now(),
             size: (win_w, win_h),
             insets: result,
@@ -574,7 +689,7 @@ pub fn system_insets_px() -> (f32, f32, f32, f32) {
 }
 
 pub fn has_all_files_access() -> bool {
-    java(|e, a| {
+    java_process(|e, a, _| {
         if sdk(e)? >= 30 {
             Ok(e
                 .call_static_method(
@@ -604,7 +719,7 @@ pub fn has_audio_permission() -> bool {
     if has_all_files_access() {
         return true;
     }
-    java(|e, a| {
+    java_process(|e, a, _| {
         let perm_name = if sdk(e)? >= 33 {
             "android.permission.READ_MEDIA_AUDIO"
         } else {
@@ -752,14 +867,25 @@ pub fn note_ui_frame() {
     LAST_UI_FRAME_MS.store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn set_native_ready(ready: bool) {
+    let _ = java_process(|e, _, cls| {
+        e.call_static_method(
+            cls,
+            "setNativeReady",
+            "(Z)V",
+            &[JValue::Bool(u8::from(ready))],
+        )?;
+        Ok(())
+    });
+}
+
 pub fn is_activity_foreground() -> bool {
-    java(|e, a| {
-        let cls = e.get_object_class(a)?;
+    java_process(|e, _, cls| {
         Ok(e
             .call_static_method(cls, "isForeground", "()Z", &[])?
             .z()?)
     })
-    .unwrap_or(true)
+    .unwrap_or(false)
 }
 
 #[allow(dead_code)]
@@ -772,36 +898,44 @@ pub fn ui_is_backgrounded() -> bool {
 }
 
 pub fn update_media_notification(
+    track_id: i64,
     title: &str,
     artist: &str,
+    album: &str,
     format: &str,
     playing: bool,
     pos_ms: i64,
     dur_ms: i64,
     art_bytes: Option<&[u8]>,
+    art_changed: bool,
     shuffled: bool,
     repeat_mode: u8,
 ) {
-    let _ = java(|e, a| {
+    let _ = java_process(|e, app_ctx, cls| {
         let j_title = e.new_string(title)?;
         let j_artist = e.new_string(artist)?;
+        let j_album = e.new_string(album)?;
         let j_format = e.new_string(format)?;
         let j_art = match art_bytes {
             Some(bytes) if !bytes.is_empty() => JObject::from(e.byte_array_from_slice(bytes)?),
             _ => JObject::null(),
         };
-        e.call_method(
-            a,
-            "updateMediaNotification",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ[BZI)V",
+        e.call_static_method(
+            cls,
+            "updateMediaNotificationFromContext",
+            "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ[BZZI)V",
             &[
+                JValue::Object(app_ctx),
+                JValue::Long(track_id),
                 JValue::Object(&j_title),
                 JValue::Object(&j_artist),
+                JValue::Object(&j_album),
                 JValue::Object(&j_format),
                 JValue::Bool(u8::from(playing)),
                 JValue::Long(pos_ms.max(0)),
                 JValue::Long(dur_ms.max(0)),
                 JValue::Object(&j_art),
+                JValue::Bool(u8::from(art_changed)),
                 JValue::Bool(u8::from(shuffled)),
                 JValue::Int(i32::from(repeat_mode.min(2))),
             ],
@@ -812,15 +946,15 @@ pub fn update_media_notification(
 
 /// Android 14+ Bit-Perfect USB DAC DoP v1.1 bridge (`WmDsdAudioTrack`).
 pub fn open_bitperfect_dop(dop_rate: u32, channels: u16) -> usize {
-    java(|e, a| {
-        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+    java_process(|e, app_ctx, _| {
+        let cls = find_app_class(e, app_ctx, "app.wm.nativeplayer.WmDsdAudioTrack")?;
         let n = e
             .call_static_method(
                 cls,
                 "openBitPerfectDop",
                 "(Landroid/content/Context;II)I",
                 &[
-                    JValue::Object(a),
+                    JValue::Object(app_ctx),
                     JValue::Int(dop_rate as i32),
                     JValue::Int(i32::from(channels)),
                 ],
@@ -832,8 +966,8 @@ pub fn open_bitperfect_dop(dop_rate: u32, channels: u16) -> usize {
 }
 
 pub fn write_bitperfect_dop(bytes: &[u8]) -> i32 {
-    java(|e, a| {
-        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+    java_process(|e, app_ctx, _| {
+        let cls = find_app_class(e, app_ctx, "app.wm.nativeplayer.WmDsdAudioTrack")?;
         let arr = e.byte_array_from_slice(bytes)?;
         let arr_obj = JObject::from(arr);
         let n = e
@@ -850,32 +984,32 @@ pub fn write_bitperfect_dop(bytes: &[u8]) -> i32 {
 }
 
 pub fn pause_bitperfect_dop() {
-    let _ = java(|e, a| {
-        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+    let _ = java_process(|e, app_ctx, _| {
+        let cls = find_app_class(e, app_ctx, "app.wm.nativeplayer.WmDsdAudioTrack")?;
         e.call_static_method(cls, "pause", "()V", &[])?;
         Ok(())
     });
 }
 
 pub fn resume_bitperfect_dop() {
-    let _ = java(|e, a| {
-        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+    let _ = java_process(|e, app_ctx, _| {
+        let cls = find_app_class(e, app_ctx, "app.wm.nativeplayer.WmDsdAudioTrack")?;
         e.call_static_method(cls, "resume", "()V", &[])?;
         Ok(())
     });
 }
 
 pub fn flush_bitperfect_dop() {
-    let _ = java(|e, a| {
-        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+    let _ = java_process(|e, app_ctx, _| {
+        let cls = find_app_class(e, app_ctx, "app.wm.nativeplayer.WmDsdAudioTrack")?;
         e.call_static_method(cls, "flush", "()V", &[])?;
         Ok(())
     });
 }
 
 pub fn played_bitperfect_dop() -> u64 {
-    java(|e, a| {
-        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+    java_process(|e, app_ctx, _| {
+        let cls = find_app_class(e, app_ctx, "app.wm.nativeplayer.WmDsdAudioTrack")?;
         let n = e
             .call_static_method(cls, "getPlaybackFrames", "()J", &[])?
             .j()?;
@@ -885,8 +1019,8 @@ pub fn played_bitperfect_dop() -> u64 {
 }
 
 pub fn close_bitperfect_dop() {
-    let _ = java(|e, a| {
-        let cls = find_app_class(e, a, "app.wm.nativeplayer.WmDsdAudioTrack")?;
+    let _ = java_process(|e, app_ctx, _| {
+        let cls = find_app_class(e, app_ctx, "app.wm.nativeplayer.WmDsdAudioTrack")?;
         e.call_static_method(cls, "close", "()V", &[])?;
         Ok(())
     });
@@ -894,11 +1028,11 @@ pub fn close_bitperfect_dop() {
 
 fn find_app_class<'a, 'b>(
     e: &mut jni::JNIEnv<'a>,
-    activity: &JObject<'b>,
+    ctx: &JObject<'b>,
     class_name: &str,
 ) -> jni::errors::Result<jni::objects::JClass<'a>> {
     let loader = e
-        .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .call_method(ctx, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
         .l()?;
     let j_name = e.new_string(class_name)?;
     let cls_obj = e
@@ -913,8 +1047,7 @@ fn find_app_class<'a, 'b>(
 }
 
 pub fn poll_media_command() -> Option<String> {
-    java(|e, a| {
-        let cls = e.get_object_class(a)?;
+    java_process(|e, _, cls| {
         let obj = e
             .call_static_method(cls, "pollMediaCommand", "()Ljava/lang/String;", &[])?
             .l()?;
@@ -950,8 +1083,7 @@ pub fn request_ignore_battery_optimizations() {
 }
 
 pub fn https_get_text(url: &str) -> Result<String, String> {
-    let raw = java(|e, a| {
-        let cls = e.get_object_class(a)?;
+    let raw = java_process(|e, _, cls| {
         let j_url = e.new_string(url)?;
         let obj = e
             .call_static_method(
@@ -977,15 +1109,18 @@ pub fn https_get_text(url: &str) -> Result<String, String> {
     }
 }
 
-pub fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let bytes = java(|e, a| {
-        let cls = e.get_object_class(a)?;
+pub fn https_get_bytes_with_status(
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let framed = java_process(|e, _, cls| {
         let j_url = e.new_string(url)?;
         let j_acc = e.new_string(accept)?;
         let obj = e
             .call_static_method(
                 cls,
-                "httpsGetBytes",
+                "httpsGetBytesWithStatus",
                 "(Ljava/lang/String;Ljava/lang/String;I)[B",
                 &[
                     JValue::Object(&j_url),
@@ -1001,7 +1136,22 @@ pub fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<
         let data = e.convert_byte_array(arr)?;
         Ok(Some(data))
     })?;
-    bytes.ok_or_else(|| "HTTPS fetch returned empty response".into())
+    let Some(data) = framed else {
+        return Err("HTTPS request failed".into());
+    };
+    if data.len() < 2 {
+        return Err("Invalid HTTPS status frame".into());
+    }
+    let status = u16::from_be_bytes([data[0], data[1]]);
+    Ok((status, data[2..].to_vec()))
+}
+
+#[allow(dead_code)]
+pub fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    match https_get_bytes_with_status(url, accept, max_bytes)? {
+        (code, body) if (200..300).contains(&code) => Ok(body),
+        (code, _) => Err(format!("HTTP {code}")),
+    }
 }
 
 pub fn download_and_install_apk(
@@ -1069,5 +1219,49 @@ pub fn download_and_install_apk(
             }
             _ => return Ok(()),
         }
+    }
+}
+
+/// Enable or disable Android hardware Volume `+` (Play) / `-` (Stop) interception
+/// strictly while Walkman's TPS-L2 Cassette Player is open in the foreground.
+pub fn set_tape_volume_transport(enabled: bool) {
+    winit::platform::android::set_tape_volume_capture(enabled);
+    let _ = java_process(|e, _, cls| {
+        e.call_static_method(
+            cls,
+            "setTapeVolumeTransport",
+            "(Z)V",
+            &[JValue::Bool(u8::from(enabled))],
+        )?;
+        Ok(())
+    });
+}
+
+/// Poll the next hardware Volume `+` ("play") or `-` ("stop") command captured in Tape mode.
+pub fn poll_tape_key() -> Option<&'static str> {
+    if let Some(code) = winit::platform::android::poll_tape_volume_action() {
+        return match code {
+            1 => Some("play"),
+            2 => Some("stop"),
+            _ => None,
+        };
+    }
+    let raw = java_process(|e, _, cls| {
+        let obj = e
+            .call_static_method(cls, "pollTapeKey", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let s = JString::from(obj);
+        let text: String = e.get_string(&s)?.into();
+        Ok(Some(text))
+    })
+    .ok()
+    .flatten()?;
+    match raw.as_str() {
+        "play" => Some("play"),
+        "stop" => Some("stop"),
+        _ => None,
     }
 }

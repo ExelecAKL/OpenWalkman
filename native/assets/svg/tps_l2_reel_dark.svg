@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <g transform="translate(128 128)">
+    <circle r="122" fill="#11100e"/>
+    <circle r="118" fill="none" stroke="#cdc8be" stroke-width="8"/>
+    
+      <g transform="rotate(18)">
+        <path d="M -11 -118 L 11 -118 L 14 -88 L -14 -88 Z" fill="#dcdad2" opacity="0.92"/>
+      </g>
+    
+      <g transform="rotate(78)">
+        <path d="M -11 -118 L 11 -118 L 14 -88 L -14 -88 Z" fill="#dcdad2" opacity="0.92"/>
+      </g>
+    
+      <g transform="rotate(138)">
+        <path d="M -11 -118 L 11 -118 L 14 -88 L -14 -88 Z" fill="#dcdad2" opacity="0.92"/>
+      </g>
+    
+      <g transform="rotate(198)">
+        <path d="M -11 -118 L 11 -118 L 14 -88 L -14 -88 Z" fill="#dcdad2" opacity="0.92"/>
+      </g>
+    
+      <g transform="rotate(258)">
+        <path d="M -11 -118 L 11 -118 L 14 -88 L -14 -88 Z" fill="#dcdad2" opacity="0.92"/>
+      </g>
+    
+      <g transform="rotate(318)">
+        <path d="M -11 -118 L 11 -118 L 14 -88 L -14 -88 Z" fill="#dcdad2" opacity="0.92"/>
+      </g>
+    
+    <circle r="88" fill="#151412" stroke="#080807" stroke-width="3"/>
+    <circle r="83" fill="none" stroke="#3c3832" stroke-width="1.6"/>
+    <circle r="56" fill="#0c0b0a" stroke="#282522" stroke-width="2"/>
+    
+      <g transform="rotate(-30)">
+        <path d="M -6.2 -54 L 6.2 -54 L 4.6 -14 L -4.6 -14 Z" fill="#f0eee8"/>
+      </g>
+    
+      <g transform="rotate(90)">
+        <path d="M -6.2 -54 L 6.2 -54 L 4.6 -14 L -4.6 -14 Z" fill="#f0eee8"/>
+      </g>
+    
+      <g transform="rotate(210)">
+        <path d="M -6.2 -54 L 6.2 -54 L 4.6 -14 L -4.6 -14 Z" fill="#f0eee8"/>
+      </g>
+    
+    <circle r="16" fill="#191715" stroke="#060605" stroke-width="2.5"/>
+    <circle r="7.5" fill="#070706"/>
+  </g>
+</svg>

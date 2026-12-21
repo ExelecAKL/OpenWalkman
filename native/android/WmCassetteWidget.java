@@ -69,13 +69,6 @@ public class WmCassetteWidget extends AppWidgetProvider {
     }
 
     private static PendingIntent servicePi(Context context, String action, int reqCode) {
-        Intent i = new Intent(context, WmMediaService.class);
-        i.setAction(action);
-        return PendingIntent.getService(
-            context,
-            reqCode,
-            i,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
+        return WmMediaButtonReceiver.actionIntent(context, action, reqCode);
     }
 }

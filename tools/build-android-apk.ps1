@@ -44,6 +44,7 @@ $javaFiles = @(
     "$work\gen\app\wm\nativeplayer\R.java",
     "$root\native\android\WmActivity.java",
     "$root\native\android\WmMediaService.java",
+    "$root\native\android\WmMediaButtonReceiver.java",
     "$root\native\android\WmCassetteWidget.java",
     "$root\native\android\WmStandardWidget.java",
     "$root\native\android\WmApkProvider.java",

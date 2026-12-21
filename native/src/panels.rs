@@ -394,7 +394,7 @@ impl App {
         if PC && matches!(origin, Home | Library | Now) {
             entries.push(("btn_music_library_filter_albums_normal", "Discman (Audio CD)", String::new(), Disc, 0));
         }
-        if matches!(origin, Now | Home | Library) {
+        if MOBILE && matches!(origin, Now | Home | Library) {
             entries.push(("btn_music_library_filter_albums_normal", "Cassette deck", String::new(), Tape, 0));
         }
         if origin != Home {
@@ -1751,21 +1751,71 @@ impl App {
     }
 
     #[cfg(any(windows, target_os = "android"))]
-    fn read_headset(&mut self, setting: Option<crate::xm::Setting>) {
-        if self.shell.headset_job.is_some() {
+    fn ensure_headset_session(&mut self, ctx: &Context) {
+        let endpoint = self.opts.device.clone();
+        if let Some(session) = self.shell.headset_session.as_mut() {
+            session.set_endpoint(endpoint);
+        } else {
+            let repaint_ctx = ctx.clone();
+            self.shell.headset_session = Some(crate::xm::HeadsetSession::start(
+                endpoint,
+                Arc::new(move || repaint_ctx.request_repaint()),
+            ));
+        }
+    }
+
+    #[cfg(any(windows, target_os = "android"))]
+    fn send_headset_setting(&mut self, ctx: &Context, setting: crate::xm::Setting) {
+        // Immediate <16ms optimistic UI update across all Sony controls
+        if let Some(h) = self.shell.headset.as_mut() {
+            setting.apply_optimistic(h);
+        }
+        if std::env::var_os("WM_PREVIEW").is_some() {
             return;
         }
-        let endpoint = self.opts.device.clone();
-        let change = self.shell.headset.clone().zip(setting);
-        self.shell.wanted = setting;
-        self.shell.headset_job = Some(job(move || {
-            let name = if endpoint.is_empty() {
-                crate::playback::default_device()
-            } else {
-                endpoint
-            };
-            crate::xm::request(&name, change)
-        }));
+        self.ensure_headset_session(ctx);
+        if let Some(session) = &self.shell.headset_session {
+            session.send_set(setting);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "android"))]
+    fn start_nc_optimizer(&mut self, ctx: &Context) {
+        use crate::xm::OptimizerStatus;
+        let first_phase = self
+            .shell
+            .headset
+            .as_ref()
+            .and_then(|h| h.optimizer.as_ref())
+            .map(|o| {
+                if o.capability.supports_personal() {
+                    OptimizerStatus::InProgressPersonal
+                } else {
+                    OptimizerStatus::InProgressBarometric
+                }
+            })
+            .unwrap_or(OptimizerStatus::InProgressPersonal);
+        self.shell.nc_opt_err.clear();
+        self.shell.nc_opt_done = false;
+        self.shell.nc_opt_running = true;
+        self.shell.nc_opt_phase = Some(first_phase);
+        self.shell.nc_opt_started_at = self.time;
+        if std::env::var_os("WM_PREVIEW").is_some() {
+            return;
+        }
+        self.ensure_headset_session(ctx);
+        if let Some(session) = &self.shell.headset_session {
+            session.start_optimizer();
+        }
+    }
+
+    #[cfg(any(windows, target_os = "android"))]
+    fn cancel_nc_optimizer(&mut self) {
+        self.shell.nc_opt_running = false;
+        self.shell.nc_opt_phase = Some(crate::xm::OptimizerStatus::Idle);
+        if let Some(session) = &self.shell.headset_session {
+            session.cancel_optimizer();
+        }
     }
 
     fn create_playlist(&mut self, raw_name: &str, add_song: Option<usize>) -> bool {
@@ -1877,6 +1927,18 @@ impl App {
 
         if self.shell.update_modal {
             self.render_update_modal(&mc);
+        } else if {
+            #[cfg(any(windows, target_os = "android"))]
+            {
+                self.shell.nc_opt_modal
+            }
+            #[cfg(not(any(windows, target_os = "android")))]
+            {
+                false
+            }
+        } {
+            #[cfg(any(windows, target_os = "android"))]
+            self.render_nc_opt_modal(&mc);
         } else if let Some((song_id, row_ctx)) = self.shell.song_menu {
             self.render_song_menu_modal(&mc, song_id, row_ctx, t, closing);
         } else if let Some(song_id) = self.shell.playlist_picker_song {
@@ -1973,6 +2035,405 @@ impl App {
             self.dismiss_modal();
             self.collection("artist", name);
         } else if c.clicked && !card.contains(c.at(c.pointer.x, c.pointer.y)) {
+            self.dismiss_modal();
+        }
+    }
+
+    #[cfg(any(windows, target_os = "android"))]
+    fn render_nc_opt_modal(&mut self, c: &Canvas) {
+        use crate::xm::OptimizerStatus;
+
+        let opt = self
+            .shell
+            .headset
+            .as_ref()
+            .and_then(|h| h.optimizer.clone());
+        let model_name = self
+            .shell
+            .headset
+            .as_ref()
+            .map(|h| h.model.clone())
+            .unwrap_or_else(|| "Sony Headphones".into());
+        let running = self.shell.nc_opt_running;
+        let done = self.shell.nc_opt_done;
+        let phase = self.shell.nc_opt_phase.unwrap_or(OptimizerStatus::Idle);
+        let err = self.shell.nc_opt_err.clone();
+        let can_start = opt.as_ref().is_some_and(|o| o.enabled);
+        let has_personal = opt
+            .as_ref()
+            .is_none_or(|o| o.capability.supports_personal());
+        let has_baro = opt
+            .as_ref()
+            .is_none_or(|o| o.capability.supports_barometric());
+
+        let cw = 324.;
+        let ch = if err.is_empty() { 416. } else { 442. };
+        let cx = (360. - cw) * 0.5;
+        let cy = ((c.h - ch) * 0.5).max(16.);
+        let card = Self::draw_modal_card(c, cx, cy, cw, ch);
+
+        // Header
+        self.icon(
+            c,
+            "a_mdr_setup_func_icon_nc_optimizer",
+            cx + 28.,
+            cy + 29.,
+            20.,
+            20.,
+            GOLD,
+        );
+        c.weight("SST Bold").label(
+            cx + 46.,
+            cy + 29.,
+            cw - 90.,
+            15.,
+            WHITE,
+            "Noise Canceling Optimizer",
+            false,
+        );
+        let close_feel = c.feel(
+            Id::new("nc-opt-close"),
+            cx + cw - 38.,
+            cy + 13.,
+            30.,
+            30.,
+            GOLD,
+        );
+        self.glow_icon(
+            c,
+            "btn_audio_play_popup_close_normal",
+            cx + cw - 23.,
+            cy + 28.,
+            19.,
+            19.,
+            mix(rgba(165), GOLD, close_feel.glow),
+            GOLD,
+            close_feel.glow,
+        );
+        if close_feel.clicked {
+            self.dismiss_modal();
+            return;
+        }
+        c.hairline_h(cx + 16., cy + 54., cw - 32., 34);
+
+        // Animated Acoustic Calibration Stage (60-120 FPS concentric Walkman Gold sonar)
+        let stage_cx = cx + cw * 0.5;
+        let stage_cy = cy + 128.;
+        let elapsed = (self.time - self.shell.nc_opt_started_at).max(0.) as f32;
+        if running {
+            c.ambient_glow(c.at(stage_cx, stage_cy), 68. * c.s, GOLD, 0.16);
+            for ring in 0..3 {
+                let p = (elapsed * 0.55 + ring as f32 / 3.0).fract();
+                let rad = 26. + p * 44.;
+                let fade = (1.0 - p).powf(1.35);
+                c.p.circle_stroke(
+                    c.at(stage_cx, stage_cy),
+                    rad * c.s,
+                    Stroke::new(
+                        (1.6 - 0.7 * p) * c.s,
+                        GOLD.gamma_multiply(0.62 * fade),
+                    ),
+                );
+            }
+        } else if done {
+            c.ambient_glow(c.at(stage_cx, stage_cy), 62. * c.s, GOLD, 0.22);
+            c.p.circle_stroke(
+                c.at(stage_cx, stage_cy),
+                44. * c.s,
+                Stroke::new(1.4 * c.s, GOLD.gamma_multiply(0.42)),
+            );
+        } else {
+            c.ambient_glow(c.at(stage_cx, stage_cy), 46. * c.s, GOLD, 0.09);
+            c.p.circle_stroke(
+                c.at(stage_cx, stage_cy),
+                42. * c.s,
+                Stroke::new(1.0 * c.s, rgba(44)),
+            );
+        }
+        let core_r = if running {
+            28. + (elapsed * 3.8).sin() * 1.6
+        } else {
+            28.
+        };
+        c.circle(
+            stage_cx,
+            stage_cy,
+            core_r,
+            if done {
+                GOLD
+            } else {
+                Color32::from_rgb(24, 25, 30)
+            },
+        );
+        c.p.circle_stroke(
+            c.at(stage_cx, stage_cy),
+            core_r * c.s,
+            Stroke::new(
+                1.2 * c.s,
+                GOLD.gamma_multiply(if running || done { 0.85 } else { 0.45 }),
+            ),
+        );
+        if done {
+            // Crisp obsidian checkmark inside luminous gold core
+            let pts = vec![
+                c.at(stage_cx - 9., stage_cy + 1.),
+                c.at(stage_cx - 2.5, stage_cy + 7.5),
+                c.at(stage_cx + 10., stage_cy - 6.5),
+            ];
+            c.p.add(Shape::line(
+                pts,
+                Stroke::new(2.6 * c.s, Color32::from_rgb(20, 16, 10)),
+            ));
+        } else {
+            self.glow_icon(
+                c,
+                "a_mdr_setup_func_icon_nc_optimizer",
+                stage_cx,
+                stage_cy,
+                30.,
+                30.,
+                if running { WHITE } else { GOLD },
+                GOLD,
+                if running { 0.72 } else { 0.25 },
+            );
+        }
+
+        // Phase title + subtitle
+        let (headline, subline) = if done {
+            (
+                "Optimization complete",
+                match opt.as_ref().and_then(|o| o.barometric_atm) {
+                    Some(atm) => format!("Optimized to {atm:.1} atm for {model_name}"),
+                    None => format!("Noise canceling calibrated for {model_name}"),
+                },
+            )
+        } else if running {
+            match phase {
+                OptimizerStatus::InProgressPersonal => (
+                    "Personal Optimizing",
+                    "Keep headphones worn normally while test tones play…".into(),
+                ),
+                OptimizerStatus::InProgressBarometric => (
+                    "Atmospheric Pressure Optimizing",
+                    "Measuring the atmospheric pressure…".into(),
+                ),
+                OptimizerStatus::Optimizing => (
+                    "Optimizing Noise Canceling",
+                    "Applying personal acoustic profile…".into(),
+                ),
+                _ => (
+                    "Starting calibration…",
+                    "Keep headphones worn steadily…".into(),
+                ),
+            }
+        } else if !can_start {
+            (
+                "Noise Canceling is Off",
+                "Turn on Noise Canceling to run the optimizer.".into(),
+            )
+        } else {
+            (
+                "Ready to calibrate",
+                "Start with the headphones worn as you always would.".into(),
+            )
+        };
+        c.weight("SST Bold")
+            .label(cx + 18., cy + 194., cw - 36., 15.5, WHITE, headline, true);
+        c.label(cx + 18., cy + 216., cw - 36., 11.6, rgba(176), &subline, true);
+
+        // Live Phase Stepper Box
+        let box_x = cx + 18.;
+        let box_y = cy + 240.;
+        let box_w = cw - 36.;
+        let mut stages: Vec<(&str, String, bool, bool)> = Vec::new();
+        if has_personal {
+            let active = running && phase == OptimizerStatus::InProgressPersonal;
+            let finished = done
+                || (running
+                    && matches!(
+                        phase,
+                        OptimizerStatus::InProgressBarometric
+                            | OptimizerStatus::Optimizing
+                            | OptimizerStatus::OptimizerEnd
+                    ))
+                || (!running && opt.as_ref().is_some_and(|o| o.personal_measured == Some(true)));
+            let val = if active {
+                "Measuring…".into()
+            } else if finished {
+                "Optimized".into()
+            } else {
+                "Pending".into()
+            };
+            stages.push(("Personal fit", val, active, finished));
+        }
+        if has_baro {
+            let active = running && phase == OptimizerStatus::InProgressBarometric;
+            let atm_opt = opt.as_ref().and_then(|o| o.barometric_atm);
+            let finished = done
+                || (running
+                    && matches!(
+                        phase,
+                        OptimizerStatus::Optimizing | OptimizerStatus::OptimizerEnd
+                    ))
+                || (!running && atm_opt.is_some());
+            let val = if active {
+                "Measuring…".into()
+            } else if let Some(atm) = atm_opt {
+                format!("{atm:.1} atm")
+            } else if finished {
+                "Optimized".into()
+            } else {
+                "Pending".into()
+            };
+            stages.push(("Atmospheric pressure", val, active, finished));
+        }
+        let opt_active = running && phase == OptimizerStatus::Optimizing;
+        let opt_val = if opt_active {
+            "Applying…".into()
+        } else if done {
+            "Complete".into()
+        } else {
+            "Standby".into()
+        };
+        stages.push(("Acoustic calibration", opt_val, opt_active, done));
+
+        let row_h = 30.;
+        let box_h = stages.len() as f32 * row_h + 10.;
+        c.fill(box_x, box_y, box_w, box_h, 12., rgba(18));
+        c.p.rect_stroke(
+            c.rect(box_x, box_y, box_w, box_h),
+            12. * c.s,
+            Stroke::new(0.7 * c.s, rgba(32)),
+            StrokeKind::Inside,
+        );
+        for (i, (label, val, active, finished)) in stages.iter().enumerate() {
+            let ry = box_y + 5. + i as f32 * row_h + row_h * 0.5;
+            let dot_col = if *active || *finished {
+                GOLD
+            } else {
+                rgba(76)
+            };
+            if *active {
+                c.ambient_glow(c.at(box_x + 16., ry), 9. * c.s, GOLD, 0.35);
+            }
+            c.circle(box_x + 16., ry, if *active { 3.8 } else { 3.0 }, dot_col);
+            let lbl_c = if *active {
+                c.weight("SST Medium")
+            } else {
+                c.clone()
+            };
+            lbl_c.label(
+                box_x + 28.,
+                ry,
+                148.,
+                12.2,
+                if *active || *finished { WHITE } else { rgba(154) },
+                label,
+                false,
+            );
+            let val_c = if *active || *finished {
+                c.weight("SST Medium")
+            } else {
+                c.clone()
+            };
+            val_c.label(
+                box_x + box_w - 102.,
+                ry,
+                90.,
+                11.8,
+                if *active || *finished { GOLD } else { DIM },
+                val,
+                true,
+            );
+        }
+
+        if !err.is_empty() {
+            c.label(
+                cx + 18.,
+                box_y + box_h + 18.,
+                cw - 36.,
+                11.4,
+                Color32::from_rgb(245, 168, 124),
+                &err,
+                true,
+            );
+        }
+
+        // Action Buttons
+        let btn_y = cy + ch - 52.;
+        let btn_h = 36.;
+        if running {
+            let bw = 148.;
+            let bx = cx + (cw - bw) * 0.5;
+            let feel = c.feel(Id::new("nc-opt-cancel"), bx, btn_y, bw, btn_h, GOLD);
+            c.fill(bx, btn_y, bw, btn_h, 18., mix(rgba(28), rgba(44), feel.hover));
+            c.p.rect_stroke(
+                c.rect(bx, btn_y, bw, btn_h),
+                18. * c.s,
+                Stroke::new(0.9 * c.s, mix(rgba(64), GOLD, feel.glow * 0.6)),
+                StrokeKind::Inside,
+            );
+            c.weight("SST Medium")
+                .label(bx, btn_y + btn_h * 0.5, bw, 13., WHITE, "Cancel", true);
+            if feel.clicked {
+                self.cancel_nc_optimizer();
+            }
+        } else {
+            let bw = (cw - 48.) * 0.5;
+            let lx = cx + 18.;
+            let rx = lx + bw + 12.;
+
+            let left_label = if done { "Optimize again" } else { "Close" };
+            let lf = c.feel(Id::new("nc-opt-left"), lx, btn_y, bw, btn_h, GOLD);
+            c.fill(lx, btn_y, bw, btn_h, 18., mix(rgba(26), rgba(40), lf.hover));
+            c.p.rect_stroke(
+                c.rect(lx, btn_y, bw, btn_h),
+                18. * c.s,
+                Stroke::new(0.85 * c.s, mix(rgba(52), GOLD, lf.glow * 0.5)),
+                StrokeKind::Inside,
+            );
+            c.weight("SST Medium")
+                .label(lx, btn_y + btn_h * 0.5, bw, 12.6, WHITE, left_label, true);
+
+            let right_label = if done { "Done" } else { "Start" };
+            let rf = c.feel(Id::new("nc-opt-right"), rx, btn_y, bw, btn_h, GOLD);
+            let right_enabled = done || can_start;
+            let rfill = if right_enabled {
+                mix(GOLD, WHITE, rf.hover * 0.14)
+            } else {
+                rgba(28)
+            };
+            c.fill(rx, btn_y, bw, btn_h, 18., rfill);
+            c.weight("SST Bold").label(
+                rx,
+                btn_y + btn_h * 0.5,
+                bw,
+                12.8,
+                if right_enabled {
+                    Color32::from_rgb(24, 19, 10)
+                } else {
+                    DIM
+                },
+                right_label,
+                true,
+            );
+
+            if lf.clicked {
+                if done {
+                    self.start_nc_optimizer(c.p.ctx());
+                } else {
+                    self.dismiss_modal();
+                }
+            } else if rf.clicked && right_enabled {
+                if done {
+                    self.dismiss_modal();
+                } else {
+                    self.start_nc_optimizer(c.p.ctx());
+                }
+            }
+        }
+
+        if c.clicked && !card.contains(c.at(c.pointer.x, c.pointer.y)) {
             self.dismiss_modal();
         }
     }

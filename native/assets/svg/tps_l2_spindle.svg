@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <radialGradient id="brassRing" cx="50%" cy="50%" r="50%">
+      <stop offset="72%" stop-color="#8b6b2e"/>
+      <stop offset="84%" stop-color="#d8b96f"/>
+      <stop offset="93%" stop-color="#b48e44"/>
+      <stop offset="100%" stop-color="#5e471b"/>
+    </radialGradient>
+    <radialGradient id="hubCap" cx="50%" cy="50%" r="52%">
+      <stop offset="0%" stop-color="#2c3038"/>
+      <stop offset="72%" stop-color="#171a20"/>
+      <stop offset="100%" stop-color="#0b0c0f"/>
+    </radialGradient>
+  </defs>
+  <g transform="translate(128 128)">
+    <!-- Perfectly concentric outer brass collar & inner dark drive hub -->
+    <circle r="122" fill="url(#brassRing)" stroke="#3d2d10" stroke-width="3.2"/>
+    <circle r="100" fill="#111317" stroke="#5b451c" stroke-width="2"/>
+    <circle r="86" fill="url(#hubCap)" stroke="#2c3038" stroke-width="1.8"/>
+    <!-- 3 crisp centered white-tipped Walkman drive spokes -->
+    
+      <g transform="rotate(-30)">
+        <path d="M -7.5 -64 L 7.5 -64 L 5.8 -18 L -5.8 -18 Z" fill="#f2f4f7"/>
+        <path d="M -6.2 -96 L 6.2 -96 L 7.8 -67 L -7.8 -67 Z" fill="#17191d"/>
+      </g>
+    
+      <g transform="rotate(90)">
+        <path d="M -7.5 -64 L 7.5 -64 L 5.8 -18 L -5.8 -18 Z" fill="#f2f4f7"/>
+        <path d="M -6.2 -96 L 6.2 -96 L 7.8 -67 L -7.8 -67 Z" fill="#17191d"/>
+      </g>
+    
+      <g transform="rotate(210)">
+        <path d="M -7.5 -64 L 7.5 -64 L 5.8 -18 L -5.8 -18 Z" fill="#f2f4f7"/>
+        <path d="M -6.2 -96 L 6.2 -96 L 7.8 -67 L -7.8 -67 Z" fill="#17191d"/>
+      </g>
+    
+    <circle r="20" fill="#16181d" stroke="#08090b" stroke-width="2.8"/>
+    <circle r="8.5" fill="#090a0d"/>
+  </g>
+</svg>

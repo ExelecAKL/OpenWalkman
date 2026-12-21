@@ -1,14 +1,17 @@
 //! Automatic behind-the-scenes Artist Portrait Fetcher for Walkman v1.5.
 //!
-//! Completely invisible in the UI: zero settings, zero popups, zero user API keys,
-//! zero extra Cargo crates (reuses native Windows WinHTTP & Android HttpURLConnection):
+//! Exclusively powered by TheAudioDB (`/api/v1/json/123/search.php`) with zero fallback,
+//! completely invisible in the UI (zero settings, zero popups, zero user API keys,
+//! zero extra Cargo crates — reuses native Windows WinHTTP & Android HttpURLConnection):
 //! - Permanent square 384x384 JPEG disk cache under `<data_dir>/artist_cache/`.
-//! - 14-day negative cache in `index.json` so obscure/offline artists are not re-queried repeatedly.
-//! - Tier 1: TheAudioDB public search endpoint (`strArtistThumb` / `strArtistWideThumb`) with
-//!   strict normalized artist-name verification.
-//! - Tier 2: Wikipedia REST Page Summary API guarded strictly by musical-role keywords.
-//! - Offline/preview/miss silently preserves the artist's local album artwork.
+//! - Schema v2 7-day negative cache in `index.json` (auto-resets stale v1.5.0 key-2 misses).
+//! - Polite 30 req/min rate pacing (`2.1 s` gap only for live network lookups; `0 ms` on cache hit)
+//!   with HTTP 429 backoff and zero negative-cache poisoning on transient errors.
+//! - Diacritic-folding name matching (`Beyonce` <-> `Beyoncé`, `strArtistAlternate`, `strArtistStripped`).
+//! - Immediate `egui::Context::request_repaint()` as each portrait lands.
 
+use crate::updater::{https_get_bytes_status, HttpBytesResult};
+use eframe::egui;
 use image::imageops::FilterType;
 use serde_json::{json, Value};
 use std::{
@@ -20,8 +23,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const NEGATIVE_TTL_SECS: u64 = 14 * 86_400; // 14 days
-const REQUEST_GAP_MS: u64 = 350; // Polite spacing for public metadata endpoints
+const THEAUDIODB_API_KEY: &str = "123";
+const INDEX_SCHEMA_VERSION: u64 = 2;
+const NEGATIVE_TTL_SECS: u64 = 7 * 86_400; // 7 days (only for confirmed HTTP 200 misses)
+const REQUEST_GAP_MS: u64 = 2_100; // Well within TheAudioDB free tier (30 req/min)
 const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 const PORTRAIT_PX: u32 = 384;
 
@@ -42,6 +47,29 @@ fn cache_key_hash(norm: &str) -> u64 {
     h
 }
 
+/// Folds common Latin diacritics so `"Beyonce"` matches `"Beyoncé"`, `"Motley Crue"` matches
+/// `"Mötley Crüe"`, etc., while preserving CJK / Kana / Hangul / Cyrillic scripts intact.
+fn fold_latin(ch: char) -> &'static str {
+    match ch {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'š' | 'ś' | 'ŝ' | 'ş' => "s",
+        'ž' | 'ź' | 'ż' => "z",
+        'ł' => "l",
+        'đ' | 'ð' => "d",
+        'ß' => "ss",
+        'æ' => "ae",
+        'œ' => "oe",
+        _ => "",
+    }
+}
+
 /// Normalizes an artist name for strict identity matching & cache deduplication.
 pub fn normalize_artist_key(name: &str) -> String {
     let trimmed = name.trim();
@@ -50,10 +78,21 @@ pub fn normalize_artist_key(name: &str) -> String {
     let mut out = String::with_capacity(no_the.len());
     let mut last_space = true;
     for ch in no_the.chars() {
-        if ch.is_alphanumeric() {
+        let folded = fold_latin(ch);
+        if !folded.is_empty() {
+            out.push_str(folded);
+            last_space = false;
+        } else if ch.is_alphanumeric() {
             out.push(ch);
             last_space = false;
-        } else if !last_space && (ch.is_whitespace() || matches!(ch, '-' | '_' | '&' | '.' | '\''))
+        } else if ch == '&' {
+            if !last_space {
+                out.push(' ');
+            }
+            out.push_str("and");
+            out.push(' ');
+            last_space = true;
+        } else if !last_space && (ch.is_whitespace() || matches!(ch, '-' | '_' | '.' | '\'' | ','))
         {
             out.push(' ');
             last_space = true;
@@ -108,25 +147,36 @@ fn normalize_https_url(raw: &str) -> Option<String> {
     Some(https)
 }
 
-/// Parses TheAudioDB `/api/v1/json/2/search.php?s=...` JSON and returns the verified
-/// square artist thumbnail URL (`strArtistThumb` preferred, then `strArtistWideThumb`).
+/// Parses TheAudioDB `/api/v1/json/123/search.php?s=...` JSON and returns the verified
+/// square artist thumbnail URL (`strArtistThumb` preferred, then `strArtistWideThumb`,
+/// `strArtistClearart`, `strArtistCutout`).
 pub fn parse_theaudiodb_portrait_url(body: &str, artist_name: &str) -> Option<String> {
     let v: Value = serde_json::from_str(body).ok()?;
     let rows = v.get("artists")?.as_array()?;
     for row in rows {
         let primary = row.get("strArtist").and_then(Value::as_str).unwrap_or("");
+        let stripped = row
+            .get("strArtistStripped")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let alt = row
             .get("strArtistAlternate")
             .and_then(Value::as_str)
             .unwrap_or("");
         let matched = names_match(artist_name, primary)
+            || names_match(artist_name, stripped)
             || alt
                 .split([',', ';', '/'])
                 .any(|part| names_match(artist_name, part));
         if !matched {
             continue;
         }
-        for field in ["strArtistThumb", "strArtistWideThumb", "strArtistClearart"] {
+        for field in [
+            "strArtistThumb",
+            "strArtistWideThumb",
+            "strArtistClearart",
+            "strArtistCutout",
+        ] {
             if let Some(raw) = row.get(field).and_then(Value::as_str) {
                 if let Some(url) = normalize_https_url(raw) {
                     return Some(url);
@@ -137,101 +187,40 @@ pub fn parse_theaudiodb_portrait_url(body: &str, artist_name: &str) -> Option<St
     None
 }
 
-/// Parses Wikipedia REST `/page/summary/{title}` JSON and returns the thumbnail URL ONLY
-/// when the article description or extract confirms a musical artist/group/composer.
-pub fn parse_wikipedia_portrait_url(body: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    if v.get("type").and_then(Value::as_str) == Some("disambiguation") {
-        return None;
-    }
-    let desc = v
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let extract = v
-        .get("extract")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let music_keywords = [
-        "singer",
-        "musician",
-        "band",
-        "rapper",
-        "composer",
-        "songwriter",
-        "record producer",
-        "vocalist",
-        "musical duo",
-        "rock duo",
-        "pop duo",
-        "hip hop",
-        "music group",
-        "orchestra",
-        "pianist",
-        "guitarist",
-        "disc jockey",
-        "dj",
-    ];
-    let is_music = music_keywords
-        .iter()
-        .any(|kw| desc.contains(kw) || extract.contains(kw));
-    if !is_music {
-        return None;
-    }
-    let url = v
-        .pointer("/thumbnail/source")
-        .or_else(|| v.pointer("/originalimage/source"))
-        .and_then(Value::as_str)?;
-    normalize_https_url(url)
+enum FetchOutcome {
+    Hit(Vec<u8>),
+    ConfirmedMiss,
+    RateLimited,
+    TransientErr,
 }
 
-fn fetch_artist_portrait_bytes(artist_name: &str) -> Result<Option<Vec<u8>>, ()> {
-    let mut had_network_ok = false;
-
-    // Tier 1: TheAudioDB public artist lookup (high-res curated artist portraits)
+fn fetch_theaudiodb_portrait_bytes(artist_name: &str) -> FetchOutcome {
     let adb_url = format!(
-        "https://www.theaudiodb.com/api/v1/json/2/search.php?s={}",
+        "https://www.theaudiodb.com/api/v1/json/{THEAUDIODB_API_KEY}/search.php?s={}",
         percent_encode(artist_name)
     );
-    if let Ok(raw) = crate::updater::https_get_bytes(&adb_url, "application/json", 512 * 1024) {
-        had_network_ok = true;
-        if let Ok(text) = std::str::from_utf8(&raw) {
-            if let Some(img_url) = parse_theaudiodb_portrait_url(text, artist_name) {
-                if let Ok(img_bytes) =
-                    crate::updater::https_get_bytes(&img_url, "image/*", MAX_IMAGE_BYTES)
-                {
-                    if img_bytes.len() > 1024 {
-                        return Ok(Some(img_bytes));
-                    }
-                }
-            }
+    let raw = match https_get_bytes_status(&adb_url, "application/json", 512 * 1024) {
+        HttpBytesResult::Ok(bytes) => bytes,
+        HttpBytesResult::HttpStatus(429) => return FetchOutcome::RateLimited,
+        HttpBytesResult::HttpStatus(_) | HttpBytesResult::NetworkError(_) => {
+            return FetchOutcome::TransientErr;
         }
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return FetchOutcome::TransientErr;
+    };
+    // Guard against HTML/proxy error pages masquerading as 200
+    if serde_json::from_str::<Value>(text).is_err() {
+        return FetchOutcome::TransientErr;
     }
-
-    // Tier 2: Wikipedia REST Page Summary API (music-role verified silent fallback)
-    let wiki_title = percent_encode(&artist_name.trim().replace(' ', "_"));
-    let wiki_url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{wiki_title}");
-    if let Ok(raw) = crate::updater::https_get_bytes(&wiki_url, "application/json", 512 * 1024) {
-        had_network_ok = true;
-        if let Ok(text) = std::str::from_utf8(&raw) {
-            if let Some(img_url) = parse_wikipedia_portrait_url(text) {
-                if let Ok(img_bytes) =
-                    crate::updater::https_get_bytes(&img_url, "image/*", MAX_IMAGE_BYTES)
-                {
-                    if img_bytes.len() > 1024 {
-                        return Ok(Some(img_bytes));
-                    }
-                }
-            }
-        }
-    }
-
-    if had_network_ok {
-        Ok(None)
-    } else {
-        Err(())
+    let Some(img_url) = parse_theaudiodb_portrait_url(text, artist_name) else {
+        return FetchOutcome::ConfirmedMiss;
+    };
+    match https_get_bytes_status(&img_url, "image/*", MAX_IMAGE_BYTES) {
+        HttpBytesResult::Ok(img_bytes) if img_bytes.len() > 1024 => FetchOutcome::Hit(img_bytes),
+        HttpBytesResult::HttpStatus(429) => FetchOutcome::RateLimited,
+        HttpBytesResult::HttpStatus(404) => FetchOutcome::ConfirmedMiss,
+        _ => FetchOutcome::TransientErr,
     }
 }
 
@@ -286,6 +275,10 @@ fn load_negative_index(path: &Path) -> HashMap<String, u64> {
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
         return map;
     };
+    // Discard stale pre-schema-2 misses poisoned by TheAudioDB's retired key `2`.
+    if v.get("schema").and_then(Value::as_u64) != Some(INDEX_SCHEMA_VERSION) {
+        return map;
+    }
     if let Some(obj) = v.get("misses").and_then(Value::as_object) {
         let now = now_secs();
         for (k, ts) in obj {
@@ -307,7 +300,10 @@ fn save_negative_index(path: &Path, misses: &HashMap<String, u64>) {
         .iter()
         .map(|(k, &v)| (k.clone(), json!(v)))
         .collect();
-    if let Ok(data) = serde_json::to_vec(&json!({ "misses": obj })) {
+    if let Ok(data) = serde_json::to_vec(&json!({
+        "schema": INDEX_SCHEMA_VERSION,
+        "misses": obj,
+    })) {
         let tmp = path.with_extension("tmp");
         if fs::write(&tmp, data).is_ok() {
             let _ = fs::rename(&tmp, path);
@@ -324,7 +320,7 @@ pub struct ArtistArt {
 }
 
 impl ArtistArt {
-    pub fn new(data_dir: &Path) -> Self {
+    pub fn new(data_dir: &Path, ctx: egui::Context) -> Self {
         let dir = data_dir.join("artist_cache");
         let disabled = std::env::var_os("WM_PREVIEW").is_some();
         if disabled {
@@ -344,11 +340,11 @@ impl ArtistArt {
             .spawn(move || {
                 let idx_path = worker_dir.join("index.json");
                 let mut misses = load_negative_index(&idx_path);
-                let mut consecutive_net_errors = 0u8;
                 while let Ok((key, display_name)) = req_rx.recv() {
                     let file_path = worker_dir.join(format!("{:016x}.jpg", cache_key_hash(&key)));
                     if file_path.is_file() {
                         let _ = res_tx.send((key, Some(file_path)));
+                        ctx.request_repaint();
                         continue;
                     }
                     let now = now_secs();
@@ -359,32 +355,37 @@ impl ArtistArt {
                         let _ = res_tx.send((key, None));
                         continue;
                     }
-                    if consecutive_net_errors >= 3 {
-                        let _ = res_tx.send((key, None));
-                        continue;
+                    let mut outcome = fetch_theaudiodb_portrait_bytes(&display_name);
+                    if matches!(outcome, FetchOutcome::RateLimited) {
+                        thread::sleep(Duration::from_secs(4));
+                        outcome = fetch_theaudiodb_portrait_bytes(&display_name);
+                        if matches!(outcome, FetchOutcome::RateLimited) {
+                            thread::sleep(Duration::from_secs(8));
+                        }
                     }
-                    match fetch_artist_portrait_bytes(&display_name) {
-                        Ok(Some(bytes)) => {
-                            consecutive_net_errors = 0;
+                    match outcome {
+                        FetchOutcome::Hit(bytes) => {
                             if save_square_jpeg(&bytes, &file_path) {
                                 misses.remove(&key);
                                 let _ = res_tx.send((key, Some(file_path)));
+                                ctx.request_repaint();
                             } else {
                                 let _ = res_tx.send((key, None));
                             }
+                            thread::sleep(Duration::from_millis(REQUEST_GAP_MS));
                         }
-                        Ok(None) => {
-                            consecutive_net_errors = 0;
+                        FetchOutcome::ConfirmedMiss => {
                             misses.insert(key.clone(), now_secs());
                             save_negative_index(&idx_path, &misses);
                             let _ = res_tx.send((key, None));
+                            thread::sleep(Duration::from_millis(REQUEST_GAP_MS));
                         }
-                        Err(()) => {
-                            consecutive_net_errors = consecutive_net_errors.saturating_add(1);
+                        FetchOutcome::RateLimited | FetchOutcome::TransientErr => {
+                            // Never poison the negative cache on offline / 429 / transient errors.
                             let _ = res_tx.send((key, None));
+                            thread::sleep(Duration::from_secs(3));
                         }
                     }
-                    thread::sleep(Duration::from_millis(REQUEST_GAP_MS));
                 }
             });
         Self {
@@ -446,7 +447,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theaudiodb_parser_matches_exact_artist_and_upgrades_http() {
+    fn theaudiodb_parser_matches_exact_diacritics_and_alternates() {
         let json = r#"{
             "artists": [
                 {
@@ -458,6 +459,16 @@ mod tests {
                     "strArtist": "Phil Collins",
                     "strArtistAlternate": "Philip David Charles Collins",
                     "strArtistThumb": "http://r2.theaudiodb.com/images/media/artist/thumb/phil.jpg"
+                },
+                {
+                    "strArtist": "Beyoncé",
+                    "strArtistAlternate": "Beyonce Knowles",
+                    "strArtistThumb": "https://r2.theaudiodb.com/images/media/artist/thumb/beyonce.jpg"
+                },
+                {
+                    "strArtist": "Hall & Oates",
+                    "strArtistAlternate": "Daryl Hall & John Oates",
+                    "strArtistThumb": "https://r2.theaudiodb.com/images/media/artist/thumb/ho.jpg"
                 }
             ]
         }"#;
@@ -465,39 +476,29 @@ mod tests {
             parse_theaudiodb_portrait_url(json, "Phil Collins").as_deref(),
             Some("https://r2.theaudiodb.com/images/media/artist/thumb/phil.jpg")
         );
-        assert_eq!(parse_theaudiodb_portrait_url(json, "MF DOOM"), None);
-        assert_eq!(parse_theaudiodb_portrait_url(r#"{"artists":null}"#, "Nobody"), None);
-    }
-
-    #[test]
-    fn wikipedia_parser_requires_music_role_and_rejects_disambiguation() {
-        let musician = r#"{
-            "type": "standard",
-            "description": "English drummer and singer (born 1951)",
-            "thumbnail": { "source": "https://upload.wikimedia.org/phil.jpg" }
-        }"#;
-        let non_music = r#"{
-            "type": "standard",
-            "description": "American multinational entertainment conglomerate",
-            "thumbnail": { "source": "https://upload.wikimedia.org/castle.jpg" }
-        }"#;
-        let disambig = r#"{
-            "type": "disambiguation",
-            "description": "Musician disambiguation",
-            "thumbnail": { "source": "https://upload.wikimedia.org/x.jpg" }
-        }"#;
         assert_eq!(
-            parse_wikipedia_portrait_url(musician).as_deref(),
-            Some("https://upload.wikimedia.org/phil.jpg")
+            parse_theaudiodb_portrait_url(json, "Beyonce").as_deref(),
+            Some("https://r2.theaudiodb.com/images/media/artist/thumb/beyonce.jpg")
         );
-        assert_eq!(parse_wikipedia_portrait_url(non_music), None);
-        assert_eq!(parse_wikipedia_portrait_url(disambig), None);
+        assert_eq!(
+            parse_theaudiodb_portrait_url(json, "Daryl Hall and John Oates").as_deref(),
+            Some("https://r2.theaudiodb.com/images/media/artist/thumb/ho.jpg")
+        );
+        assert_eq!(parse_theaudiodb_portrait_url(json, "MF DOOM"), None);
+        assert_eq!(
+            parse_theaudiodb_portrait_url(r#"{"artists":null}"#, "Nobody"),
+            None
+        );
     }
 
     #[test]
-    fn negative_cache_roundtrip_and_expiry() {
-        let tmp = std::env::temp_dir().join("wm_artist_art_test_idx.json");
+    fn negative_cache_roundtrip_expiry_and_schema_v2_reset() {
+        let tmp = std::env::temp_dir().join("wm_artist_art_test_idx_v2.json");
         let _ = fs::remove_file(&tmp);
+        // Legacy pre-schema-2 file (from v1.5.0 retired key 2) must be discarded cleanly
+        fs::write(&tmp, format!(r#"{{"misses":{{"stale":{}}}}}"#, now_secs())).unwrap();
+        assert!(load_negative_index(&tmp).is_empty());
+
         let mut misses = HashMap::new();
         misses.insert("recent_miss".into(), now_secs());
         misses.insert("expired_miss".into(), 100);

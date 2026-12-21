@@ -160,6 +160,7 @@ impl Player {
     pub fn update_dsp(&self, cfg: crate::dsp::LiveConfig) {
         self.dsp.update(cfg);
     }
+    #[allow(dead_code)]
     pub fn send_action(&self, act: BgAction) {
         let _ = self.cmd_tx.send(act);
     }
@@ -842,6 +843,7 @@ impl NativeDsdOut {
     }
 
     fn send_silence_ms(&self, dsd_rate: u32, dop_rate: u32, ms: u32, marker_toggle: &mut bool) -> Result<u64, String> {
+        let _ = dsd_rate;
         let pre_frames = ((dop_rate as u64 * ms as u64) / 1000).max(1) as usize;
         match self {
             #[cfg(windows)]

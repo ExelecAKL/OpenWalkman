@@ -586,9 +586,21 @@ struct Shell {
     #[cfg(any(windows, target_os = "android"))]
     headset: Option<crate::xm::Headset>,
     #[cfg(any(windows, target_os = "android"))]
-    headset_job: Option<Receiver<Result<crate::xm::Headset, String>>>,
+    headset_session: Option<crate::xm::HeadsetSession>,
     #[cfg(any(windows, target_os = "android"))]
-    wanted: Option<crate::xm::Setting>,
+    headset_idle_since: Option<f64>,
+    #[cfg(any(windows, target_os = "android"))]
+    nc_opt_modal: bool,
+    #[cfg(any(windows, target_os = "android"))]
+    nc_opt_phase: Option<crate::xm::OptimizerStatus>,
+    #[cfg(any(windows, target_os = "android"))]
+    nc_opt_running: bool,
+    #[cfg(any(windows, target_os = "android"))]
+    nc_opt_done: bool,
+    #[cfg(any(windows, target_os = "android"))]
+    nc_opt_err: String,
+    #[cfg(any(windows, target_os = "android"))]
+    nc_opt_started_at: f64,
     status: String,
     ports: Vec<String>,
     ports_job: Option<Receiver<(String, Vec<String>)>>,
@@ -603,6 +615,36 @@ struct Shell {
     #[cfg(target_os = "android")]
     onboarding_perms_asked: bool,
     font_rx: Option<Receiver<FontDefinitions>>,
+    tape_skin: TapeSkin,
+    tape_vol_keys: bool,
+    #[cfg(target_os = "android")]
+    tape_vol_capture_synced: bool,
+    tape_door_open: bool,
+    tape_door_t: f32,
+    tape_carousel_x: f32,
+    tape_carousel_target: f32,
+    tape_carousel_vel: f32,
+    tape_carousel_dragging: bool,
+    tape_reel_top_ang: f32,
+    tape_reel_bot_ang: f32,
+    tape_reel_vel: f32,
+    tape_play_t: f32,
+    tape_stop_t: f32,
+    tape_ff_t: f32,
+    tape_rew_t: f32,
+    tape_ff_kick: f32,
+    tape_rew_kick: f32,
+    tape_vol_visual: f32,
+    tape_ribbon_phase: f32,
+    tape_hotline_t: f32,
+    tape_hotline_active: bool,
+    tape_hotline_prev_vol: Option<u8>,
+    #[cfg(any(windows, target_os = "android"))]
+    tape_hotline_prev_noise: Option<crate::xm::Noise>,
+    tape_ff_held_since: Option<f64>,
+    tape_rew_held_since: Option<f64>,
+    tape_scrub_dir: i8,
+    tape_vol_dragging: bool,
 }
 impl Shell {
     fn new(ctx: &Context, lib: &Library, opts: &mut Options) -> Self {
@@ -716,12 +758,19 @@ impl Shell {
         }
         #[cfg(target_os = "android")]
         saved_folders.retain(|p| !p.to_string_lossy().contains("/Android/data/"));
-        let media_wake = std::sync::Arc::new((
-            std::sync::Mutex::new(0u64),
-            std::sync::Condvar::new(),
-        ));
         #[cfg(target_os = "android")]
-        crate::android_bt::register_media_wake(media_wake.clone());
+        let (media_wake, bg_deck) = {
+            let host = android_audio_host();
+            (host.media_wake.clone(), host.bg_deck.clone())
+        };
+        #[cfg(not(target_os = "android"))]
+        let (media_wake, bg_deck) = (
+            std::sync::Arc::new((
+                std::sync::Mutex::new(0u64),
+                std::sync::Condvar::new(),
+            )),
+            std::sync::Arc::new(std::sync::Mutex::new(BackgroundDeck::default())),
+        );
         #[cfg(windows)]
         let win_media = crate::win_media::MediaBridge::start(media_wake.clone());
         Self {
@@ -787,7 +836,7 @@ impl Shell {
             next_read: 0.,
             timer: None,
             portrait: Default::default(),
-            artist_art: crate::artist_art::ArtistArt::new(&lib.folder),
+            artist_art: crate::artist_art::ArtistArt::new(&lib.folder, ctx.clone()),
             catalog: saved["catalog"].as_str().map(PathBuf::from),
             fade_secs: match saved["crossfade"].as_u64() {
                 Some(n @ (2 | 4 | 6)) => n as u8,
@@ -832,7 +881,7 @@ impl Shell {
             } else {
                 0
             },
-            bg_deck: std::sync::Arc::new(std::sync::Mutex::new(BackgroundDeck::default())),
+            bg_deck,
             media_wake,
             media_sync_key: (usize::MAX, false, 0, false, 0),
             #[cfg(windows)]
@@ -850,9 +899,21 @@ impl Shell {
             #[cfg(any(windows, target_os = "android"))]
             headset: None,
             #[cfg(any(windows, target_os = "android"))]
-            headset_job: None,
+            headset_session: None,
             #[cfg(any(windows, target_os = "android"))]
-            wanted: None,
+            headset_idle_since: None,
+            #[cfg(any(windows, target_os = "android"))]
+            nc_opt_modal: false,
+            #[cfg(any(windows, target_os = "android"))]
+            nc_opt_phase: None,
+            #[cfg(any(windows, target_os = "android"))]
+            nc_opt_running: false,
+            #[cfg(any(windows, target_os = "android"))]
+            nc_opt_done: false,
+            #[cfg(any(windows, target_os = "android"))]
+            nc_opt_err: String::new(),
+            #[cfg(any(windows, target_os = "android"))]
+            nc_opt_started_at: 0.,
             status: String::new(),
             ports: vec![],
             ports_job: None,
@@ -867,6 +928,39 @@ impl Shell {
             #[cfg(target_os = "android")]
             onboarding_perms_asked: false,
             font_rx: None,
+            tape_skin: saved["tape_skin"]
+                .as_str()
+                .map(TapeSkin::from_key)
+                .unwrap_or(TapeSkin::Auto),
+            tape_vol_keys: saved["tape_vol_keys"].as_bool().unwrap_or(true),
+            #[cfg(target_os = "android")]
+            tape_vol_capture_synced: false,
+            tape_door_open: false,
+            tape_door_t: 0.0,
+            tape_carousel_x: 2.0,
+            tape_carousel_target: 2.0,
+            tape_carousel_vel: 0.0,
+            tape_carousel_dragging: false,
+            tape_reel_top_ang: 0.0,
+            tape_reel_bot_ang: 0.45,
+            tape_reel_vel: 0.0,
+            tape_play_t: 0.0,
+            tape_stop_t: 0.0,
+            tape_ff_t: 0.0,
+            tape_rew_t: 0.0,
+            tape_ff_kick: 0.0,
+            tape_rew_kick: 0.0,
+            tape_vol_visual: saved["volume"].as_u64().unwrap_or(120).min(ceiling as u64) as f32 / ceiling.max(1) as f32,
+            tape_ribbon_phase: 0.0,
+            tape_hotline_t: 0.0,
+            tape_hotline_active: false,
+            tape_hotline_prev_vol: None,
+            #[cfg(any(windows, target_os = "android"))]
+            tape_hotline_prev_noise: None,
+            tape_ff_held_since: None,
+            tape_rew_held_since: None,
+            tape_scrub_dir: 0,
+            tape_vol_dragging: false,
         }
     }
 }
@@ -1119,10 +1213,31 @@ impl App {
         }
         let device_view = self.page == Headphones || (self.page == Sound && self.shell.sound_tab == 2);
         if device_view && self.time > self.shell.next_read {
-            self.refresh_control()
+            self.shell.next_read = self.time + 4.0;
+            self.shell.endpoint = self.active_output_label();
         }
-        if device_view {
-            ctx.request_repaint_after(Duration::from_secs(3))
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            let keep_live = device_view || self.shell.nc_opt_modal || self.shell.nc_opt_running;
+            let preview = std::env::var("WM_PREVIEW").ok();
+            if keep_live {
+                self.shell.headset_idle_since = None;
+                if matches!(preview.as_deref(), Some("xm-demo" | "nc-opt")) {
+                    if self.shell.headset.is_none() {
+                        self.shell.headset = Some(crate::xm::demo());
+                        self.codec = "LDAC".into();
+                    }
+                } else if preview.is_none() {
+                    self.ensure_headset_session(ctx);
+                }
+            } else if self.shell.headset_session.is_some() {
+                let since = *self.shell.headset_idle_since.get_or_insert(self.time);
+                if self.time - since >= 8.0 {
+                    // Release Bluetooth RFCOMM cleanly 8s after leaving Sound -> Device
+                    self.shell.headset_session = None;
+                    self.shell.headset_idle_since = None;
+                }
+            }
         }
         if self.time - self.shell.last_scan > 5.
             && !self.shell.folders.is_empty()
@@ -1195,33 +1310,72 @@ impl App {
             }
         }
         #[cfg(any(windows, target_os = "android"))]
-        if let Some(rx) = &self.shell.headset_job {
-            waiting = true;
-            match rx.try_recv() {
-                Ok(v) => {
-                    self.shell.headset_job = None;
-                    let was_write = self.shell.wanted.take();
-                    match v {
-                        Ok(h) => {
-                            if was_write.is_some_and(|s| !s.matches(&h)) {
-                                self.notice("Setting not confirmed by headphones");
-                            }
-                            self.codec = h.codec.unwrap_or("").into();
-                            self.shell.headset = Some(h);
-                        }
-                        Err(_) => {
-                            // Background poll failed silently: clear only if not a transient busy write.
-                            if was_write.is_none() {
-                                self.codec.clear();
-                                self.shell.headset = None;
-                            }
+        {
+            let mut events = Vec::new();
+            if let Some(session) = &self.shell.headset_session {
+                while let Some(ev) = session.try_recv() {
+                    events.push(ev);
+                }
+            }
+            for ev in events {
+                use crate::xm::{OptEvent, OptimizerStatus, SessionEvent};
+                match ev {
+                    SessionEvent::State(h) => {
+                        self.codec = h.codec.unwrap_or("").into();
+                        self.shell.headset = Some(h);
+                    }
+                    SessionEvent::WriteFailed { headset, reason } => {
+                        self.codec = headset.codec.unwrap_or("").into();
+                        self.shell.headset = Some(headset);
+                        self.notice(reason);
+                    }
+                    SessionEvent::Disconnected(_) => {
+                        if !self.shell.nc_opt_running {
+                            self.codec.clear();
+                            self.shell.headset = None;
                         }
                     }
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(_) => {
-                    self.shell.headset_job = None;
-                    self.shell.wanted = None;
+                    SessionEvent::Opt(opt_ev) => match opt_ev {
+                        OptEvent::Phase(st) => {
+                            self.shell.nc_opt_phase = Some(st);
+                            self.shell.nc_opt_running = st.is_active();
+                            self.shell.nc_opt_done = false;
+                            self.shell.nc_opt_err.clear();
+                        }
+                        OptEvent::Measured {
+                            personal,
+                            barometric_atm,
+                        } => {
+                            if let Some(opt) =
+                                self.shell.headset.as_mut().and_then(|h| h.optimizer.as_mut())
+                            {
+                                if personal.is_some() {
+                                    opt.personal_measured = personal;
+                                }
+                                if barometric_atm.is_some() {
+                                    opt.barometric_atm = barometric_atm;
+                                }
+                            }
+                        }
+                        OptEvent::Completed(h) => {
+                            self.codec = h.codec.unwrap_or("").into();
+                            self.shell.headset = Some(h);
+                            self.shell.nc_opt_running = false;
+                            self.shell.nc_opt_done = true;
+                            self.shell.nc_opt_phase = Some(OptimizerStatus::OptimizerEnd);
+                            self.shell.nc_opt_err.clear();
+                        }
+                        OptEvent::Cancelled => {
+                            self.shell.nc_opt_running = false;
+                            self.shell.nc_opt_done = false;
+                            self.shell.nc_opt_phase = Some(OptimizerStatus::Idle);
+                        }
+                        OptEvent::Error(e) => {
+                            self.shell.nc_opt_running = false;
+                            self.shell.nc_opt_done = false;
+                            self.shell.nc_opt_err = e;
+                        }
+                    },
                 }
             }
         }
@@ -1433,6 +1587,7 @@ impl App {
     }
     fn navigation(&mut self, ctx: &Context) {
         self.tasks(ctx);
+        self.tape_handle_keys(ctx);
         if PC {
             if self.shell.pending_fullscreen_frames == 0 {
                 if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
@@ -1545,11 +1700,13 @@ impl App {
         if ctx.input(|i| i.key_pressed(Key::Space)) {
             self.toggle()
         }
-        if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
-            self.step("next")
-        }
-        if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
-            self.step("prev")
+        if !(self.page == Tape && self.shell.tape_door_open) {
+            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+                self.step("next")
+            }
+            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                self.step("prev")
+            }
         }
         if ctx.input(|i| i.key_pressed(Key::O)) {
             self.pick()
@@ -1581,12 +1738,17 @@ impl App {
         }
     }
     fn has_modal(&self) -> bool {
+        #[cfg(any(windows, target_os = "android"))]
+        let nc_opt = self.shell.nc_opt_modal;
+        #[cfg(not(any(windows, target_os = "android")))]
+        let nc_opt = false;
         self.shell.song_menu.is_some()
             || self.shell.playlist_picker_song.is_some()
             || self.shell.playlist_menu.is_some()
             || self.shell.playlist_dialog.is_some()
             || self.shell.artist_picker.is_some()
             || self.shell.update_modal
+            || nc_opt
     }
     fn open_song_menu(&mut self, song_id: usize, row_ctx: Option<usize>) {
         self.shell.playlist_picker_song = None;
@@ -1594,6 +1756,10 @@ impl App {
         self.shell.playlist_dialog = None;
         self.shell.artist_picker = None;
         self.shell.update_modal = false;
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.nc_opt_modal = false;
+        }
         self.shell.song_menu = Some((song_id, row_ctx));
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
@@ -1605,6 +1771,10 @@ impl App {
         self.shell.playlist_menu = None;
         self.shell.playlist_dialog = None;
         self.shell.update_modal = false;
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.nc_opt_modal = false;
+        }
         self.shell.artist_picker = Some(artists);
         self.shell.modal_closing = false;
         self.shell.modal_t = if was_open { 0.28 } else { 0.0 };
@@ -1616,6 +1786,10 @@ impl App {
         self.shell.playlist_dialog = None;
         self.shell.artist_picker = None;
         self.shell.update_modal = false;
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.nc_opt_modal = false;
+        }
         self.shell.playlist_picker_song = Some(song_id);
         self.shell.modal_closing = false;
         self.shell.modal_t = if was_open { 0.28 } else { 0.0 };
@@ -1627,6 +1801,10 @@ impl App {
         self.shell.playlist_menu = None;
         self.shell.artist_picker = None;
         self.shell.update_modal = false;
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.nc_opt_modal = false;
+        }
         self.shell.playlist_dialog = Some(dlg);
         self.shell.modal_closing = false;
         self.shell.modal_t = if was_open { 0.28 } else { 0.0 };
@@ -1637,6 +1815,10 @@ impl App {
         self.shell.playlist_dialog = None;
         self.shell.artist_picker = None;
         self.shell.update_modal = false;
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.nc_opt_modal = false;
+        }
         self.shell.playlist_menu = Some(list_idx);
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
@@ -1647,12 +1829,34 @@ impl App {
         self.shell.playlist_menu = None;
         self.shell.playlist_dialog = None;
         self.shell.artist_picker = None;
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.nc_opt_modal = false;
+        }
         self.shell.update_modal = true;
+        self.shell.modal_closing = false;
+        self.shell.modal_t = 0.0;
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    fn open_nc_opt_modal(&mut self) {
+        self.shell.song_menu = None;
+        self.shell.playlist_picker_song = None;
+        self.shell.playlist_menu = None;
+        self.shell.playlist_dialog = None;
+        self.shell.artist_picker = None;
+        self.shell.update_modal = false;
+        self.shell.nc_opt_modal = true;
+        self.shell.nc_opt_done = false;
+        self.shell.nc_opt_err.clear();
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
     }
     fn dismiss_modal(&mut self) {
         if self.has_modal() {
+            #[cfg(any(windows, target_os = "android"))]
+            if self.shell.nc_opt_modal && self.shell.nc_opt_running {
+                self.cancel_nc_optimizer();
+            }
             self.shell.modal_closing = true;
         }
     }
@@ -1663,6 +1867,10 @@ impl App {
         self.shell.playlist_dialog = None;
         self.shell.artist_picker = None;
         self.shell.update_modal = false;
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.nc_opt_modal = false;
+        }
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
     }
@@ -1983,13 +2191,19 @@ impl App {
                 self.shell.update_pulse_t += m_dt;
             }
         }
+        #[cfg(any(windows, target_os = "android"))]
+        let nc_opt_anim = self.shell.nc_opt_running;
+        #[cfg(not(any(windows, target_os = "android")))]
+        let nc_opt_anim = false;
         let modal_animating = self.has_modal()
             && (self.shell.modal_t < 0.999
                 || self.shell.modal_closing
-                || self.shell.update_modal);
+                || self.shell.update_modal
+                || nc_opt_anim);
         let active_anim = progress < 1.
             || modal_animating
             || (page == Tape && self.is_playing())
+            || self.tape_is_animating()
             || self.time - self.shell.sound_tab_at < 0.36
             || self.time - self.change < 0.85
             || self.time - self.pulse < 0.58

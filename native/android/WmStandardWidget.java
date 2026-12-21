@@ -46,6 +46,27 @@ public class WmStandardWidget extends AppWidgetProvider {
         }
     }
 
+    // Timeline corrections do not need to decode the cover or redraw the card.
+    static void updateProgress(Context context) {
+        try {
+            AppWidgetManager manager = AppWidgetManager.getInstance(context);
+            int[] ids = manager.getAppWidgetIds(new ComponentName(context, WmStandardWidget.class));
+            if (ids.length == 0) return;
+            RemoteViews delta = new RemoteViews(context.getPackageName(), R.layout.widget_standard);
+            setProgress(delta, context.getSharedPreferences(WmActivity.PREFS_NAME, Context.MODE_PRIVATE));
+            manager.partiallyUpdateAppWidget(ids, delta);
+        } catch (RuntimeException error) {
+            android.util.Log.w("WalkmanMedia", "Cannot refresh widget progress", error);
+        }
+    }
+
+    private static void setProgress(RemoteViews views, SharedPreferences prefs) {
+        long pos = prefs.getLong("pos_ms", 0L);
+        long dur = prefs.getLong("dur_ms", 0L);
+        int progress = dur <= 0 ? 0 : (int) Math.max(0, Math.min(1000, pos * 1000.0 / dur));
+        views.setProgressBar(R.id.std_progress, 1000, progress, false);
+    }
+
     private static RemoteViews buildViews(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(WmActivity.PREFS_NAME, Context.MODE_PRIVATE);
         String title = prefs.getString("title", "Walkman");
@@ -53,8 +74,6 @@ public class WmStandardWidget extends AppWidgetProvider {
         String format = prefs.getString("format", "");
         boolean playing = prefs.getBoolean("playing", false);
         boolean hasArt = prefs.getBoolean("has_art", false);
-        long posMs = prefs.getLong("pos_ms", 0L);
-        long durMs = prefs.getLong("dur_ms", 0L);
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_standard);
         views.setTextViewText(R.id.std_title, title);
@@ -73,11 +92,7 @@ public class WmStandardWidget extends AppWidgetProvider {
         views.setViewVisibility(R.id.std_mark_idle, playing ? View.GONE : View.VISIBLE);
 
         // Update live golden track progress bar
-        int prog = 0;
-        if (durMs > 0L) {
-            prog = (int) Math.max(0L, Math.min(1000L, (posMs * 1000L) / durMs));
-        }
-        views.setProgressBar(R.id.std_progress, 1000, prog, false);
+        setProgress(views, prefs);
 
         Bitmap rawCover = hasArt ? loadRawCover(context, 200) : null;
         int accent = extractAccentColor(rawCover);
@@ -86,14 +101,13 @@ public class WmStandardWidget extends AppWidgetProvider {
             views.setImageViewBitmap(R.id.std_bg, adaptiveBg);
         }
 
+        views.setImageViewResource(R.id.std_art, R.mipmap.ic_launcher);
         if (rawCover != null) {
             Bitmap rounded = makeRoundedCover(rawCover, 200, 26f);
             rawCover.recycle();
             if (rounded != null) {
                 views.setImageViewBitmap(R.id.std_art, rounded);
             }
-        } else {
-            views.setImageViewResource(R.id.std_art, R.mipmap.ic_launcher);
         }
 
         Intent openIntent = new Intent(context, WmActivity.class);
@@ -277,13 +291,6 @@ public class WmStandardWidget extends AppWidgetProvider {
     }
 
     private static PendingIntent servicePi(Context context, String action, int reqCode) {
-        Intent i = new Intent(context, WmMediaService.class);
-        i.setAction(action);
-        return PendingIntent.getService(
-            context,
-            reqCode,
-            i,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
+        return WmMediaButtonReceiver.actionIntent(context, action, reqCode);
     }
 }

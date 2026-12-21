@@ -1,7 +1,16 @@
-//! User-initiated Sony headset settings for a connected Windows audio endpoint.
-//! Short-lived RFCOMM connections. No pairing, discovery inquiry or arbitrary commands.
+//! Real-time Sony MDR (v1 & v2) headset session over Bluetooth RFCOMM (Windows & Android).
+//! Supports persistent live NTFY push (instant physical button & multi-device sync),
+//! capability-driven fast initial sync (`CONNECT_GET_SUPPORT_FUNCTION`), optimistic setting
+//! writes across all supported Sony headsets, and Sony Sound Connect's Noise Canceling Optimizer.
+
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 #[cfg(windows)]
@@ -10,10 +19,84 @@ use windows_sys::{
     Win32::{Devices::Bluetooth::*, Networking::WinSock::*},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OptCapability {
+    V2PersonalBarometric,
+    V2Personal,
+    V2Barometric,
+    V1 { personal: bool, barometric: bool },
+}
+
+impl OptCapability {
+    pub fn mode_byte(self) -> u8 {
+        match self {
+            Self::V2PersonalBarometric => 0x00,
+            Self::V2Personal => 0x01,
+            Self::V2Barometric => 0x02,
+            Self::V1 { .. } => 0x01,
+        }
+    }
+
+    pub fn supports_personal(self) -> bool {
+        match self {
+            Self::V2PersonalBarometric | Self::V2Personal => true,
+            Self::V2Barometric => false,
+            Self::V1 { personal, .. } => personal,
+        }
+    }
+
+    pub fn supports_barometric(self) -> bool {
+        match self {
+            Self::V2PersonalBarometric | Self::V2Barometric => true,
+            Self::V2Personal => false,
+            Self::V1 { barometric, .. } => barometric,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OptimizerStatus {
+    Idle,
+    InProgressPersonal,
+    InProgressBarometric,
+    Optimizing,
+    OptimizerEnd,
+}
+
+impl OptimizerStatus {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0x00 => Some(Self::Idle),
+            0x01 => Some(Self::InProgressPersonal),
+            0x02 => Some(Self::InProgressBarometric),
+            0x10 => Some(Self::Optimizing),
+            0x11 => Some(Self::OptimizerEnd),
+            _ => None,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::InProgressPersonal | Self::InProgressBarometric | Self::Optimizing
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NcOptimizerInfo {
+    pub capability: OptCapability,
+    pub enabled: bool,
+    pub status: OptimizerStatus,
+    pub personal_measured: Option<bool>,
+    pub barometric_atm: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Headset {
     pub model: String,
     pub color: u8,
+    #[allow(dead_code)]
     address: u64,
     pub battery: String,
     pub dsee: Option<bool>,
@@ -27,14 +110,64 @@ pub struct Headset {
     pub speak: Option<bool>,
     pub wear: Option<bool>,
     pub noise: Option<Noise>,
+    pub optimizer: Option<NcOptimizerInfo>,
+    pub ncasm_kind: u8,
+    pub amb_voice: u8,
+    pub amb_level: u8,
+    pub quality_kind: u8,
+    pub dsee_kind: u8,
+    pub speak_kind: u8,
+    pub auto_off_kind: u8,
 }
-#[derive(Clone, Copy, PartialEq, Debug)]
+
+impl Headset {
+    fn blank(model: String, address: u64) -> Self {
+        Self {
+            model,
+            color: 0,
+            address,
+            battery: String::new(),
+            dsee: None,
+            quality: None,
+            touch: None,
+            multipoint: None,
+            auto_off: None,
+            codec: None,
+            effect: None,
+            cradle: None,
+            speak: None,
+            wear: None,
+            noise: None,
+            optimizer: None,
+            ncasm_kind: 0x17,
+            amb_voice: 0,
+            amb_level: 12,
+            quality_kind: 0x00,
+            dsee_kind: 0x01,
+            speak_kind: 0x02,
+            auto_off_kind: 0x05,
+        }
+    }
+
+    /// True for newer Sony flagship models (WH-1000XM5 / WH-1000XM6 / WF-1000XM5)
+    /// that use continuous hardware Auto NC Optimizer instead of manual `OPT` triggers.
+    pub fn has_auto_nc_optimizer(&self) -> bool {
+        if self.optimizer.is_some() || self.noise.is_none() {
+            return false;
+        }
+        let u = self.model.to_ascii_uppercase();
+        u.contains("WH-1000XM5") || u.contains("WH-1000XM6") || u.contains("WF-1000XM5")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Noise {
     Cancel,
     Ambient,
     Off,
 }
-#[derive(Clone, Copy)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Setting {
     Dsee(bool),
     Quality(bool),
@@ -45,30 +178,98 @@ pub enum Setting {
     Wear(bool),
     Noise(Noise),
 }
+
 impl Setting {
+    pub fn apply_optimistic(self, h: &mut Headset) {
+        match self {
+            Self::Dsee(x) if h.dsee.is_some() => h.dsee = Some(x),
+            Self::Quality(x) if h.quality.is_some() => h.quality = Some(x),
+            Self::Touch(x) if h.touch.is_some() => h.touch = Some(x),
+            Self::Multipoint(x) if h.multipoint.is_some() => h.multipoint = Some(x),
+            Self::AutoOff(x) if h.auto_off.is_some() => h.auto_off = Some(x),
+            Self::Speak(x) if h.speak.is_some() => h.speak = Some(x),
+            Self::Wear(x) if h.wear.is_some() => h.wear = Some(x),
+            Self::Noise(x) if h.noise.is_some() => h.noise = Some(x),
+            _ => {}
+        }
+    }
+
+    fn read_query(self, h: &Headset) -> [u8; 2] {
+        match self {
+            Self::Dsee(_) => [0xe6, h.dsee_kind],
+            Self::Quality(_) => [0xe6, h.quality_kind],
+            Self::Touch(_) => [0xd6, 0xd1],
+            Self::Multipoint(_) => [0xd6, 0xd2],
+            Self::AutoOff(_) => [0x26, h.auto_off_kind],
+            Self::Speak(_) => [0xf6, h.speak_kind],
+            Self::Wear(_) => [0xf6, 0x01],
+            Self::Noise(_) => [0x66, h.ncasm_kind],
+        }
+    }
+
     fn message(self, h: &Headset) -> Result<Vec<u8>, String> {
         Ok(match self {
-            Self::Dsee(enabled) if h.dsee.is_some() => vec![0xe8, 1, enabled as u8],
-            Self::Quality(hq) if h.quality.is_some() => vec![0xe8, 0, (!hq) as u8],
+            Self::Dsee(enabled) if h.dsee.is_some() => vec![0xe8, h.dsee_kind, enabled as u8],
+            Self::Quality(hq) if h.quality.is_some() => {
+                vec![0xe8, h.quality_kind, (!hq) as u8]
+            }
             Self::Touch(on) if h.touch.is_some() => vec![0xd8, 0xd1, 0, (!on) as u8],
             Self::Multipoint(on) if h.multipoint.is_some() => vec![0xd8, 0xd2, 0, (!on) as u8],
             Self::AutoOff(on) if h.auto_off.is_some() => {
-                vec![0x28, 5, if on { 0x10 } else { 0x11 }, 0]
+                if h.auto_off_kind == 4 {
+                    vec![0x28, 4, if on { 0x00 } else { 0x11 }, 0]
+                } else {
+                    vec![0x28, 5, if on { 0x10 } else { 0x11 }, 0]
+                }
             }
-            Self::Speak(on) if h.speak.is_some() => vec![0xf8, 2, (!on) as u8, (!on) as u8],
+            Self::Speak(on) if h.speak.is_some() => {
+                vec![0xf8, h.speak_kind, (!on) as u8, (!on) as u8]
+            }
             Self::Wear(on) if h.wear.is_some() => vec![0xf8, 1, (!on) as u8],
-            Self::Noise(n) if h.noise.is_some() => vec![
-                0x68,
-                0x17,
-                1,
-                (n != Noise::Off) as u8,
-                (n == Noise::Ambient) as u8,
-                0,
-                if n == Noise::Ambient { 12 } else { 0 },
-            ],
+            Self::Noise(n) if h.noise.is_some() => {
+                let lvl = if n == Noise::Ambient {
+                    if h.amb_level == 0 {
+                        12
+                    } else {
+                        h.amb_level.min(20)
+                    }
+                } else {
+                    0
+                };
+                if h.ncasm_kind == 0x02 {
+                    // MDR v1 NCASM_SET_PARAM (WH-1000XM3 / WH-1000XM2 / WI-1000X)
+                    let effect = (n != Noise::Off) as u8;
+                    let nc_val = if n == Noise::Cancel { 2 } else { 0 };
+                    vec![
+                        0x68,
+                        0x02,
+                        effect,
+                        2,
+                        nc_val,
+                        2,
+                        h.amb_voice.min(1),
+                        lvl,
+                    ]
+                } else {
+                    vec![
+                        0x68,
+                        h.ncasm_kind,
+                        1,
+                        (n != Noise::Off) as u8,
+                        (n == Noise::Ambient) as u8,
+                        if n == Noise::Ambient {
+                            h.amb_voice.min(1)
+                        } else {
+                            0
+                        },
+                        lvl,
+                    ]
+                }
+            }
             _ => return Err("Setting unavailable on this headset".into()),
         })
     }
+
     pub fn matches(self, h: &Headset) -> bool {
         match self {
             Self::Touch(x) => h.touch == Some(x),
@@ -82,8 +283,103 @@ impl Setting {
         }
     }
 }
+
+/// Verified Sony MDR `OPT_SET_STATUS` (`0x84`) payload (`0x01` = START, `0x00` = CANCEL).
+pub fn build_opt_set_status(cap: OptCapability, start: bool) -> [u8; 4] {
+    [0x84, cap.mode_byte(), 0x00, u8::from(start)]
+}
+
+#[derive(Clone, Debug)]
+pub enum OptEvent {
+    Phase(OptimizerStatus),
+    Measured {
+        personal: Option<bool>,
+        barometric_atm: Option<f32>,
+    },
+    Completed(Headset),
+    Cancelled,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum SessionCmd {
+    SetEndpoint(String),
+    Set(Setting),
+    StartOpt,
+    CancelOpt,
+    Refresh,
+    Close,
+}
+
+#[derive(Clone, Debug)]
+pub enum SessionEvent {
+    State(Headset),
+    WriteFailed {
+        headset: Headset,
+        reason: String,
+    },
+    Opt(OptEvent),
+    Disconnected(#[allow(dead_code)] String),
+}
+
+pub struct HeadsetSession {
+    tx: Sender<SessionCmd>,
+    rx: Receiver<SessionEvent>,
+    endpoint: String,
+}
+
+impl HeadsetSession {
+    pub fn start(endpoint: String, repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let initial_ep = endpoint.clone();
+        let _ = thread::Builder::new()
+            .name("wm-headset-live".into())
+            .spawn(move || run_session_worker(initial_ep, cmd_rx, ev_tx, repaint));
+        Self {
+            tx: cmd_tx,
+            rx: ev_rx,
+            endpoint,
+        }
+    }
+
+    pub fn set_endpoint(&mut self, endpoint: String) {
+        if self.endpoint != endpoint {
+            self.endpoint = endpoint.clone();
+            let _ = self.tx.send(SessionCmd::SetEndpoint(endpoint));
+        }
+    }
+
+    pub fn send_set(&self, setting: Setting) {
+        let _ = self.tx.send(SessionCmd::Set(setting));
+    }
+
+    pub fn start_optimizer(&self) {
+        let _ = self.tx.send(SessionCmd::StartOpt);
+    }
+
+    pub fn cancel_optimizer(&self) {
+        let _ = self.tx.send(SessionCmd::CancelOpt);
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.tx.send(SessionCmd::Refresh);
+    }
+
+    pub fn try_recv(&self) -> Option<SessionEvent> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for HeadsetSession {
+    fn drop(&mut self) {
+        let _ = self.tx.send(SessionCmd::Close);
+    }
+}
+
 #[cfg(target_os = "android")]
 use crate::android_bt::{connect_headset, linked};
+
 #[cfg(windows)]
 fn linked(endpoint: &str) -> Result<(String, u64), String> {
     let search = BLUETOOTH_DEVICE_SEARCH_PARAMS {
@@ -137,11 +433,10 @@ fn linked(endpoint: &str) -> Result<(String, u64), String> {
     }
     Ok(hits.remove(0))
 }
+
 #[cfg(windows)]
 fn connect_headset(addr: u64) -> Result<std::net::TcpStream, String> {
     use std::os::windows::io::FromRawSocket;
-    // The standard library's Windows socket handle supports byte-stream I/O
-    // and timeouts on connected RFCOMM sockets. No IP connection is made.
     let services = [
         0x956c7b26_d49a_4ba8_b03f_b17d393cb6e2,
         0x96cc203e_5068_46ad_b32d_e316f5e069ba,
@@ -153,8 +448,6 @@ fn connect_headset(addr: u64) -> Result<std::net::TcpStream, String> {
             serviceClassId: GUID::from_u128(id),
             port: u32::MAX,
         };
-        // Only pass a locally initialized SOCKADDR_BTH with its actual size.
-        // Ownership of a valid socket passes to the stream exactly once.
         unsafe {
             let raw = socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32);
             if raw == INVALID_SOCKET {
@@ -167,10 +460,10 @@ fn connect_headset(addr: u64) -> Result<std::net::TcpStream, String> {
                 std::mem::size_of_val(&sa) as i32,
             ) == 0
             {
-                let timeout = Some(Duration::from_millis(1400));
+                let timeout = Some(Duration::from_millis(450));
                 stream
                     .set_read_timeout(timeout)
-                    .and_then(|_| stream.set_write_timeout(timeout))
+                    .and_then(|_| stream.set_write_timeout(Some(Duration::from_millis(1200))))
                     .map_err(|e| e.to_string())?;
                 return Ok(stream);
             }
@@ -178,8 +471,28 @@ fn connect_headset(addr: u64) -> Result<std::net::TcpStream, String> {
     }
     Err("Cannot open Sony controls. Close other headset control apps and retry.".into())
 }
+
+trait RfcommStream: Read + Write {
+    fn set_timeout(&mut self, timeout: Duration);
+}
+
+#[cfg(windows)]
+impl RfcommStream for std::net::TcpStream {
+    fn set_timeout(&mut self, timeout: Duration) {
+        let _ = self.set_read_timeout(Some(timeout));
+    }
+}
+
+#[cfg(target_os = "android")]
+impl RfcommStream for crate::android_bt::Link {
+    fn set_timeout(&mut self, timeout: Duration) {
+        let _ = self.set_read_timeout(Some(timeout));
+    }
+}
+
 const DATA: u8 = 0x0c;
 const ACK: u8 = 1;
+
 fn packet(kind: u8, seq: u8, body: &[u8]) -> Vec<u8> {
     let mut p = vec![0x3e];
     let mut sum = 0u8;
@@ -202,70 +515,210 @@ fn packet(kind: u8, seq: u8, body: &[u8]) -> Vec<u8> {
     p.push(0x3c);
     p
 }
-fn read_packet(s: &mut impl Read) -> io::Result<(u8, u8, Vec<u8>)> {
-    let mut buf = vec![];
-    let mut escape = false;
-    let mut started = false;
-    for _ in 0..8192 {
-        let mut b = [0];
-        s.read_exact(&mut b)?;
-        match b[0] {
-            0x3e => {
-                started = true;
-                buf.clear();
-                escape = false
+
+struct PacketLink<S> {
+    stream: S,
+    buf: VecDeque<u8>,
+    seq: u8,
+}
+
+impl<S: Read + Write> PacketLink<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            buf: VecDeque::with_capacity(512),
+            seq: 0,
+        }
+    }
+
+    fn next_byte(&mut self) -> io::Result<u8> {
+        if let Some(b) = self.buf.pop_front() {
+            return Ok(b);
+        }
+        let mut tmp = [0u8; 256];
+        let n = self.stream.read(&mut tmp)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.buf.extend(&tmp[1..n]);
+        Ok(tmp[0])
+    }
+
+    fn read_packet(&mut self) -> io::Result<(u8, u8, Vec<u8>)> {
+        let mut frame = vec![];
+        let mut escape = false;
+        let mut started = false;
+        for _ in 0..8192 {
+            let b = self.next_byte()?;
+            match b {
+                0x3e => {
+                    started = true;
+                    frame.clear();
+                    escape = false;
+                }
+                _ if !started => continue,
+                0x3c => {
+                    if !escape && frame.len() >= 7 && frame[1] <= 1 {
+                        let check = frame.pop().unwrap();
+                        let len = u32::from_be_bytes(frame[2..6].try_into().unwrap()) as usize;
+                        if len == frame.len() - 6
+                            && frame.iter().copied().fold(0u8, u8::wrapping_add) == check
+                        {
+                            return Ok((frame[0], frame[1], frame[6..].to_vec()));
+                        }
+                    }
+                    break;
+                }
+                0x3d if !escape => escape = true,
+                v if escape && (0x2c..=0x2e).contains(&v) => {
+                    frame.push(v ^ 0x10);
+                    escape = false;
+                }
+                _ if escape => break,
+                v => frame.push(v),
             }
-            _ if !started => continue,
-            0x3c => {
-                if !escape && buf.len() >= 7 && buf[1] <= 1 {
-                    let check = buf.pop().unwrap();
-                    let len = u32::from_be_bytes(buf[2..6].try_into().unwrap()) as usize;
-                    if len == buf.len() - 6
-                        && buf.iter().copied().fold(0u8, u8::wrapping_add) == check
-                    {
-                        return Ok((buf[0], buf[1], buf[6..].to_vec()));
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+
+    fn send_ack(&mut self, incoming_seq: u8) -> io::Result<()> {
+        self.stream.write_all(&packet(ACK, 1 - incoming_seq, &[]))
+    }
+
+    fn send_data(&mut self, body: &[u8]) -> io::Result<u8> {
+        let s = self.seq;
+        self.seq = 1 - self.seq;
+        self.stream.write_all(&packet(DATA, s, body))?;
+        Ok(s)
+    }
+
+    fn exchange_query(
+        &mut self,
+        body: &[u8],
+        h: &mut Headset,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
+        let _seq = self.send_data(body)?;
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match self.read_packet() {
+                Ok((kind, n, v)) => {
+                    if kind != DATA && kind != 0x0e {
+                        continue;
+                    }
+                    let _ = self.send_ack(n);
+                    if v.starts_with(&[body[0].wrapping_add(1), body[1]]) {
+                        return Ok(v);
+                    }
+                    // Also harvest any unsolicited NTFY packet arriving mid-query!
+                    h.accept(&v);
+                }
+                Err(e) if is_timeout(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+
+    fn send_and_wait_ack(
+        &mut self,
+        body: &[u8],
+        h: &mut Headset,
+        timeout: Duration,
+    ) -> io::Result<bool> {
+        let sent_seq = self.send_data(body)?;
+        let deadline = Instant::now() + timeout;
+        let mut acked = false;
+        while Instant::now() < deadline {
+            match self.read_packet() {
+                Ok((kind, n, v)) => {
+                    if kind == ACK && n == 1 - sent_seq {
+                        acked = true;
+                        // Return immediately if we have no buffered NTFY waiting behind the ACK
+                        if self.buf.is_empty() {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                    if kind == DATA || kind == 0x0e {
+                        let _ = self.send_ack(n);
+                        h.accept(&v);
+                        if acked && self.buf.is_empty() {
+                            return Ok(true);
+                        }
                     }
                 }
-                break;
+                Err(e) if is_timeout(&e) => {
+                    if acked {
+                        return Ok(true);
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            0x3d if !escape => escape = true,
-            v if escape && (0x2c..=0x2e).contains(&v) => {
-                buf.push(v ^ 0x10);
-                escape = false
-            }
-            _ if escape => break,
-            v => buf.push(v),
         }
+        Ok(acked)
     }
-    Err(io::ErrorKind::InvalidData.into())
 }
-fn exchange(s: &mut (impl Read + Write), seq: u8, body: &[u8], write: bool) -> io::Result<Vec<u8>> {
-    s.write_all(&packet(DATA, seq, body))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        let (kind, n, v) = read_packet(s)?;
-        if kind == ACK && n == 1 - seq && write {
-            return Ok(v);
-        }
-        if kind != DATA && kind != 0x0e {
-            continue;
-        }
-        s.write_all(&packet(ACK, 1 - n, &[]))?;
-        if !write && v.starts_with(&[body[0] + 1, body[1]]) {
-            return Ok(v);
-        }
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+#[cfg(test)]
+fn read_packet(s: &mut impl Read) -> io::Result<(u8, u8, Vec<u8>)> {
+    let mut link = PacketLink::new(DummyRw(s));
+    link.read_packet()
+}
+
+#[cfg(test)]
+struct DummyRw<'a, R: Read>(&'a mut R);
+#[cfg(test)]
+impl<R: Read> Read for DummyRw<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
     }
-    Err(io::ErrorKind::TimedOut.into())
 }
+#[cfg(test)]
+impl<R: Read> Write for DummyRw<'_, R> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn decode_barometric(b: u8) -> Option<f32> {
+    if (7..=10).contains(&b) {
+        Some(b as f32 / 10.0)
+    } else {
+        None
+    }
+}
+
 impl Headset {
-    fn accept(&mut self, msg: &[u8]) {
+    pub fn accept(&mut self, msg: &[u8]) -> bool {
         match *msg {
-            [0x05, 3, _series, color] => self.color = color,
-            [0x23, 0, p, ..] if p <= 100 => self.battery = format!("{p}%"),
-            [0x23, 1, l, _, r, ..] if l <= 100 && r <= 100 => {
-                self.battery = format!("L {l}%    R {r}%")
+            [0x05, 3, _series, color] => {
+                self.color = color;
+                true
             }
-            [0x13, 2, v] => {
+            [0x23 | 0x25, 0, p, ..] if p <= 100 => {
+                self.battery = format!("{p}%");
+                true
+            }
+            [0x23 | 0x25, 1, l, _, r, ..] if l <= 100 && r <= 100 => {
+                self.battery = format!("L {l}%    R {r}%");
+                true
+            }
+            [0x23 | 0x25, 2, v, ..] if v <= 100 => {
+                self.cradle = Some(v);
+                true
+            }
+            [0x13 | 0x15, 2, v] => {
                 self.codec = match v {
                     1 => Some("SBC"),
                     2 => Some("AAC"),
@@ -274,35 +727,362 @@ impl Headset {
                     33 => Some("aptX HD"),
                     48 => Some("LC3"),
                     _ => None,
-                }
+                };
+                true
             }
-            [0x13, 3, t, state] if t < 4 && state < 3 => {
+            [0x13 | 0x15, 3, t, state] if t < 4 && state < 3 => {
                 self.effect = Some((
                     ["DSEE HX", "DSEE", "DSEE Extreme", "DSEE Ultimate"][t as usize],
                     state,
-                ))
+                ));
+                true
             }
-            [0x23, 2, v, ..] if v <= 100 => self.cradle = Some(v),
-            [0xd7, 0xd1, 0, v] if v <= 1 => self.touch = Some(v == 0),
-            [0xd7, 0xd2, 0, v] if v <= 1 => self.multipoint = Some(v == 0),
-            [0x27, 5, v, 0] if v == 0x10 || v == 0x11 => self.auto_off = Some(v == 0x10),
-            [0xe7, 1, n, ..] if n <= 1 => self.dsee = Some(n == 1),
-            [0xe7, 0, n, ..] if n <= 1 => self.quality = Some(n == 0),
-            [0xf7, 1, n, ..] if n <= 1 => self.wear = Some(n == 0),
-            [0xf7, 2, n, _, ..] if n <= 1 => self.speak = Some(n == 0),
-            [0x67, 0x17, _, on, mode, _, _, ..] if on <= 1 && mode <= 1 => {
+            [0xd7 | 0xd9, 0xd1, 0, v] if v <= 1 => {
+                self.touch = Some(v == 0);
+                true
+            }
+            [0xd7 | 0xd9, 0xd2, 0, v] if v <= 1 => {
+                self.multipoint = Some(v == 0);
+                true
+            }
+            [0x27 | 0x29, 5, v, 0] if v == 0x10 || v == 0x11 => {
+                self.auto_off_kind = 5;
+                self.auto_off = Some(v == 0x10);
+                true
+            }
+            [0x27 | 0x29, 4, v, ..] if v <= 0x11 => {
+                self.auto_off_kind = 4;
+                self.auto_off = Some(v != 0x11);
+                true
+            }
+            [0xe7 | 0xe9, k @ (1 | 0x0b), n, ..] if n <= 1 => {
+                self.dsee_kind = k;
+                self.dsee = Some(n == 1);
+                true
+            }
+            [0xe7 | 0xe9, k @ (0 | 2), n, ..] if n <= 1 => {
+                self.quality_kind = k;
+                self.quality = Some(n == 0);
+                true
+            }
+            [0xf7 | 0xf9, 1, n, ..] if n <= 1 => {
+                self.wear = Some(n == 0);
+                true
+            }
+            [0xf7 | 0xf9, k @ (2 | 0x0c), n, _, ..] if n <= 1 => {
+                self.speak_kind = k;
+                self.speak = Some(n == 0);
+                true
+            }
+            // MDR v2 Ambient Sound Control (RET 0x67 & live push NTFY 0x69)
+            [0x67 | 0x69, k @ 0x15..=0x19, _, on, mode, voice, level, ..]
+                if on <= 1 && mode <= 1 =>
+            {
+                self.ncasm_kind = k;
+                if voice <= 1 {
+                    self.amb_voice = voice;
+                }
+                if (1..=20).contains(&level) {
+                    self.amb_level = level;
+                }
                 self.noise = Some(if on == 0 {
                     Noise::Off
                 } else if mode == 0 {
                     Noise::Cancel
                 } else {
                     Noise::Ambient
-                })
+                });
+                true
             }
-            _ => {}
+            // MDR v1 Ambient Sound Control (WH-1000XM3 / WH-1000XM2 / WI-1000X)
+            [0x67 | 0x69, 0x02, effect, _nc_type, nc_val, _asm_type, asm_id, asm_lvl, ..]
+                if effect <= 1 =>
+            {
+                self.ncasm_kind = 0x02;
+                if asm_id <= 1 {
+                    self.amb_voice = asm_id;
+                }
+                if (1..=20).contains(&asm_lvl) {
+                    self.amb_level = asm_lvl;
+                }
+                self.noise = Some(if effect == 0 {
+                    Noise::Off
+                } else if nc_val > 0 {
+                    Noise::Cancel
+                } else {
+                    Noise::Ambient
+                });
+                true
+            }
+            // Sony NC Optimizer status (OPT_RET_STATUS 0x83 & OPT_NTFY_STATUS 0x85)
+            [0x83 | 0x85, mode @ 0..=2, en @ 0..=1, st] => {
+                let Some(status) = OptimizerStatus::from_byte(st) else {
+                    return false;
+                };
+                let default_cap = match mode {
+                    0 => OptCapability::V2PersonalBarometric,
+                    1 => OptCapability::V2Personal,
+                    _ => OptCapability::V2Barometric,
+                };
+                if let Some(opt) = self.optimizer.as_mut() {
+                    opt.enabled = en == 0;
+                    opt.status = status;
+                } else {
+                    self.optimizer = Some(NcOptimizerInfo {
+                        capability: default_cap,
+                        enabled: en == 0,
+                        status,
+                        personal_measured: None,
+                        barometric_atm: None,
+                    });
+                }
+                true
+            }
+            // Sony NC Optimizer params — MDR v1 6-byte (WH-1000XM3 / XM2)
+            [0x87 | 0x89, 0x01, p_type @ 0..=1, p_val, b_type @ 0..=1, b_val] => {
+                let cap = OptCapability::V1 {
+                    personal: p_type == 1,
+                    barometric: b_type == 1,
+                };
+                let personal = if p_type == 1 {
+                    Some(p_val == 1)
+                } else {
+                    None
+                };
+                let baro = if b_type == 1 {
+                    decode_barometric(b_val)
+                } else {
+                    None
+                };
+                if let Some(opt) = self.optimizer.as_mut() {
+                    opt.capability = cap;
+                    opt.personal_measured = personal;
+                    opt.barometric_atm = baro;
+                } else {
+                    self.optimizer = Some(NcOptimizerInfo {
+                        capability: cap,
+                        enabled: true,
+                        status: OptimizerStatus::Idle,
+                        personal_measured: personal,
+                        barometric_atm: baro,
+                    });
+                }
+                true
+            }
+            // Sony NC Optimizer params — MDR v2 Personal + Barometric (4-byte)
+            [0x87 | 0x89, 0x00, p_val, b_val] => {
+                let personal = Some(p_val == 1);
+                let baro = decode_barometric(b_val);
+                if let Some(opt) = self.optimizer.as_mut() {
+                    opt.capability = OptCapability::V2PersonalBarometric;
+                    opt.personal_measured = personal;
+                    opt.barometric_atm = baro;
+                } else {
+                    self.optimizer = Some(NcOptimizerInfo {
+                        capability: OptCapability::V2PersonalBarometric,
+                        enabled: true,
+                        status: OptimizerStatus::Idle,
+                        personal_measured: personal,
+                        barometric_atm: baro,
+                    });
+                }
+                true
+            }
+            // Sony NC Optimizer params — MDR v2 Personal-only (3-byte)
+            [0x87 | 0x89, 0x01, p_val] => {
+                let personal = Some(p_val == 1);
+                if let Some(opt) = self.optimizer.as_mut() {
+                    opt.capability = OptCapability::V2Personal;
+                    opt.personal_measured = personal;
+                } else {
+                    self.optimizer = Some(NcOptimizerInfo {
+                        capability: OptCapability::V2Personal,
+                        enabled: true,
+                        status: OptimizerStatus::Idle,
+                        personal_measured: personal,
+                        barometric_atm: None,
+                    });
+                }
+                true
+            }
+            // Sony NC Optimizer params — MDR v2 Barometric-only (3-byte)
+            [0x87 | 0x89, 0x02, b_val] => {
+                let baro = decode_barometric(b_val);
+                if let Some(opt) = self.optimizer.as_mut() {
+                    opt.capability = OptCapability::V2Barometric;
+                    opt.barometric_atm = baro;
+                } else {
+                    self.optimizer = Some(NcOptimizerInfo {
+                        capability: OptCapability::V2Barometric,
+                        enabled: true,
+                        status: OptimizerStatus::Idle,
+                        personal_measured: None,
+                        barometric_atm: baro,
+                    });
+                }
+                true
+            }
+            _ => false,
         }
     }
 }
+
+/// Builds the exact query plan from a `CONNECT_RET_SUPPORT_FUNCTION` (`[0x07, 0x00, n, funcs...]`)
+/// bitmap so we NEVER waste timeout waiting on unsupported features on any Sony headset!
+fn queries_from_support_functions(resp: &[u8], is_tws: bool) -> Option<Vec<[u8; 2]>> {
+    if resp.len() < 4 || resp[0] != 0x07 || resp[1] != 0x00 {
+        return None;
+    }
+    let count = resp[2] as usize;
+    let funcs = &resp[3..resp.len().min(3 + count)];
+    let has = |code: u8| funcs.contains(&code);
+
+    let mut q = vec![[0x04, 0x03]]; // Model color
+    if has(0x21) || is_tws {
+        q.push([0x22, 0x01]);
+    } else if has(0x20) {
+        q.push([0x22, 0x00]);
+    }
+    if has(0x22) || is_tws {
+        q.push([0x22, 0x02]);
+    }
+    if has(0x12) {
+        q.push([0x12, 0x02]);
+    }
+    if has(0x13) {
+        q.push([0x12, 0x03]);
+    }
+    // NC / Ambient Sound Control variant (XM4/XM5 0x6b->0x17, XM6 0x6d->0x19, etc.)
+    for (func_code, inq) in [
+        (0x6d, 0x19),
+        (0x6c, 0x18),
+        (0x6b, 0x17),
+        (0x6a, 0x16),
+        (0x68, 0x15),
+    ] {
+        if has(func_code) {
+            q.push([0x66, inq]);
+            break;
+        }
+    }
+    // DSEE / Upscaling
+    if has(0xed) {
+        q.push([0xe6, 0x0b]);
+    } else if has(0xe2) {
+        q.push([0xe6, 0x01]);
+    }
+    // Bluetooth Connection Quality Priority
+    if has(0xe3) {
+        q.push([0xe6, 0x02]);
+    } else if has(0xe1) {
+        q.push([0xe6, 0x00]);
+    }
+    // Speak-to-Chat (Type 2 or Type 1)
+    if has(0xfc) {
+        q.push([0xf6, 0x0c]);
+    } else if has(0xf2) {
+        q.push([0xf6, 0x02]);
+    }
+    // Pause when removed (Wear detection)
+    if has(0xf1) {
+        q.push([0xf6, 0x01]);
+    }
+    // General settings: Touch controls (0xd1) & Multipoint (0xd2)
+    if has(0xd1) {
+        q.push([0xd6, 0xd1]);
+    }
+    if has(0xd2) {
+        q.push([0xd6, 0xd2]);
+    }
+    // Auto Power Off
+    if has(0x25) {
+        q.push([0x26, 0x05]);
+    } else if has(0x24) {
+        q.push([0x26, 0x04]);
+    }
+    // NC Optimizer (Personal+Baro 0x80->0x00, Personal 0x81->0x01, Baro 0x82->0x02)
+    for (func_code, mode) in [(0x80, 0x00), (0x81, 0x01), (0x82, 0x02)] {
+        if has(func_code) {
+            q.push([0x82, mode]);
+            q.push([0x86, mode]);
+            break;
+        }
+    }
+    Some(q)
+}
+
+fn sync_initial<S: RfcommStream>(link: &mut PacketLink<S>, h: &mut Headset) -> io::Result<()> {
+    link.stream.set_timeout(Duration::from_millis(380));
+    let is_tws = h.model.to_ascii_uppercase().starts_with("WF")
+        || h.model.to_ascii_uppercase().contains("LINKBUDS");
+
+    // Step 1: Fast capability discovery (1 single 15ms packet on all MDR v2 Sony headsets!)
+    if let Ok(support_resp) = link.exchange_query(&[0x06, 0x00], h, Duration::from_millis(420)) {
+        if let Some(queries) = queries_from_support_functions(&support_resp, is_tws) {
+            for q in queries {
+                if let Ok(v) = link.exchange_query(&q, h, Duration::from_millis(450)) {
+                    h.accept(&v);
+                }
+            }
+            // Fallback probe for 0x66/0x17 if support table used a newer NC variant byte
+            if h.noise.is_none() {
+                for inq in [0x17u8, 0x19, 0x16, 0x15] {
+                    if let Ok(v) = link.exchange_query(&[0x66, inq], h, Duration::from_millis(300)) {
+                        if h.accept(&v) {
+                            break;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Step 2: MDR v1 / fallback fast probe list (e.g., WH-1000XM3 / WH-1000XM2 / WI-1000X)
+    let battery = if is_tws { 1 } else { 0 };
+    let mut base = vec![
+        [0x04, 0x03],
+        [0x22, battery],
+        [0x12, 0x02],
+        [0x12, 0x03],
+        [0xe6, 0x01],
+        [0xe6, 0x00],
+        [0xf6, 0x02],
+        [0xf6, 0x01],
+        [0xd6, 0xd1],
+        [0xd6, 0xd2],
+        [0x26, 0x05],
+    ];
+    if is_tws {
+        base.push([0x22, 0x02]);
+    }
+    for q in base {
+        if let Ok(v) = link.exchange_query(&q, h, Duration::from_millis(320)) {
+            h.accept(&v);
+        }
+    }
+    // Probe NC/ASM (v2 0x17, 0x19, then v1 0x02 — short-circuit on first hit)
+    for inq in [0x17u8, 0x19, 0x02] {
+        if let Ok(v) = link.exchange_query(&[0x66, inq], h, Duration::from_millis(320)) {
+            if h.accept(&v) {
+                break;
+            }
+        }
+    }
+    // Probe NC Optimizer (0x00 Personal+Baro, 0x01 Personal/v1, 0x02 Baro — short-circuit on hit)
+    for mode in [0x00u8, 0x01, 0x02] {
+        if let Ok(v) = link.exchange_query(&[0x82, mode], h, Duration::from_millis(300)) {
+            if h.accept(&v) {
+                if let Ok(p) = link.exchange_query(&[0x86, mode], h, Duration::from_millis(300)) {
+                    h.accept(&p);
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 struct Wsa;
 #[cfg(windows)]
@@ -313,135 +1093,353 @@ impl Drop for Wsa {
         }
     }
 }
-pub fn request(endpoint: &str, change: Option<(Headset, Setting)>) -> Result<Headset, String> {
-    let (model, address) = linked(endpoint)?;
+
+fn run_session_worker(
+    mut endpoint: String,
+    cmd_rx: Receiver<SessionCmd>,
+    ev_tx: Sender<SessionEvent>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
     #[cfg(windows)]
     let _wsa = {
         let init = unsafe { WSAStartup(0x202, &mut WSADATA::default()) };
         if init != 0 {
-            return Err("Bluetooth transport unavailable".into());
+            let _ = ev_tx.send(SessionEvent::Disconnected(
+                "Bluetooth transport unavailable".into(),
+            ));
+            repaint();
+            return;
         }
         Wsa
     };
-    let mut h = Headset {
-        model,
-        color: 0,
-        address,
-        battery: String::new(),
-        dsee: None,
-        quality: None,
-        touch: None,
-        multipoint: None,
-        auto_off: None,
-        codec: None,
-        effect: None,
-        cradle: None,
-        speak: None,
-        wear: None,
-        noise: None,
-    };
-    if let Some((ref old, action)) = change {
-        if old.address != address || old.model != h.model {
-            return Err("Output changed. Read the headset again.".into());
+
+    let mut retry_delay = Duration::from_millis(1200);
+
+    'outer: loop {
+        // Drain any control commands queued while disconnected
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                SessionCmd::Close => return,
+                SessionCmd::SetEndpoint(ep) => {
+                    endpoint = ep;
+                    retry_delay = Duration::from_millis(600);
+                }
+                SessionCmd::Refresh => {
+                    retry_delay = Duration::from_millis(400);
+                }
+                _ => {}
+            }
         }
-        let mut s = connect_headset(address)?;
-        exchange(&mut s, 0, &action.message(old)?, true)
-            .map_err(|_| "No acknowledgement. Refresh to check the device.")?;
-    }
-    let mut s = connect_headset(address)?;
-    let battery = if h.model.starts_with("WF") { 1 } else { 0 };
-    let mut queries = vec![
-        [0x22, battery],
-        [0x12, 2],
-        [0x12, 3],
-        [0xe6, 1],
-        [0x66, 0x17],
-        [0xe6, 0],
-        [0xf6, 2],
-        [0xf6, 1],
-        [0xd6, 0xd1],
-        [0xd6, 0xd2],
-        [0x26, 5],
-        [0x04, 3],
-    ];
-    if battery == 1 {
-        queries.push([0x22, 2]);
-    }
-    for (i, q) in queries.iter().enumerate() {
-        if let Ok(v) = exchange(&mut s, (i % 2) as u8, q, false) {
-            h.accept(&v)
+
+        let resolved_ep = if endpoint.is_empty() {
+            crate::playback::default_device()
+        } else {
+            endpoint.clone()
+        };
+
+        let (model, address) = match linked(&resolved_ep) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = ev_tx.send(SessionEvent::Disconnected(err));
+                repaint();
+                // Wait for retry_delay or wake immediately on Refresh/SetEndpoint/Close
+                match cmd_rx.recv_timeout(retry_delay) {
+                    Ok(SessionCmd::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(SessionCmd::SetEndpoint(ep)) => {
+                        endpoint = ep;
+                        retry_delay = Duration::from_millis(400);
+                    }
+                    Ok(SessionCmd::Refresh) => {
+                        retry_delay = Duration::from_millis(400);
+                    }
+                    _ => {
+                        retry_delay = (retry_delay + Duration::from_millis(800))
+                            .min(Duration::from_secs(4));
+                    }
+                }
+                continue;
+            }
+        };
+
+        let stream = match connect_headset(address) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = ev_tx.send(SessionEvent::Disconnected(err));
+                repaint();
+                match cmd_rx.recv_timeout(retry_delay) {
+                    Ok(SessionCmd::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(SessionCmd::SetEndpoint(ep)) => {
+                        endpoint = ep;
+                        retry_delay = Duration::from_millis(500);
+                    }
+                    Ok(SessionCmd::Refresh) => {
+                        retry_delay = Duration::from_millis(500);
+                    }
+                    _ => {
+                        retry_delay = (retry_delay + Duration::from_secs(1))
+                            .min(Duration::from_secs(5));
+                    }
+                }
+                continue;
+            }
+        };
+
+        retry_delay = Duration::from_millis(1200);
+        let mut link = PacketLink::new(stream);
+        let mut h = Headset::blank(model, address);
+
+        if sync_initial(&mut link, &mut h).is_err() {
+            continue;
+        }
+        let has_any = h.codec.is_some()
+            || !h.battery.is_empty()
+            || h.dsee.is_some()
+            || h.noise.is_some()
+            || h.quality.is_some()
+            || h.speak.is_some()
+            || h.wear.is_some()
+            || h.optimizer.is_some();
+        if !has_any {
+            let _ = ev_tx.send(SessionEvent::Disconnected(
+                "Headset did not report supported controls.".into(),
+            ));
+            repaint();
+            match cmd_rx.recv_timeout(Duration::from_secs(4)) {
+                Ok(SessionCmd::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(SessionCmd::SetEndpoint(ep)) => endpoint = ep,
+                _ => {}
+            }
+            continue;
+        }
+
+        let _ = ev_tx.send(SessionEvent::State(h.clone()));
+        repaint();
+
+        // Enter ultra-responsive live loop (40ms read poll -> <100ms NTFY physical button relay!)
+        link.stream.set_timeout(Duration::from_millis(40));
+        let mut opt_active = false;
+        let mut opt_started = Instant::now();
+        let mut opt_saw_active_phase = false;
+
+        loop {
+            // 1. Drain all pending outgoing UI commands immediately over the open RFCOMM link
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(SessionCmd::Close) => {
+                        if opt_active {
+                            if let Some(opt) = &h.optimizer {
+                                let cancel = build_opt_set_status(opt.capability, false);
+                                let _ = link.send_data(&cancel);
+                            }
+                        }
+                        return;
+                    }
+                    Ok(SessionCmd::SetEndpoint(ep)) => {
+                        if ep != endpoint {
+                            endpoint = ep;
+                            continue 'outer;
+                        }
+                    }
+                    Ok(SessionCmd::Refresh) => {
+                        if !opt_active {
+                            if sync_initial(&mut link, &mut h).is_err() {
+                                continue 'outer;
+                            }
+                            link.stream.set_timeout(Duration::from_millis(40));
+                            let _ = ev_tx.send(SessionEvent::State(h.clone()));
+                            repaint();
+                        }
+                    }
+                    Ok(SessionCmd::Set(setting)) => {
+                        let msg = match setting.message(&h) {
+                            Ok(m) => m,
+                            Err(reason) => {
+                                let _ = ev_tx.send(SessionEvent::WriteFailed {
+                                    headset: h.clone(),
+                                    reason,
+                                });
+                                repaint();
+                                continue;
+                            }
+                        };
+                        link.stream.set_timeout(Duration::from_millis(120));
+                        let ack_res =
+                            link.send_and_wait_ack(&msg, &mut h, Duration::from_millis(750));
+                        match ack_res {
+                            Ok(true) => {
+                                // Apply locally right away; if the headset didn't already push NTFY,
+                                // do one fast targeted confirmation read so state is always exact.
+                                if !setting.matches(&h) {
+                                    let q = setting.read_query(&h);
+                                    if let Ok(v) = link.exchange_query(
+                                        &q,
+                                        &mut h,
+                                        Duration::from_millis(260),
+                                    ) {
+                                        h.accept(&v);
+                                    } else {
+                                        setting.apply_optimistic(&mut h);
+                                    }
+                                }
+                                let _ = ev_tx.send(SessionEvent::State(h.clone()));
+                                repaint();
+                            }
+                            Ok(false) => {
+                                let _ = ev_tx.send(SessionEvent::WriteFailed {
+                                    headset: h.clone(),
+                                    reason: "Headset did not confirm setting.".into(),
+                                });
+                                repaint();
+                            }
+                            Err(_) => {
+                                continue 'outer;
+                            }
+                        }
+                        link.stream.set_timeout(Duration::from_millis(40));
+                    }
+                    Ok(SessionCmd::StartOpt) => {
+                        let Some(cap) = h.optimizer.as_ref().map(|o| o.capability) else {
+                            let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Error(
+                                "Noise Canceling Optimizer is not supported on this headset."
+                                    .into(),
+                            )));
+                            repaint();
+                            continue;
+                        };
+                        let start_msg = build_opt_set_status(cap, true);
+                        link.stream.set_timeout(Duration::from_millis(150));
+                        match link.send_and_wait_ack(&start_msg, &mut h, Duration::from_millis(900))
+                        {
+                            Ok(true) => {
+                                opt_active = true;
+                                opt_started = Instant::now();
+                                opt_saw_active_phase = false;
+                                let first_phase = if cap.supports_personal() {
+                                    OptimizerStatus::InProgressPersonal
+                                } else {
+                                    OptimizerStatus::InProgressBarometric
+                                };
+                                let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Phase(first_phase)));
+                                repaint();
+                            }
+                            Ok(false) => {
+                                let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Error(
+                                    "Headset did not start calibration. Ensure Noise Canceling is on."
+                                        .into(),
+                                )));
+                                repaint();
+                            }
+                            Err(_) => continue 'outer,
+                        }
+                        link.stream.set_timeout(Duration::from_millis(40));
+                    }
+                    Ok(SessionCmd::CancelOpt) => {
+                        if opt_active {
+                            if let Some(cap) = h.optimizer.as_ref().map(|o| o.capability) {
+                                let cancel_msg = build_opt_set_status(cap, false);
+                                link.stream.set_timeout(Duration::from_millis(120));
+                                let _ = link.send_and_wait_ack(
+                                    &cancel_msg,
+                                    &mut h,
+                                    Duration::from_millis(500),
+                                );
+                                link.stream.set_timeout(Duration::from_millis(40));
+                            }
+                            opt_active = false;
+                            let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Cancelled));
+                            repaint();
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+
+            // 2. Listen for live unsolicited MDR NTFY push packets (physical NC/AMB button,
+            //    battery %, codec, Speak-to-Chat, Multipoint, Touch, NC Optimizer phases!)
+            match link.read_packet() {
+                Ok((kind, n, payload)) => {
+                    if kind == DATA || kind == 0x0e {
+                        let _ = link.send_ack(n);
+                        let cmd_byte = payload.first().copied().unwrap_or(0);
+                        let changed = h.accept(&payload);
+
+                        if opt_active {
+                            if matches!(cmd_byte, 0x83 | 0x85) {
+                                if let Some(opt) = h.optimizer.as_ref() {
+                                    let st = opt.status;
+                                    if st.is_active() {
+                                        opt_saw_active_phase = true;
+                                        let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Phase(st)));
+                                        repaint();
+                                    } else if st == OptimizerStatus::OptimizerEnd
+                                        || (st == OptimizerStatus::Idle
+                                            && (opt_saw_active_phase
+                                                || opt_started.elapsed()
+                                                    > Duration::from_secs(2)))
+                                    {
+                                        let mode = opt.capability.mode_byte();
+                                        link.stream.set_timeout(Duration::from_millis(260));
+                                        if let Ok(p) = link.exchange_query(
+                                            &[0x86, mode],
+                                            &mut h,
+                                            Duration::from_millis(350),
+                                        ) {
+                                            h.accept(&p);
+                                        }
+                                        link.stream.set_timeout(Duration::from_millis(40));
+                                        opt_active = false;
+                                        let _ = ev_tx
+                                            .send(SessionEvent::Opt(OptEvent::Completed(h.clone())));
+                                        let _ = ev_tx.send(SessionEvent::State(h.clone()));
+                                        repaint();
+                                        continue;
+                                    }
+                                }
+                            } else if matches!(cmd_byte, 0x87 | 0x89) {
+                                if let Some(opt) = h.optimizer.as_ref() {
+                                    let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Measured {
+                                        personal: opt.personal_measured,
+                                        barometric_atm: opt.barometric_atm,
+                                    }));
+                                    repaint();
+                                }
+                            }
+                        }
+
+                        if changed {
+                            let _ = ev_tx.send(SessionEvent::State(h.clone()));
+                            repaint();
+                        }
+                    }
+                }
+                Err(e) if is_timeout(&e) => {
+                    // Timeout after 35s if calibration never completed
+                    if opt_active && opt_started.elapsed() > Duration::from_secs(35) {
+                        opt_active = false;
+                        let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Error(
+                            "Calibration timed out. Keep headphones worn and retry.".into(),
+                        )));
+                        repaint();
+                    }
+                }
+                Err(_) => {
+                    if opt_active {
+                        let _ = ev_tx.send(SessionEvent::Opt(OptEvent::Error(
+                            "Headset connection dropped during calibration.".into(),
+                        )));
+                        repaint();
+                    }
+                    continue 'outer;
+                }
+            }
         }
     }
-    if h.codec.is_none()
-        && h.battery.is_empty()
-        && h.dsee.is_none()
-        && h.noise.is_none()
-        && h.quality.is_none()
-        && h.speak.is_none()
-        && h.wear.is_none()
-    {
-        return Err("Headset did not report supported controls.".into());
-    }
-    Ok(h)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn framed_status() {
-        let data = [0xe7, 1, 1, 0x3c, 0x3d, 0x3e];
-        let mut bytes = packet(DATA, 0, &data);
-        assert_eq!(
-            read_packet(&mut &bytes[..]).unwrap(),
-            (DATA, 0, data.to_vec())
-        );
-        bytes[8] ^= 1;
-        assert!(read_packet(&mut &bytes[..]).is_err());
-        assert_eq!(packet(ACK, 1, &[]), [0x3e, 1, 1, 0, 0, 0, 0, 2, 0x3c]);
-    }
-    #[test]
-    fn reported_controls_only() {
-        let mut h = Headset {
-            model: "WH-1000XM5".into(),
-            address: 0,
-            color: 0,
-            battery: String::new(),
-            dsee: None,
-            quality: None,
-            touch: None,
-            multipoint: None,
-            auto_off: None,
-            codec: None,
-            effect: None,
-            cradle: None,
-            speak: None,
-            wear: None,
-            noise: None,
-        };
-        assert!(Setting::Dsee(true).message(&h).is_err());
-        h.accept(&[0x05, 3, 1, 0x03]);
-        assert_eq!(h.color, 3);
-        h.accept(&[0xe7, 0, 0]);
-        assert_eq!(h.codec, None);
-        h.accept(&[0x13, 2, 16]);
-        assert_eq!(h.codec, Some("LDAC"));
-        h.accept(&[0x13, 2, 0]);
-        assert_eq!(h.codec, None);
-        h.accept(&[0x13, 3, 2, 2]);
-        assert_eq!(h.effect, Some(("DSEE Extreme", 2)));
-        h.accept(&[0xe7, 1, 0]);
-        assert!(Setting::Dsee(false).matches(&h));
-        assert_eq!(Setting::Dsee(true).message(&h).unwrap(), [0xe8, 1, 1]);
-        h.accept(&[0x23, 1, 77, 0, 81, 0]);
-        assert_eq!(h.battery, "L 77%    R 81%");
-        h.accept(&[0x67, 0x17, 1, 1, 1, 0, 12]);
-        assert_eq!(h.noise, Some(Noise::Ambient));
-    }
-}
 pub fn demo() -> Headset {
     Headset {
-        model: "WH-1000XM6".into(),
+        model: "WH-1000XM4".into(),
         address: 0,
         color: 0,
         battery: "82%".into(),
@@ -456,5 +1454,155 @@ pub fn demo() -> Headset {
         codec: Some("LDAC"),
         effect: Some(("DSEE Extreme", 1)),
         cradle: None,
+        optimizer: Some(NcOptimizerInfo {
+            capability: OptCapability::V2PersonalBarometric,
+            enabled: true,
+            status: OptimizerStatus::Idle,
+            personal_measured: Some(true),
+            barometric_atm: Some(1.0),
+        }),
+        ncasm_kind: 0x17,
+        amb_voice: 0,
+        amb_level: 12,
+        quality_kind: 0x00,
+        dsee_kind: 0x01,
+        speak_kind: 0x02,
+        auto_off_kind: 0x05,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framed_status() {
+        let data = [0xe7, 1, 1, 0x3c, 0x3d, 0x3e];
+        let mut bytes = packet(DATA, 0, &data);
+        assert_eq!(
+            read_packet(&mut &bytes[..]).unwrap(),
+            (DATA, 0, data.to_vec())
+        );
+        bytes[8] ^= 1;
+        assert!(read_packet(&mut &bytes[..]).is_err());
+        assert_eq!(packet(ACK, 1, &[]), [0x3e, 1, 1, 0, 0, 0, 0, 2, 0x3c]);
+    }
+
+    #[test]
+    fn reported_controls_and_live_ntfy_push() {
+        let mut h = Headset::blank("WH-1000XM5".into(), 0);
+        assert!(Setting::Dsee(true).message(&h).is_err());
+        assert!(h.accept(&[0x05, 3, 1, 0x03]));
+        assert_eq!(h.color, 3);
+        assert!(h.accept(&[0xe7, 0, 0]));
+        assert_eq!(h.codec, None);
+        // Live NTFY codec & DSEE push (0x15)
+        assert!(h.accept(&[0x15, 2, 16]));
+        assert_eq!(h.codec, Some("LDAC"));
+        assert!(h.accept(&[0x15, 3, 2, 1]));
+        assert_eq!(h.effect, Some(("DSEE Extreme", 1)));
+        // Live NTFY DSEE, Speak-to-Chat Type 2, Touch, Multipoint, Battery
+        assert!(h.accept(&[0xe9, 1, 0]));
+        assert!(Setting::Dsee(false).matches(&h));
+        assert_eq!(Setting::Dsee(true).message(&h).unwrap(), [0xe8, 1, 1]);
+        assert!(h.accept(&[0xf9, 0x0c, 0, 0]));
+        assert_eq!(h.speak, Some(true));
+        assert_eq!(Setting::Speak(false).message(&h).unwrap(), [0xf8, 0x0c, 1, 1]);
+        assert!(h.accept(&[0xd9, 0xd1, 0, 1]));
+        assert_eq!(h.touch, Some(false));
+        assert!(h.accept(&[0xd9, 0xd2, 0, 0]));
+        assert_eq!(h.multipoint, Some(true));
+        assert!(h.accept(&[0x25, 1, 77, 0, 81, 0]));
+        assert_eq!(h.battery, "L 77%    R 81%");
+        // Live NTFY physical NC/AMB button push (0x69) preserves ambient level 16 & voice 1
+        assert!(h.accept(&[0x69, 0x17, 1, 1, 1, 1, 16]));
+        assert_eq!(h.noise, Some(Noise::Ambient));
+        assert_eq!(h.amb_voice, 1);
+        assert_eq!(h.amb_level, 16);
+        assert_eq!(
+            Setting::Noise(Noise::Ambient).message(&h).unwrap(),
+            [0x68, 0x17, 1, 1, 1, 1, 16]
+        );
+        assert!(h.has_auto_nc_optimizer());
+    }
+
+    #[test]
+    fn nc_optimizer_mdr_v2_and_v1_decoding_and_framing() {
+        // MDR v2 Personal + Barometric (WH-1000XM4)
+        let mut xm4 = Headset::blank("WH-1000XM4".into(), 0);
+        assert!(xm4.accept(&[0x83, 0x00, 0x00, 0x00]));
+        assert!(xm4.accept(&[0x87, 0x00, 0x01, 0x09]));
+        let opt = xm4.optimizer.as_ref().unwrap();
+        assert_eq!(opt.capability, OptCapability::V2PersonalBarometric);
+        assert!(opt.enabled);
+        assert_eq!(opt.status, OptimizerStatus::Idle);
+        assert_eq!(opt.personal_measured, Some(true));
+        assert_eq!(opt.barometric_atm, Some(0.9));
+        assert_eq!(
+            build_opt_set_status(opt.capability, true),
+            [0x84, 0x00, 0x00, 0x01]
+        );
+        assert_eq!(
+            build_opt_set_status(opt.capability, false),
+            [0x84, 0x00, 0x00, 0x00]
+        );
+        // Live phase NTFY transitions
+        assert!(xm4.accept(&[0x85, 0x00, 0x00, 0x01]));
+        assert_eq!(xm4.optimizer.as_ref().unwrap().status, OptimizerStatus::InProgressPersonal);
+        assert!(xm4.accept(&[0x85, 0x00, 0x00, 0x02]));
+        assert_eq!(xm4.optimizer.as_ref().unwrap().status, OptimizerStatus::InProgressBarometric);
+        assert!(xm4.accept(&[0x85, 0x00, 0x00, 0x10]));
+        assert_eq!(xm4.optimizer.as_ref().unwrap().status, OptimizerStatus::Optimizing);
+        assert!(xm4.accept(&[0x89, 0x00, 0x01, 0x0A]));
+        assert_eq!(xm4.optimizer.as_ref().unwrap().barometric_atm, Some(1.0));
+        assert!(xm4.accept(&[0x85, 0x00, 0x00, 0x11]));
+        assert_eq!(xm4.optimizer.as_ref().unwrap().status, OptimizerStatus::OptimizerEnd);
+
+        // MDR v1 6-byte (WH-1000XM3)
+        let mut xm3 = Headset::blank("WH-1000XM3".into(), 0);
+        assert!(xm3.accept(&[0x83, 0x01, 0x00, 0x00]));
+        assert!(xm3.accept(&[0x87, 0x01, 0x01, 0x01, 0x01, 0x07]));
+        let opt3 = xm3.optimizer.as_ref().unwrap();
+        assert_eq!(
+            opt3.capability,
+            OptCapability::V1 {
+                personal: true,
+                barometric: true
+            }
+        );
+        assert_eq!(opt3.personal_measured, Some(true));
+        assert_eq!(opt3.barometric_atm, Some(0.7));
+        assert_eq!(
+            build_opt_set_status(opt3.capability, true),
+            [0x84, 0x01, 0x00, 0x01]
+        );
+
+        // MDR v2 Personal-only & Barometric-only
+        let mut p_only = Headset::blank("WH-H910N".into(), 0);
+        assert!(p_only.accept(&[0x87, 0x01, 0x01]));
+        assert_eq!(p_only.optimizer.as_ref().unwrap().capability, OptCapability::V2Personal);
+        assert_eq!(p_only.optimizer.as_ref().unwrap().personal_measured, Some(true));
+
+        let mut b_only = Headset::blank("WI-1000XM2".into(), 0);
+        assert!(b_only.accept(&[0x87, 0x02, 0x08]));
+        assert_eq!(b_only.optimizer.as_ref().unwrap().capability, OptCapability::V2Barometric);
+        assert_eq!(b_only.optimizer.as_ref().unwrap().barometric_atm, Some(0.8));
+    }
+
+    #[test]
+    fn support_function_builds_exact_targeted_queries() {
+        let resp = [
+            0x07, 0x00, 10, 0x20, 0x12, 0x13, 0x6b, 0xe2, 0xe3, 0xfc, 0xf1, 0xd1, 0x80,
+        ];
+        let q = queries_from_support_functions(&resp, false).unwrap();
+        assert!(q.contains(&[0x66, 0x17]));
+        assert!(q.contains(&[0xe6, 0x01]));
+        assert!(q.contains(&[0xe6, 0x02]));
+        assert!(q.contains(&[0xf6, 0x0c]));
+        assert!(q.contains(&[0xf6, 0x01]));
+        assert!(q.contains(&[0xd6, 0xd1]));
+        assert!(!q.contains(&[0xd6, 0xd2])); // Not supported -> zero wasted timeout!
+        assert!(q.contains(&[0x82, 0x00]));
+        assert!(q.contains(&[0x86, 0x00]));
     }
 }

@@ -42,14 +42,37 @@ pub struct MediaMeta {
     pub playing: bool,
     pub position_s: f64,
     pub duration_s: f64,
-    pub art_bytes: Option<Vec<u8>>,
+    pub art_path: std::path::PathBuf,
     pub shuffled: bool,
     pub repeat: u8, // 0 = Off, 1 = All, 2 = Once
 }
 
-pub struct MediaBridge {
+#[derive(Clone)]
+pub struct MediaSender {
     meta_tx: Sender<MediaMeta>,
+    taskbar: Option<crate::win_taskbar::Updates>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl MediaSender {
+    pub fn send(&self, meta: MediaMeta) {
+        // Shell updates remain independent of the WinRT player and its artwork I/O.
+        if let Some(taskbar) = &self.taskbar {
+            taskbar.publish(&meta);
+        }
+        let _ = self.meta_tx.send(meta);
+    }
+
+    pub fn wake(&self) {
+        trigger_wake(&self.wake);
+    }
+}
+
+pub struct MediaBridge {
+    sender: MediaSender,
+    cmd_tx: Sender<MediaCommand>,
     cmd_rx: Arc<Mutex<Receiver<MediaCommand>>>,
+    taskbar: Option<crate::win_taskbar::Taskbar>,
 }
 
 impl MediaBridge {
@@ -59,23 +82,32 @@ impl MediaBridge {
         }
         let (meta_tx, meta_rx) = mpsc::channel::<MediaMeta>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<MediaCommand>();
-        std::thread::Builder::new()
+        let sender = MediaSender { meta_tx, taskbar: None, wake: wake.clone() };
+        let smtc_tx = cmd_tx.clone();
+        let _ = std::thread::Builder::new()
             .name("wm-win-smtc".into())
-            .spawn(move || run_smtc(meta_rx, cmd_tx, wake))
-            .ok()?;
+            .spawn(move || run_smtc(meta_rx, smtc_tx, wake));
         Some(Self {
-            meta_tx,
+            sender,
+            cmd_tx,
             cmd_rx: Arc::new(Mutex::new(cmd_rx)),
+            taskbar: None,
         })
     }
 
-    #[allow(dead_code)]
-    pub fn update(&self, meta: MediaMeta) {
-        let _ = self.meta_tx.send(meta);
+    pub fn attach_taskbar(&mut self, hwnd: windows::Win32::Foundation::HWND) {
+        let tx = self.cmd_tx.clone();
+        let wake = self.sender.wake.clone();
+        self.taskbar = crate::win_taskbar::Taskbar::attach(hwnd, move |cmd| {
+            if tx.send(cmd).is_ok() {
+                trigger_wake(&wake);
+            }
+        });
+        self.sender.taskbar = self.taskbar.as_ref().map(|bar| bar.updates());
     }
 
-    pub fn clone_sender(&self) -> Sender<MediaMeta> {
-        self.meta_tx.clone()
+    pub fn clone_sender(&self) -> MediaSender {
+        self.sender.clone()
     }
 
     pub fn clone_receiver(&self) -> Arc<Mutex<Receiver<MediaCommand>>> {
@@ -88,19 +120,6 @@ fn trigger_wake(wake: &Arc<(Mutex<u64>, Condvar)>) {
         *seq = seq.wrapping_add(1);
         wake.1.notify_all();
     }
-}
-
-fn art_fingerprint(bytes: Option<&[u8]>) -> (usize, u64) {
-    let Some(b) = bytes else {
-        return (0, 0);
-    };
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let step = (b.len() / 64).max(1);
-    for &x in b.iter().step_by(step) {
-        h ^= x as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    (b.len(), h)
 }
 
 fn build_thumbnail(bytes: &[u8]) -> windows::core::Result<RandomAccessStreamReference> {
@@ -240,8 +259,7 @@ fn run_smtc_inner(
     });
     let pos_token = smtc.PlaybackPositionChangeRequested(&pos_handler).ok();
 
-    let mut last_art: (usize, u64) = (0, 0);
-    let mut cached_thumb: Option<RandomAccessStreamReference> = None;
+    let mut previous: Option<MediaMeta> = None;
 
     while let Ok(mut meta) = meta_rx.recv() {
         while let Ok(newer) = meta_rx.try_recv() {
@@ -256,23 +274,22 @@ fn run_smtc_inner(
         let _ = smtc.SetShuffleEnabled(meta.shuffled);
         let _ = smtc.SetAutoRepeatMode(repeat_to_win(meta.repeat));
 
-        if let Ok(updater) = smtc.DisplayUpdater() {
+        let metadata_changed = previous.as_ref().is_none_or(|old| {
+            old.title != meta.title || old.artist != meta.artist ||
+            old.album != meta.album || old.art_path != meta.art_path
+        });
+        if let Some(updater) = metadata_changed.then(|| smtc.DisplayUpdater().ok()).flatten() {
+            let _ = updater.ClearAll();
             let _ = updater.SetType(MediaPlaybackType::Music);
             if let Ok(music) = updater.MusicProperties() {
                 let _ = music.SetTitle(&HSTRING::from(meta.title.as_str()));
                 let _ = music.SetArtist(&HSTRING::from(meta.artist.as_str()));
                 let _ = music.SetAlbumTitle(&HSTRING::from(meta.album.as_str()));
             }
-            let fp = art_fingerprint(meta.art_bytes.as_deref());
-            if fp != last_art {
-                last_art = fp;
-                cached_thumb = meta
-                    .art_bytes
-                    .as_deref()
-                    .and_then(|b| build_thumbnail(b).ok());
-            }
-            if let Some(ref thumb) = cached_thumb {
-                let _ = updater.SetThumbnail(thumb);
+            if let Some(thumb) = std::fs::read(&meta.art_path).ok()
+                .and_then(|bytes| build_thumbnail(&bytes).ok())
+            {
+                let _ = updater.SetThumbnail(&thumb);
             }
             let _ = updater.Update();
         }
@@ -290,6 +307,7 @@ fn run_smtc_inner(
                 let _ = smtc.UpdateTimelineProperties(&tl);
             }
         }
+        previous = Some(meta);
     }
 
     let _ = smtc.RemoveButtonPressed(btn_token);

@@ -6,10 +6,10 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -26,582 +26,565 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.util.Log;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 public class WmMediaService extends Service {
     public static final String CHANNEL_ID = "wm_playback";
     public static final int NOTIF_ID = 4107;
+    private static final String TAG = "WalkmanMedia";
+    private static final String PREFIX = "app.wm.nativeplayer.";
+    public static final String ACTION_PLAY = PREFIX + "ACTION_PLAY";
+    public static final String ACTION_PAUSE = PREFIX + "ACTION_PAUSE";
+    public static final String ACTION_TOGGLE = PREFIX + "ACTION_TOGGLE";
+    public static final String ACTION_NEXT = PREFIX + "ACTION_NEXT";
+    public static final String ACTION_PREV = PREFIX + "ACTION_PREV";
+    public static final String ACTION_SHUFFLE = PREFIX + "ACTION_SHUFFLE";
+    public static final String ACTION_REPEAT = PREFIX + "ACTION_REPEAT";
+    static final String ACTION_DISMISS = PREFIX + "DISMISS";
+    private static final String CUSTOM_SHUFFLE = PREFIX + "CUSTOM_SHUFFLE";
+    private static final String CUSTOM_REPEAT = PREFIX + "CUSTOM_REPEAT";
+    private static final long PAUSE_GRACE_MS = 30_000L;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final Executor IMAGES = Executors.newSingleThreadExecutor();
 
-    public static final String ACTION_UPDATE = "app.wm.nativeplayer.ACTION_UPDATE";
-    public static final String ACTION_PLAY = "app.wm.nativeplayer.ACTION_PLAY";
-    public static final String ACTION_PAUSE = "app.wm.nativeplayer.ACTION_PAUSE";
-    public static final String ACTION_TOGGLE = "app.wm.nativeplayer.ACTION_TOGGLE";
-    public static final String ACTION_NEXT = "app.wm.nativeplayer.ACTION_NEXT";
-    public static final String ACTION_PREV = "app.wm.nativeplayer.ACTION_PREV";
-    public static final String ACTION_SHUFFLE = "app.wm.nativeplayer.ACTION_SHUFFLE";
-    public static final String ACTION_REPEAT = "app.wm.nativeplayer.ACTION_REPEAT";
+    // State belongs to the process, like the native audio host. Only the main
+    // looper mutates it. An Activity or service can be recreated independently.
+    private static WmMediaService instance;
+    private static State latest;
+    private static Bitmap cover;
+    private static boolean cachedCover;
+    private static volatile long coverVersion;
+    private static boolean showControls;
+    private static boolean startPending;
 
-    private static final String CUSTOM_ACTION_SHUFFLE = "app.wm.nativeplayer.CUSTOM_SHUFFLE";
-    private static final String CUSTOM_ACTION_REPEAT = "app.wm.nativeplayer.CUSTOM_REPEAT";
+    private static final class State {
+        final long trackId, position, duration, measuredAt;
+        final String title, artist, album, format;
+        final boolean playing, shuffled;
+        final int repeat;
 
-    private static volatile WmMediaService INSTANCE = null;
+        State(long id, String title, String artist, String album, String format,
+              boolean playing, long position, long duration, boolean shuffled, int repeat) {
+            trackId = id;
+            this.title = title == null || title.isEmpty() ? "Walkman" : title;
+            this.artist = artist == null || artist.isEmpty() ? "Unknown artist" : artist;
+            this.album = album == null ? "" : album;
+            this.format = format == null ? "" : format;
+            this.playing = playing;
+            this.duration = Math.max(0, duration);
+            this.position = Math.max(0, Math.min(position, this.duration));
+            measuredAt = SystemClock.elapsedRealtime();
+            this.shuffled = shuffled;
+            this.repeat = Math.max(0, Math.min(2, repeat));
+        }
 
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private MediaSession mediaSession;
-    private PowerManager.WakeLock wakeLock;
-    private AudioManager audioManager;
-    private AudioFocusRequest focusRequest;
-    private boolean pausedByFocusLoss = false;
-    private boolean noisyRegistered = false;
-    private boolean inForeground = false;
+        boolean sameTrack(State old) {
+            return old != null && trackId == old.trackId && title.equals(old.title)
+                && artist.equals(old.artist) && album.equals(old.album)
+                && format.equals(old.format) && duration == old.duration;
+        }
 
-    private String curTitle = "Walkman";
-    private String curArtist = "High-Resolution Audio";
-    private String curFormat = "";
-    private boolean curPlaying = false;
-    private long curPosMs = 0;
-    private long curDurMs = 0;
-    private boolean curShuffled = false;
-    private int curRepeat = 0; // 0=Off, 1=All, 2=Once
-
-    public static boolean isRunning() {
-        return INSTANCE != null;
+        boolean sameControls(State old) {
+            return sameTrack(old) && playing == old.playing && shuffled == old.shuffled
+                && repeat == old.repeat;
+        }
     }
 
-    /**
-     * Direct in-process state push — bypasses Android 12-15 background startForegroundService()
-     * restrictions so lock-screen / background Play, Pause, Next, Prev, Shuffle, and Repeat
-     * updates ALWAYS apply to MediaSession, Notification, WakeLock, and Widgets in < 1 ms!
-     */
-    public static boolean updateInProcess(
-        final String title,
-        final String artist,
-        final String format,
-        final boolean playing,
-        final long posMs,
-        final long durMs,
-        final boolean shuffled,
-        final int repeatMode
-    ) {
-        final WmMediaService svc = INSTANCE;
-        if (svc == null) {
-            return false;
+    private MediaSession session;
+    private AudioManager audio;
+    private AudioFocusRequest focus;
+    private PowerManager.WakeLock wakeLock;
+    private boolean foreground;
+    private boolean posted;
+    private boolean haveFocus;
+    private boolean resumeOnGain;
+    private boolean noisyRegistered;
+    private State displayed;
+    private Bitmap displayedCover;
+
+    static void onActivityStart(Context ctx) {
+        if (latest == null) {
+            // A saved "playing" flag is not evidence that a decoder survived.
+            clearStalePlayback(ctx);
+            ctx.getSystemService(NotificationManager.class).cancel(NOTIF_ID);
         }
-        svc.mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                svc.applyState(title, artist, format, playing, posMs, durMs, shuffled, repeatMode);
+        if (instance == null) start(ctx, latest != null && latest.playing);
+    }
+
+    private static void clearStalePlayback(Context ctx) {
+        ctx.getSharedPreferences(WmActivity.PREFS_NAME, MODE_PRIVATE).edit()
+            .putBoolean("playing", false).apply();
+        updateWidgets(ctx, true);
+    }
+
+    private static void start(Context ctx, boolean playing) {
+        if (startPending) return;
+        // A foreground start obliges us to post a real card promptly. During
+        // NativeActivity startup the first Rust snapshot supplies that card.
+        boolean promote = playing && latest != null;
+        Intent intent = new Intent(ctx, WmMediaService.class).putExtra("foreground", promote);
+        try {
+            ComponentName result = promote ? ctx.startForegroundService(intent) : ctx.startService(intent);
+            startPending = result != null;
+            if (!startPending && promote) WmActivity.enqueueMediaCommand("pause");
+        } catch (RuntimeException denied) {
+            startPending = false;
+            Log.w(TAG, "Playback service start denied", denied);
+            if (promote) WmActivity.enqueueMediaCommand("pause");
+        }
+    }
+
+    static void publish(Context ctx, long trackId, String title, String artist, String album,
+                        String format, boolean playing, long position, long duration,
+                        byte[] art, boolean artChanged, boolean shuffled, int repeat) {
+        State state = new State(trackId, title, artist, album, format, playing,
+            position, duration, shuffled, repeat);
+        MAIN.post(() -> {
+            State old = latest;
+            latest = state;
+            if (playing) showControls = true;
+            boolean replace = artChanged || old == null || old.trackId != trackId;
+            if (replace) {
+                cover = null;
+                cachedCover = false;
+                long version = ++coverVersion;
+                IMAGES.execute(() -> cacheCover(ctx, version, art));
+            }
+            save(ctx, state);
+            if (instance != null) {
+                instance.render(false);
+            } else if (playing || WmActivity.isForeground()) {
+                start(ctx, playing);
+            }
+            updateWidgets(ctx, replace || !state.sameControls(old));
+        });
+    }
+
+    private static void save(Context ctx, State s) {
+        ctx.getSharedPreferences(WmActivity.PREFS_NAME, MODE_PRIVATE).edit()
+            .putString("title", s.title).putString("artist", s.artist)
+            .putString("album", s.album).putString("format", s.format)
+            .putBoolean("playing", s.playing).putBoolean("shuffled", s.shuffled)
+            .putInt("repeat", s.repeat).putLong("pos_ms", s.position)
+            .putLong("dur_ms", s.duration).putBoolean("has_art", cachedCover).apply();
+    }
+
+    private static void updateWidgets(Context ctx, boolean full) {
+        long version = coverVersion;
+        IMAGES.execute(() -> {
+            if (version != coverVersion) return;
+            if (full) {
+                WmCassetteWidget.updateAll(ctx);
+                WmStandardWidget.updateAll(ctx);
+            } else {
+                WmStandardWidget.updateProgress(ctx);
             }
         });
-        return true;
     }
 
-    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
+    // The single image worker orders file replacement and widget reads. Version
+    // checks also prevent an old decode from being published after a rapid skip.
+    private static void cacheCover(Context ctx, long version, byte[] bytes) {
+        if (version != coverVersion) return;
+        File file = new File(ctx.getCacheDir(), WmActivity.COVER_FILE);
+        File tmp = new File(ctx.getCacheDir(), WmActivity.COVER_FILE + ".tmp");
+        Bitmap decoded = null;
+        boolean written = false;
+        try {
+            if (bytes != null && bytes.length > 0) {
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                int side = Math.max(opts.outWidth, opts.outHeight);
+                if (side > 0) {
+                    opts.inJustDecodeBounds = false;
+                    opts.inSampleSize = 1;
+                    while (side / opts.inSampleSize >= 1024) opts.inSampleSize *= 2;
+                    decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                    if (decoded != null && version == coverVersion) {
+                        int w = decoded.getWidth(), h = decoded.getHeight();
+                        float scale = 512f / Math.max(w, h);
+                        if (scale < 1f) {
+                            decoded = Bitmap.createScaledBitmap(decoded, Math.max(1, Math.round(w * scale)),
+                                Math.max(1, Math.round(h * scale)), true);
+                        }
+                        try (FileOutputStream out = new FileOutputStream(tmp)) {
+                            if (!decoded.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
+                                throw new IOException("Unable to encode widget cover");
+                            }
+                        }
+                        written = tmp.renameTo(file);
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            Log.w(TAG, "Cover unavailable", e);
+        } finally {
+            if (!written) {
+                tmp.delete();
+                file.delete();
+            }
+        }
+        final Bitmap result = decoded;
+        final boolean saved = written;
+        MAIN.post(() -> {
+            if (version != coverVersion || latest == null) return;
+            cover = result;
+            cachedCover = saved;
+            ctx.getSharedPreferences(WmActivity.PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean("has_art", saved).apply();
+            if (instance != null && result != null) instance.render(false);
+            if (saved) updateWidgets(ctx, true);
+        });
+    }
+
+    static void dispatch(Context context, String command) {
+        Context ctx = context.getApplicationContext();
+        if (!WmActivity.isNativeReady() && !WmActivity.isRunning()) {
+            // A receiver may be the first component after process death. It
+            // cannot bootstrap NativeActivity indirectly on Android 12+.
+            clearStalePlayback(ctx);
+            if (!"pause".equals(command) && !"stop".equals(command)) offerReopen(ctx, command);
+            return;
+        }
+        boolean play = "play".equals(command) || ("toggle".equals(command)
+            && latest != null && !latest.playing);
+        showControls = true;
+        if (instance != null) {
+            if ("pause".equals(command) || "stop".equals(command) || "toggle".equals(command)
+                    || "play".equals(command)) {
+                instance.resumeOnGain = false;
+                if (latest != null && !latest.playing) instance.releaseFocus();
+            }
+            // Promote while the direct user interaction is still current.
+            // The decoder's reply will replace the paused card and request focus.
+            if (play && latest != null && !latest.playing && !instance.foreground) {
+                instance.render(true);
+            }
+        } else {
+            // A detached service can be collected while the audio host remains
+            // alive. Restore the session even for a paused skip or mode change.
+            start(ctx, play);
+        }
+        WmActivity.enqueueMediaCommand(command);
+    }
+
+    static void dismissPaused() {
+        if (latest == null || latest.playing) return;
+        showControls = false;
+        if (instance != null) {
+            MAIN.removeCallbacks(instance.demote);
+            instance.stopForeground(STOP_FOREGROUND_REMOVE);
+            instance.foreground = false;
+            instance.posted = false;
+            instance.stopSelf();
+        }
+    }
+
+    private static PendingIntent open(Context ctx, String command) {
+        Intent intent = new Intent(ctx, WmActivity.class)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (command != null) intent.putExtra(WmActivity.EXTRA_AUTO_CMD, command);
+        return PendingIntent.getActivity(ctx, command == null ? 10 : 16, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static void offerReopen(Context ctx, String cmd) {
+        createChannel(ctx);
+        Notification notice = new Notification.Builder(ctx, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif_walkman).setContentTitle("Walkman")
+            .setContentText("Tap to reopen Walkman and resume controls")
+            .setContentIntent(open(ctx, "toggle".equals(cmd) ? "play" : cmd))
+            .setAutoCancel(true).setOnlyAlertOnce(true).build();
+        notify(ctx, notice);
+    }
+
+    private final BroadcastReceiver noisy = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                dispatchTransport("pause");
+                resumeOnGain = false;
+                if (latest != null && latest.playing) WmActivity.enqueueMediaCommand("pause");
+                else releaseFocus();
             }
         }
     };
 
-    private final AudioManager.OnAudioFocusChangeListener focusListener =
-        new AudioManager.OnAudioFocusChangeListener() {
-            @Override
-            public void onAudioFocusChange(int focusChange) {
-                if (focusChange == AudioManager.AUDIOFOCUS_LOSS
-                    || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                    if (curPlaying) {
-                        pausedByFocusLoss = (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
-                        dispatchTransport("pause");
-                    }
-                } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-                    if (pausedByFocusLoss) {
-                        pausedByFocusLoss = false;
-                        dispatchTransport("play");
-                    }
-                }
+    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
+        if (instance != this) return;
+        if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            if (resumeOnGain) {
+                resumeOnGain = false;
+                haveFocus = true;
+                WmActivity.enqueueMediaCommand("play");
             }
-        };
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS
+                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            if (!haveFocus && !resumeOnGain) return;
+            boolean active = latest != null && latest.playing;
+            resumeOnGain = change != AudioManager.AUDIOFOCUS_LOSS && (active || resumeOnGain);
+            if (active) WmActivity.enqueueMediaCommand("pause");
+            if (!resumeOnGain) releaseFocus();
+        }
+    };
 
-    @Override
-    public void onCreate() {
+    @Override public void onCreate() {
         super.onCreate();
-        INSTANCE = this;
-        createChannel();
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-
-        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-        if (pm != null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wm:playback");
+        createChannel(this);
+        audio = getSystemService(AudioManager.class);
+        focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setOnAudioFocusChangeListener(focusListener, MAIN).build();
+        PowerManager power = getSystemService(PowerManager.class);
+        if (power != null) {
+            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wm:playback");
             wakeLock.setReferenceCounted(false);
         }
-
-        mediaSession = new MediaSession(this, "WalkmanSession");
-        mediaSession.setCallback(new MediaSession.Callback() {
-            @Override
-            public void onPlay() {
-                dispatchTransport("play");
-            }
-
-            @Override
-            public void onPause() {
-                dispatchTransport("pause");
-            }
-
-            @Override
-            public void onSkipToNext() {
-                dispatchTransport("next");
-            }
-
-            @Override
-            public void onSkipToPrevious() {
-                dispatchTransport("prev");
-            }
-
-            @Override
-            public void onStop() {
-                dispatchTransport("pause");
-            }
-
-            @Override
-            public void onSeekTo(long pos) {
-                dispatchTransport("seek:" + pos);
-            }
-
-            @Override
-            public void onCustomAction(String action, Bundle extras) {
-                if (CUSTOM_ACTION_SHUFFLE.equals(action)) {
-                    dispatchTransport("shuffle");
-                } else if (CUSTOM_ACTION_REPEAT.equals(action)) {
-                    dispatchTransport("repeat");
-                }
-            }
-        });
-        mediaSession.setActive(true);
-
-        IntentFilter noisyFilter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(noisyReceiver, noisyFilter, Context.RECEIVER_NOT_EXPORTED);
+        session = new MediaSession(this, "WalkmanSession");
+        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+            | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        session.setSessionActivity(open(this, null));
+        ComponentName receiver = new ComponentName(this, WmMediaButtonReceiver.class);
+        if (Build.VERSION.SDK_INT >= 31) {
+            session.setMediaButtonBroadcastReceiver(receiver);
         } else {
-            registerReceiver(noisyReceiver, noisyFilter);
+            // On API 26–30 Android fills EXTRA_KEY_EVENT into this explicit
+            // broadcast. Only this legacy system pending intent needs fill-in.
+            Intent button = new Intent(Intent.ACTION_MEDIA_BUTTON).setComponent(receiver);
+            session.setMediaButtonReceiver(PendingIntent.getBroadcast(this, 17, button,
+                PendingIntent.FLAG_UPDATE_CURRENT));
         }
+        session.setCallback(new MediaSession.Callback() {
+            private void send(String cmd) { dispatch(WmMediaService.this, cmd); }
+            @Override public boolean onMediaButtonEvent(Intent intent) {
+                return WmMediaButtonReceiver.mediaButton(WmMediaService.this, intent)
+                    || super.onMediaButtonEvent(intent);
+            }
+            @Override public void onPlay() { send("play"); }
+            @Override public void onPause() { send("pause"); }
+            @Override public void onSkipToNext() { send("next"); }
+            @Override public void onSkipToPrevious() { send("prev"); }
+            @Override public void onStop() { send("stop"); }
+            @Override public void onSeekTo(long pos) { send("seek:" + Math.max(0, pos)); }
+            @Override public void onCustomAction(String action, Bundle extras) {
+                if (CUSTOM_SHUFFLE.equals(action)) send("shuffle");
+                if (CUSTOM_REPEAT.equals(action)) send("repeat");
+            }
+        }, MAIN);
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(noisy, filter);
         noisyRegistered = true;
+        instance = this;
     }
 
-    private void dispatchTransport(String cmd) {
-        WmActivity.enqueueMediaCommand(cmd);
-        if (!WmActivity.isRunning()) {
-            Intent launch = new Intent(this, WmActivity.class);
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            launch.putExtra(WmActivity.EXTRA_AUTO_CMD, cmd);
-            try {
-                startActivity(launch);
-            } catch (Throwable ignored) {
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        startPending = false;
+        if (latest == null) {
+            if (intent == null) {
+                // Sticky restart with no Rust engine. Do not resurrect old audio.
+                clearStalePlayback(this);
+                stopSelf(startId);
+                return START_NOT_STICKY;
             }
+            return START_NOT_STICKY;
         }
+        render(intent != null && intent.getBooleanExtra("foreground", false));
+        return foreground && latest.playing ? START_STICKY : START_NOT_STICKY;
     }
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = (intent != null && intent.getAction() != null)
-            ? intent.getAction()
-            : ACTION_UPDATE;
-
-        if (ACTION_PREV.equals(action)) {
-            dispatchTransport("prev");
-            return START_STICKY;
-        }
-        if (ACTION_NEXT.equals(action)) {
-            dispatchTransport("next");
-            return START_STICKY;
-        }
-        if (ACTION_TOGGLE.equals(action)) {
-            dispatchTransport("toggle");
-            return START_STICKY;
-        }
-        if (ACTION_PLAY.equals(action)) {
-            dispatchTransport("play");
-            return START_STICKY;
-        }
-        if (ACTION_PAUSE.equals(action)) {
-            dispatchTransport("pause");
-            return START_STICKY;
-        }
-        if (ACTION_SHUFFLE.equals(action)) {
-            dispatchTransport("shuffle");
-            return START_STICKY;
-        }
-        if (ACTION_REPEAT.equals(action)) {
-            dispatchTransport("repeat");
-            return START_STICKY;
-        }
-
-        String title = curTitle;
-        String artist = curArtist;
-        String format = curFormat;
-        boolean playing = curPlaying;
-        long posMs = curPosMs;
-        long durMs = curDurMs;
-        boolean shuffled = curShuffled;
-        int repeatMode = curRepeat;
-
-        if (intent != null) {
-            title = nonEmpty(intent.getStringExtra("title"), title);
-            artist = nonEmpty(intent.getStringExtra("artist"), artist);
-            String fmt = intent.getStringExtra("format");
-            format = (fmt != null) ? fmt : format;
-            playing = intent.getBooleanExtra("playing", playing);
-            posMs = intent.getLongExtra("pos_ms", posMs);
-            durMs = intent.getLongExtra("dur_ms", durMs);
-            shuffled = intent.getBooleanExtra("shuffled", shuffled);
-            repeatMode = intent.getIntExtra("repeat", repeatMode);
-        } else {
-            SharedPreferences prefs = getSharedPreferences(WmActivity.PREFS_NAME, Context.MODE_PRIVATE);
-            title = prefs.getString("title", title);
-            artist = prefs.getString("artist", artist);
-            format = prefs.getString("format", format);
-            playing = prefs.getBoolean("playing", false);
-            posMs = prefs.getLong("pos_ms", 0);
-            durMs = prefs.getLong("dur_ms", 0);
-            shuffled = prefs.getBoolean("shuffled", false);
-            repeatMode = prefs.getInt("repeat", 0);
-        }
-
-        applyState(title, artist, format, playing, posMs, durMs, shuffled, repeatMode);
-        return START_STICKY;
+    @Override public void onTaskRemoved(Intent intent) {
+        // stopWithTask=false keeps the live audio host. A paused card must not
+        // be promoted again just because the user dismissed the Activity.
+        if (latest != null && latest.playing && !foreground) render(true);
+        super.onTaskRemoved(intent);
     }
 
-    private void applyState(
-        String title,
-        String artist,
-        String format,
-        boolean playing,
-        long posMs,
-        long durMs,
-        boolean shuffled,
-        int repeatMode
-    ) {
-        curTitle = nonEmpty(title, curTitle);
-        curArtist = nonEmpty(artist, curArtist);
-        curFormat = (format != null) ? format : curFormat;
-        curPlaying = playing;
-        curPosMs = Math.max(0L, posMs);
-        curDurMs = Math.max(0L, durMs);
-        curShuffled = shuffled;
-        curRepeat = Math.max(0, Math.min(2, repeatMode));
-
-        updatePowerAndFocus(curPlaying);
-        Bitmap cover = loadCoverBitmap(256);
-        updateMediaSession(cover);
-        Notification notif = buildNotification(cover);
-
-        if (!inForeground) {
-            try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-                } else {
-                    startForeground(NOTIF_ID, notif);
-                }
-                inForeground = true;
-            } catch (Throwable ignored) {
-                notifyFallback(notif);
-            }
-        } else {
-            // Already running as Foreground Service: NotificationManager.notify updates
-            // cleanly from ANY background/locked state without Android 12-15 FGS exceptions!
-            notifyFallback(notif);
+    private final Runnable demote = () -> {
+        if (instance == this && foreground && latest != null && !latest.playing) {
+            stopForeground(STOP_FOREGROUND_DETACH);
+            foreground = false;
         }
+    };
 
-        WmCassetteWidget.updateAll(this);
-        WmStandardWidget.updateAll(this);
-    }
-
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
-        try {
-            Bitmap cover = loadCoverBitmap(256);
-            Notification notif = buildNotification(cover);
-            if (!inForeground) {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-                } else {
-                    startForeground(NOTIF_ID, notif);
-                }
-                inForeground = true;
-            } else {
-                notifyFallback(notif);
-            }
-        } catch (Throwable ignored) {
+    private void render(boolean foregroundStart) {
+        State s = latest;
+        if (s == null) return;
+        boolean metadataChanged = !s.sameTrack(displayed) || displayedCover != cover;
+        boolean controlsChanged = !s.sameControls(displayed);
+        if (metadataChanged) {
+            MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, s.title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, s.artist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, s.album)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, s.title)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, s.artist)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION, s.album)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, s.duration);
+            if (cover != null) meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cover);
+            session.setMetadata(meta.build());
         }
-    }
-
-    private void notifyFallback(Notification notif) {
-        try {
-            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                nm.notify(NOTIF_ID, notif);
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private void updatePowerAndFocus(boolean playing) {
-        if (wakeLock != null) {
-            try {
-                if (playing && !wakeLock.isHeld()) {
-                    wakeLock.acquire(6L * 60L * 60L * 1000L);
-                } else if (!playing && wakeLock.isHeld()) {
-                    wakeLock.release();
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        if (audioManager != null && Build.VERSION.SDK_INT >= 26) {
-            try {
-                if (playing) {
-                    if (focusRequest == null) {
-                        AudioAttributes attrs = new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build();
-                        focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                            .setAudioAttributes(attrs)
-                            .setOnAudioFocusChangeListener(focusListener)
-                            .build();
-                    }
-                    audioManager.requestAudioFocus(focusRequest);
-                } else if (focusRequest != null && !pausedByFocusLoss) {
-                    audioManager.abandonAudioFocusRequest(focusRequest);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private int shuffleIconRes() {
-        return curShuffled ? R.drawable.ic_notif_shuffle_on : R.drawable.ic_notif_shuffle_off;
-    }
-
-    private String shuffleLabel() {
-        return curShuffled ? "Shuffle on" : "Shuffle off";
-    }
-
-    private int repeatIconRes() {
-        if (curRepeat == 2) {
-            return R.drawable.ic_notif_repeat_one;
-        }
-        if (curRepeat == 1) {
-            return R.drawable.ic_notif_repeat_all;
-        }
-        return R.drawable.ic_notif_repeat_off;
-    }
-
-    private String repeatLabel() {
-        if (curRepeat == 2) {
-            return "Repeat once";
-        }
-        if (curRepeat == 1) {
-            return "Repeat all";
-        }
-        return "Repeat off";
-    }
-
-    private void updateMediaSession(Bitmap cover) {
-        if (mediaSession == null) {
-            return;
-        }
-        MediaMetadata.Builder meta = new MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, curTitle)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, curArtist)
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, Math.max(0L, curDurMs));
-        if (cover != null) {
-            meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cover);
-        }
-        mediaSession.setMetadata(meta.build());
-
-        long actions = PlaybackState.ACTION_PLAY
-            | PlaybackState.ACTION_PAUSE
-            | PlaybackState.ACTION_PLAY_PAUSE
-            | PlaybackState.ACTION_SKIP_TO_NEXT
-            | PlaybackState.ACTION_SKIP_TO_PREVIOUS
-            | PlaybackState.ACTION_STOP
-            | PlaybackState.ACTION_SEEK_TO;
-        int state = curPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
-        float speed = curPlaying ? 1.0f : 0.0f;
-
-        PlaybackState.CustomAction shuffleCustom = new PlaybackState.CustomAction.Builder(
-            CUSTOM_ACTION_SHUFFLE,
-            shuffleLabel(),
-            shuffleIconRes()
-        ).build();
-
-        PlaybackState.CustomAction repeatCustom = new PlaybackState.CustomAction.Builder(
-            CUSTOM_ACTION_REPEAT,
-            repeatLabel(),
-            repeatIconRes()
-        ).build();
-
-        PlaybackState pb = new PlaybackState.Builder()
+        long actions = (s.playing ? PlaybackState.ACTION_PAUSE : PlaybackState.ACTION_PLAY)
+            | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
+            | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SKIP_TO_NEXT;
+        if (s.duration > 0) actions |= PlaybackState.ACTION_SEEK_TO;
+        // Use the time of the meter sample, including when an artwork decode
+        // finishes later. Rebuilding a card must never rewind its clock.
+        PlaybackState playback = new PlaybackState.Builder()
             .setActions(actions)
-            .setState(state, Math.max(0L, curPosMs), speed)
-            .addCustomAction(shuffleCustom)
-            .addCustomAction(repeatCustom)
+            .setState(s.playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                s.position, s.playing ? 1f : 0f, s.measuredAt)
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                CUSTOM_SHUFFLE, shuffleLabel(s), shuffleIcon(s)).build())
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                CUSTOM_REPEAT, repeatLabel(s), repeatIcon(s)).build())
             .build();
-        mediaSession.setPlaybackState(pb);
-    }
+        session.setPlaybackState(playback);
+        if (!session.isActive()) session.setActive(true);
+        displayed = s;
+        displayedCover = cover;
 
-    private Notification buildNotification(Bitmap cover) {
-        Intent openIntent = new Intent(this, WmActivity.class);
-        openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent contentPi = PendingIntent.getActivity(
-            this,
-            10,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-
-        Notification.Action shuffleAct = new Notification.Action.Builder(
-            Icon.createWithResource(this, shuffleIconRes()),
-            shuffleLabel(),
-            serviceActionIntent(ACTION_SHUFFLE, 14)
-        ).build();
-
-        Notification.Action prevAct = new Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_prev),
-            "Previous",
-            serviceActionIntent(ACTION_PREV, 11)
-        ).build();
-
-        Notification.Action toggleAct = new Notification.Action.Builder(
-            Icon.createWithResource(
-                this,
-                curPlaying ? R.drawable.ic_notif_pause : R.drawable.ic_notif_play
-            ),
-            curPlaying ? "Pause" : "Play",
-            serviceActionIntent(ACTION_TOGGLE, 12)
-        ).build();
-
-        Notification.Action nextAct = new Notification.Action.Builder(
-            Icon.createWithResource(this, R.drawable.ic_notif_next),
-            "Next",
-            serviceActionIntent(ACTION_NEXT, 13)
-        ).build();
-
-        Notification.Action repeatAct = new Notification.Action.Builder(
-            Icon.createWithResource(this, repeatIconRes()),
-            repeatLabel(),
-            serviceActionIntent(ACTION_REPEAT, 15)
-        ).build();
-
-        Notification.MediaStyle style = new Notification.MediaStyle()
-            .setMediaSession(mediaSession.getSessionToken())
-            .setShowActionsInCompactView(1, 2, 3);
-
-        Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notif_walkman)
-            .setContentTitle(curTitle)
-            .setContentText(curArtist)
-            .setContentIntent(contentPi)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .setColor(0xFF14161B)
-            .addAction(shuffleAct)
-            .addAction(prevAct)
-            .addAction(toggleAct)
-            .addAction(nextAct)
-            .addAction(repeatAct)
-            .setStyle(style);
-
-        if (curFormat != null && !curFormat.isEmpty()) {
-            b.setSubText(curFormat);
-        }
-        if (cover != null) {
-            b.setLargeIcon(cover);
-        }
-        return b.build();
-    }
-
-    private PendingIntent serviceActionIntent(String action, int reqCode) {
-        Intent i = new Intent(this, WmMediaService.class);
-        i.setAction(action);
-        return PendingIntent.getService(
-            this,
-            reqCode,
-            i,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-    }
-
-    private Bitmap loadCoverBitmap(int maxDim) {
-        try {
-            File f = new File(getCacheDir(), WmActivity.COVER_FILE);
-            if (!f.isFile() || f.length() == 0) {
-                return null;
-            }
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(f.getAbsolutePath(), bounds);
-            int sample = 1;
-            int maxSide = Math.max(bounds.outWidth, bounds.outHeight);
-            while (maxSide / (sample * 2) >= maxDim) {
-                sample *= 2;
-            }
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            return BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private void createChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID,
-                    "Walkman Playback",
-                    NotificationManager.IMPORTANCE_LOW
-                );
-                ch.setDescription("Walkman playback controls and now playing status");
-                ch.setShowBadge(false);
-                ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                nm.createNotificationChannel(ch);
-            }
-        }
-    }
-
-    private static String nonEmpty(String s, String fallback) {
-        return (s != null && !s.isEmpty()) ? s : fallback;
-    }
-
-    @Override
-    public void onDestroy() {
-        if (INSTANCE == this) {
-            INSTANCE = null;
-        }
-        inForeground = false;
-        updatePowerAndFocus(false);
-        if (noisyRegistered) {
+        if ((s.playing || foregroundStart) && !foreground) {
             try {
-                unregisterReceiver(noisyReceiver);
-            } catch (Throwable ignored) {
+                Notification card = notification(s);
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(NOTIF_ID, card, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(NOTIF_ID, card);
+                }
+                foreground = true;
+                posted = true;
+            } catch (RuntimeException denied) {
+                Log.w(TAG, "Cannot enter media playback foreground", denied);
+                if (s.playing) WmActivity.enqueueMediaCommand("pause");
+                if (foregroundStart) stopSelf();
+                return;
             }
-            noisyRegistered = false;
+        } else if ((showControls || foreground) && (!posted || metadataChanged || controlsChanged)) {
+            posted = notify(this, notification(s));
         }
-        if (mediaSession != null) {
-            mediaSession.setActive(false);
-            mediaSession.release();
-            mediaSession = null;
+
+        if (s.playing) {
+            MAIN.removeCallbacks(demote);
+            // targetSdk 35 requires a visible app or foreground service first.
+            if (!haveFocus && !resumeOnGain) {
+                try {
+                    haveFocus = audio != null && audio.requestAudioFocus(focus)
+                        == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                } catch (RuntimeException failure) {
+                    Log.w(TAG, "Audio focus unavailable", failure);
+                }
+                if (!haveFocus) {
+                    WmActivity.enqueueMediaCommand("pause");
+                    return;
+                }
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(6L * 60 * 60 * 1000);
+        } else {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            if (!resumeOnGain) releaseFocus();
+            if (foreground && (controlsChanged || foregroundStart)) {
+                MAIN.removeCallbacks(demote);
+                MAIN.postDelayed(demote, PAUSE_GRACE_MS);
+            }
+        }
+    }
+
+    private void releaseFocus() {
+        if (haveFocus && audio != null) {
+            haveFocus = false;
+            audio.abandonAudioFocusRequest(focus);
+        }
+        resumeOnGain = false;
+    }
+
+    private static int shuffleIcon(State s) {
+        return s.shuffled ? R.drawable.ic_notif_shuffle_on : R.drawable.ic_notif_shuffle_off;
+    }
+
+    private static String shuffleLabel(State s) {
+        return s.shuffled ? "Shuffle on" : "Shuffle off";
+    }
+
+    private static int repeatIcon(State s) {
+        return s.repeat == 2 ? R.drawable.ic_notif_repeat_one :
+            s.repeat == 1 ? R.drawable.ic_notif_repeat_all : R.drawable.ic_notif_repeat_off;
+    }
+
+    private static String repeatLabel(State s) {
+        return s.repeat == 2 ? "Repeat one" : s.repeat == 1 ? "Repeat all" : "Repeat off";
+    }
+
+    private Notification.Action action(int icon, String label, String command, int code) {
+        return new Notification.Action.Builder(Icon.createWithResource(this, icon), label,
+            WmMediaButtonReceiver.actionIntent(this, command, code)).build();
+    }
+
+    private Notification notification(State s) {
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif_walkman)
+            .setContentTitle(s.title).setContentText(s.artist)
+            .setContentIntent(open(this, null))
+            .setDeleteIntent(WmMediaButtonReceiver.actionIntent(this, ACTION_DISMISS, 18))
+            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOngoing(s.playing).setOnlyAlertOnce(true).setShowWhen(false)
+            .setColor(0xFFE5C486)
+            .addAction(action(shuffleIcon(s), shuffleLabel(s), ACTION_SHUFFLE, 14))
+            .addAction(action(R.drawable.ic_notif_prev, "Previous", ACTION_PREV, 11))
+            .addAction(action(s.playing ? R.drawable.ic_notif_pause : R.drawable.ic_notif_play,
+                s.playing ? "Pause" : "Play", ACTION_TOGGLE, 12))
+            .addAction(action(R.drawable.ic_notif_next, "Next", ACTION_NEXT, 13))
+            .addAction(action(repeatIcon(s), repeatLabel(s), ACTION_REPEAT, 15))
+            .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
+                .setShowActionsInCompactView(1, 2, 3));
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        if (!s.format.isEmpty()) builder.setSubText(s.format);
+        if (cover != null) builder.setLargeIcon(cover);
+        return builder.build();
+    }
+
+    private static void createChannel(Context ctx) {
+        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Walkman Playback",
+            NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription("Walkman playback controls and now playing status");
+        channel.setShowBadge(false);
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        ctx.getSystemService(NotificationManager.class).createNotificationChannel(channel);
+    }
+
+    private static boolean notify(Context ctx, Notification notification) {
+        try {
+            ctx.getSystemService(NotificationManager.class).notify(NOTIF_ID, notification);
+            return true;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Cannot post playback notification", error);
+            return false;
+        }
+    }
+
+    @Override public void onDestroy() {
+        MAIN.removeCallbacks(demote);
+        if (instance == this) instance = null;
+        startPending = false;
+        releaseFocus();
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (noisyRegistered) unregisterReceiver(noisy);
+        if (session != null) {
+            session.setActive(false);
+            session.release();
         }
         super.onDestroy();
     }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    @Override public IBinder onBind(Intent intent) { return null; }
 }

@@ -31,8 +31,11 @@ public class WmActivity extends NativeActivity {
     private static final int REQ_UNKNOWN_SOURCES = 703;
     private static final ConcurrentLinkedQueue<String> PICKED_FOLDERS = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<String> MEDIA_COMMANDS = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<String> TAPE_KEYS = new ConcurrentLinkedQueue<>();
+    private static volatile boolean TAPE_VOLUME_TRANSPORT = false;
     private static volatile boolean RUNNING = false;
     private static volatile boolean FOREGROUND = false;
+    private static volatile boolean NATIVE_READY = false;
     private static volatile long UPDATE_DONE_BYTES = 0L;
     private static volatile long UPDATE_TOTAL_BYTES = 0L;
     private static volatile int UPDATE_PHASE = 0; // 0=idle, 1=downloading, 2=launched, 3=error
@@ -49,17 +52,54 @@ public class WmActivity extends NativeActivity {
         return FOREGROUND;
     }
 
+    public static void setNativeReady(boolean ready) {
+        NATIVE_READY = ready;
+    }
+
+    public static boolean isNativeReady() {
+        return NATIVE_READY;
+    }
+
     public static String pollPickedFolder() {
         return PICKED_FOLDERS.poll();
     }
 
-    public static void enqueueMediaCommand(String cmd) {
-        if (cmd != null && !cmd.isEmpty()) {
-            MEDIA_COMMANDS.add(cmd);
-            try {
-                nativeWakeMediaController();
-            } catch (Throwable ignored) {
+    public static void setTapeVolumeTransport(boolean enabled) {
+        TAPE_VOLUME_TRANSPORT = enabled;
+        if (!enabled) {
+            TAPE_KEYS.clear();
+        }
+    }
+
+    public static String pollTapeKey() {
+        return TAPE_KEYS.poll();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (TAPE_VOLUME_TRANSPORT && FOREGROUND && event != null) {
+            int code = event.getKeyCode();
+            if (code == android.view.KeyEvent.KEYCODE_VOLUME_UP
+                || code == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN
+                    && event.getRepeatCount() == 0) {
+                    TAPE_KEYS.add(code == android.view.KeyEvent.KEYCODE_VOLUME_UP ? "play" : "stop");
+                }
+                return true;
             }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    public static void enqueueMediaCommand(String cmd) {
+        if (!WmMediaButtonReceiver.isCommand(cmd)) {
+            return;
+        }
+        MEDIA_COMMANDS.add(cmd);
+        try {
+            nativeWakeMediaController();
+        } catch (UnsatisfiedLinkError loadingNativeActivity) {
+            // Startup commands remain queued for the supervisor's first drain.
         }
     }
 
@@ -70,35 +110,14 @@ public class WmActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        FOREGROUND = false;
         RUNNING = true;
         handleLaunchIntent(getIntent());
         ensurePersistentService();
     }
 
     private void ensurePersistentService() {
-        if (WmMediaService.isRunning()) {
-            return;
-        }
-        try {
-            Context ctx = getApplicationContext();
-            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            Intent svc = new Intent(ctx, WmMediaService.class);
-            svc.setAction(WmMediaService.ACTION_UPDATE);
-            svc.putExtra("title", prefs.getString("title", "Walkman"));
-            svc.putExtra("artist", prefs.getString("artist", "Ready to play"));
-            svc.putExtra("format", prefs.getString("format", "WALKMAN"));
-            svc.putExtra("playing", prefs.getBoolean("playing", false));
-            svc.putExtra("pos_ms", prefs.getLong("pos_ms", 0L));
-            svc.putExtra("dur_ms", prefs.getLong("dur_ms", 0L));
-            svc.putExtra("shuffled", prefs.getBoolean("shuffled", false));
-            svc.putExtra("repeat", prefs.getInt("repeat", 0));
-            if (Build.VERSION.SDK_INT >= 26) {
-                ctx.startForegroundService(svc);
-            } else {
-                ctx.startService(svc);
-            }
-        } catch (Throwable ignored) {
-        }
+        WmMediaService.onActivityStart(getApplicationContext());
     }
 
     public boolean isIgnoringBatteryOptimizations() {
@@ -148,6 +167,8 @@ public class WmActivity extends NativeActivity {
     @Override
     protected void onPause() {
         FOREGROUND = false;
+        TAPE_VOLUME_TRANSPORT = false;
+        TAPE_KEYS.clear();
         super.onPause();
     }
 
@@ -155,6 +176,8 @@ public class WmActivity extends NativeActivity {
     protected void onDestroy() {
         FOREGROUND = false;
         RUNNING = false;
+        TAPE_VOLUME_TRANSPORT = false;
+        TAPE_KEYS.clear();
         super.onDestroy();
     }
 
@@ -169,6 +192,30 @@ public class WmActivity extends NativeActivity {
         }
     }
 
+    public static void updateMediaNotificationFromContext(
+        final Context rawCtx,
+        final long trackId,
+        final String title,
+        final String artist,
+        final String album,
+        final String format,
+        final boolean playing,
+        final long posMs,
+        final long durMs,
+        final byte[] artBytes,
+        final boolean artChanged,
+        final boolean shuffled,
+        final int repeatMode
+    ) {
+        if (rawCtx == null) {
+            return;
+        }
+        // The service serializes session state and cover invalidation independently
+        // of the Activity lifetime. A null cover on a new track clears widget_cover.jpg.
+        WmMediaService.publish(rawCtx.getApplicationContext(), trackId, title, artist, album,
+            format, playing, posMs, durMs, artBytes, artChanged, shuffled, repeatMode);
+    }
+
     public void updateMediaNotification(
         final String title,
         final String artist,
@@ -180,77 +227,8 @@ public class WmActivity extends NativeActivity {
         final boolean shuffled,
         final int repeatMode
     ) {
-        try {
-            final Context ctx = getApplicationContext();
-            String safeTitle = (title == null || title.isEmpty()) ? "Walkman" : title;
-            String safeArtist = (artist == null || artist.isEmpty()) ? "Unknown artist" : artist;
-            String safeFormat = (format == null) ? "" : format;
-
-            if (artBytes != null && artBytes.length > 0) {
-                File cover = new File(ctx.getCacheDir(), COVER_FILE);
-                File tmp = new File(ctx.getCacheDir(), COVER_FILE + ".tmp");
-                try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                    fos.write(artBytes);
-                }
-                if (!tmp.renameTo(cover)) {
-                    try (FileOutputStream fos = new FileOutputStream(cover)) {
-                        fos.write(artBytes);
-                    }
-                    tmp.delete();
-                }
-            }
-
-            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            prefs.edit()
-                .putString("title", safeTitle)
-                .putString("artist", safeArtist)
-                .putString("format", safeFormat)
-                .putBoolean("playing", playing)
-                .putLong("pos_ms", posMs)
-                .putLong("dur_ms", durMs)
-                .putBoolean("shuffled", shuffled)
-                .putInt("repeat", repeatMode)
-                .putBoolean("has_art", artBytes != null && artBytes.length > 0)
-                .apply();
-
-            if (!WmMediaService.updateInProcess(
-                safeTitle,
-                safeArtist,
-                safeFormat,
-                playing,
-                posMs,
-                durMs,
-                shuffled,
-                repeatMode
-            )) {
-                Intent svc = new Intent(ctx, WmMediaService.class);
-                svc.setAction(WmMediaService.ACTION_UPDATE);
-                svc.putExtra("title", safeTitle);
-                svc.putExtra("artist", safeArtist);
-                svc.putExtra("format", safeFormat);
-                svc.putExtra("playing", playing);
-                svc.putExtra("pos_ms", posMs);
-                svc.putExtra("dur_ms", durMs);
-                svc.putExtra("shuffled", shuffled);
-                svc.putExtra("repeat", repeatMode);
-
-                try {
-                    if (Build.VERSION.SDK_INT >= 26) {
-                        ctx.startForegroundService(svc);
-                    } else {
-                        ctx.startService(svc);
-                    }
-                } catch (Throwable ignored) {
-                    try {
-                        ctx.startService(svc);
-                    } catch (Throwable ignored2) {
-                    }
-                }
-                WmCassetteWidget.updateAll(ctx);
-                WmStandardWidget.updateAll(ctx);
-            }
-        } catch (Throwable ignored) {
-        }
+        updateMediaNotificationFromContext(getApplicationContext(), -1L, title, artist, "",
+            format, playing, posMs, durMs, artBytes, true, shuffled, repeatMode);
     }
 
     public void pickFolder() {
@@ -389,7 +367,7 @@ public class WmActivity extends NativeActivity {
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(12000);
             conn.setReadTimeout(15000);
-            conn.setRequestProperty("User-Agent", "OpenWalkman/1.5.0");
+            conn.setRequestProperty("User-Agent", "OpenWalkman/1.5.1");
             conn.setRequestProperty("Accept", "application/vnd.github+json");
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
@@ -412,7 +390,11 @@ public class WmActivity extends NativeActivity {
         }
     }
 
-    public static byte[] httpsGetBytes(String urlStr, String accept, int maxBytes) {
+    /**
+     * Fetches HTTPS bytes and prefixes a 2-byte big-endian HTTP status code so native callers
+     * can distinguish HTTP 200, 404, and 429 cleanly. Returns null on transport/IO failure.
+     */
+    public static byte[] httpsGetBytesWithStatus(String urlStr, String accept, int maxBytes) {
         HttpURLConnection conn = null;
         try {
             URL url = new URL(urlStr);
@@ -420,22 +402,24 @@ public class WmActivity extends NativeActivity {
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(6000);
             conn.setReadTimeout(8000);
-            conn.setRequestProperty("User-Agent", "OpenWalkman/1.5.0");
+            conn.setRequestProperty("User-Agent", "OpenWalkman/1.5.1");
             if (accept != null && !accept.isEmpty()) {
                 conn.setRequestProperty("Accept", accept);
             }
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
-                return null;
+                return new byte[] { (byte) ((code >> 8) & 0xFF), (byte) (code & 0xFF) };
             }
             int cap = Math.max(4096, Math.min(maxBytes, 4 * 1024 * 1024));
             try (InputStream is = new BufferedInputStream(conn.getInputStream());
                  ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                baos.write((code >> 8) & 0xFF);
+                baos.write(code & 0xFF);
                 byte[] buf = new byte[8192];
                 int n;
                 while ((n = is.read(buf)) > 0) {
                     baos.write(buf, 0, n);
-                    if (baos.size() > cap) return null;
+                    if (baos.size() - 2 > cap) return null;
                 }
                 return baos.toByteArray();
             }
@@ -444,6 +428,20 @@ public class WmActivity extends NativeActivity {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    public static byte[] httpsGetBytes(String urlStr, String accept, int maxBytes) {
+        byte[] framed = httpsGetBytesWithStatus(urlStr, accept, maxBytes);
+        if (framed == null || framed.length < 2) {
+            return null;
+        }
+        int code = ((framed[0] & 0xFF) << 8) | (framed[1] & 0xFF);
+        if (code < 200 || code >= 300) {
+            return null;
+        }
+        byte[] body = new byte[framed.length - 2];
+        System.arraycopy(framed, 2, body, 0, body.length);
+        return body;
     }
 
     public static long getUpdateDownloadBytes() {

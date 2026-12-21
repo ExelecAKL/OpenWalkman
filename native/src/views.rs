@@ -920,125 +920,7 @@ impl App {
         }
     }
     pub(super) fn tape(&mut self, c: &Canvas) {
-        // Modern Architectural Sony Walkman Metal Master Cassette Deck (identical to Android Cassette Widget!)
-        let (_, colors) = self.lib.cover(c.p.ctx(), &self.song().cover.clone());
-        let shell_tex = self.icon_tex(c.p.ctx(), "cassette_shell");
-        let reel_tex = self.icon_tex(c.p.ctx(), "cassette_reel");
-
-        // Top navigation bar
-        self.arrow(c);
-        c.weight("SST Bold")
-            .label(57., 29., 150., 18., WHITE, "Cassette deck", false);
-        c.weight("SST Medium").label(
-            200.,
-            29.,
-            142.,
-            11.,
-            GOLD,
-            &self.song().label(),
-            true,
-        );
-
-        let dur = self.song().duration().max(0.001);
-        let frac = (self.position / dur).clamp(0.0, 1.0) as f32;
-
-        // 1:1 Remastered Sony Metal Master 46 Ceramic Composite cassette (1155 x 720)
-        let cw = 336.;
-        let ch = cw * (720. / 1155.); // 209.45 dp
-        let cx = 180.;
-        let cy = (c.h * 0.36).clamp(168., 240.);
-
-        // Subtle studio ambient bloom behind the ceramic cassette shell
-        c.ambient_ellipse(
-            c.at(cx, cy),
-            cw * 0.62 * c.s,
-            ch * 0.72 * c.s,
-            mix(colors[0], GOLD, 0.48),
-            0.16,
-        );
-        // Grounded soft drop shadow beneath the cassette shell
-        for (ext, a) in [(8.0f32, 26u8), (4.0, 44)] {
-            c.fill(
-                cx - cw * 0.5 - ext * 0.4,
-                cy - ch * 0.5 + ext * 0.7,
-                cw + ext * 0.8,
-                ch + ext * 0.4,
-                12.,
-                Color32::from_black_alpha(a),
-            );
-        }
-
-        // 1. Render 1:1 remastered Sony Metal Master 46 ceramic shell
-        c.sprite(&shell_tex, cx, cy, cw, ch, WHITE);
-
-        // 2. Render 1:1 spinning 3-spoke Walkman reels cleanly inside the recessed wells
-        let left_x = cx - cw * 0.5 + cw * (380. / 1155.);
-        let right_x = cx - cw * 0.5 + cw * (775. / 1155.);
-        let reel_y = cy - ch * 0.5 + ch * (330. / 720.);
-        let reel_diam = cw * (145. / 1155.);
-
-        // Smooth rotational physics (smaller spool spins proportionally faster like real Walkman mechanics!)
-        let base_ang = (self.position as f32) * 2.25;
-        let left_ang = -base_ang * (1.0 + 0.28 * frac);
-        let right_ang = -base_ang * (1.28 - 0.28 * frac);
-        let half = (reel_diam * 0.5) * c.s;
-        for (rx, ang) in [(left_x, left_ang), (right_x, right_ang)] {
-            let center = c.at(rx, reel_y);
-            let (sa, ca) = ang.sin_cos();
-            let mut quad = epaint::Mesh::with_texture(reel_tex.id());
-            for (lx, ly, u, v) in [
-                (-half, -half, 0., 0.),
-                (half, -half, 1., 0.),
-                (half, half, 1., 1.),
-                (-half, half, 0., 1.),
-            ] {
-                quad.vertices.push(epaint::Vertex {
-                    pos: center + vec2(lx * ca - ly * sa, lx * sa + ly * ca),
-                    uv: pos2(u, v),
-                    color: WHITE,
-                });
-            }
-            quad.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-            c.p.add(quad);
-        }
-
-        // Clicking directly on the cassette shell toggles Play/Pause with visual pulse!
-        if c.hit(cx - cw * 0.5, cy - ch * 0.5, cw, ch) {
-            self.toggle();
-        }
-
-        // 3. Track Title, Artist & Album metadata cleanly beneath the deck
-        let meta_y = cy + ch * 0.5 + 32.;
-        c.weight("SST Bold").label(
-            24.,
-            meta_y,
-            312.,
-            18.,
-            WHITE,
-            self.song().text("title"),
-            true,
-        );
-        c.weight("SST Medium").label(
-            24.,
-            meta_y + 23.,
-            312.,
-            13.5,
-            rgba(196),
-            self.song().text("artist"),
-            true,
-        );
-        c.label(
-            24.,
-            meta_y + 42.,
-            312.,
-            11.8,
-            DIM,
-            self.song().text("album"),
-            true,
-        );
-
-        // 4. Full Walkman scrub bar & transport controls anchored cleanly at bottom
-        self.transport(c, self.showing_playback());
+        self.tape_portrait(c);
     }
 }
 impl eframe::App for App {
@@ -1137,7 +1019,7 @@ impl eframe::App for App {
                 let g = p.layout(self.message.clone(), font, WHITE, max_text_w * scale);
                 let text_w = (g.size().x / scale).min(max_text_w);
                 let text_h = g.size().y / scale;
-                let pill_w = (text_w + 42.).clamp(124., 324.);
+                let pill_w = (text_w + 34.).clamp(110., 324.);
                 let pill_h = (text_h + 18.).max(36.);
                 let base_y = if self.shell.wide {
                     h - 32. - pill_h
@@ -1178,11 +1060,7 @@ impl eframe::App for App {
                     ),
                     StrokeKind::Inside,
                 );
-                // Leading Walkman gold status pulse dot
-                let dot_x = px + 16.;
-                tc.ambient_glow(tc.at(dot_x, cy), 11. * tc.s, GOLD, 0.28 * alpha);
-                tc.circle(dot_x, cy, 3.0, GOLD);
-                let tx = px + 26.;
+                let tx = cx - text_w * 0.5;
                 let ty = cy - text_h * 0.5;
                 tc.p.galley(tc.at(tx, ty), g, WHITE);
                 // Tap or click anywhere on the toast capsule to dismiss early
@@ -1303,7 +1181,13 @@ impl eframe::App for App {
     }
     #[cfg(not(target_os = "ios"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(any(windows, target_os = "android"))]
+        {
+            self.shell.headset_session = None;
+        }
         self.save();
+        #[cfg(target_os = "android")]
+        super::clear_android_ui_ctx();
     }
     #[cfg(target_os = "ios")]
     fn on_exit(&mut self) {

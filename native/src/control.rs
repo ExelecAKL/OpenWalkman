@@ -1,10 +1,13 @@
 impl App {
     fn refresh_control(&mut self) {
-        self.shell.next_read = self.time + 12.;
+        self.shell.next_read = self.time + 4.;
         self.shell.endpoint = self.active_output_label();
         #[cfg(any(windows, target_os = "android"))]
         {
-            if std::env::var("WM_PREVIEW").as_deref() == Ok("xm-demo") {
+            if matches!(
+                std::env::var("WM_PREVIEW").as_deref(),
+                Ok("xm-demo" | "nc-opt")
+            ) {
                 self.shell.headset = Some(crate::xm::demo());
                 self.codec = "LDAC".into();
                 return;
@@ -12,7 +15,9 @@ impl App {
             if std::env::var_os("WM_PREVIEW").is_some() {
                 return;
             }
-            self.read_headset(None);
+            if let Some(session) = &self.shell.headset_session {
+                session.refresh();
+            }
         }
     }
     fn badge(&mut self, c: &Canvas, x: f32, y: f32, key: &str, h: f32) {
@@ -473,6 +478,180 @@ impl App {
             }
             y += 124.;
         }
+        #[cfg(any(windows, target_os = "android"))]
+        if let Some(opt) = report.as_ref().and_then(|h| h.optimizer.clone()) {
+            let card_h = 94.;
+            let card_feel = b.feel(Id::new("nc-opt-card"), 12., y, 336., card_h, GOLD);
+            b.fill(12., y, 336., card_h, 17., rgba(14));
+            b.p.rect_stroke(
+                b.rect(12., y, 336., card_h),
+                17. * b.s,
+                Stroke::new(0.8 * b.s, mix(rgba(28), GOLD, card_feel.glow * 0.45)),
+                StrokeKind::Inside,
+            );
+            let icon_cx = 40.;
+            let icon_cy = y + card_h * 0.5;
+            b.ambient_glow(
+                b.at(icon_cx, icon_cy),
+                24. * b.s,
+                GOLD,
+                0.10 + 0.08 * card_feel.glow,
+            );
+            b.circle(icon_cx, icon_cy, 19., Color32::from_rgb(28, 29, 34));
+            b.p.circle_stroke(
+                b.at(icon_cx, icon_cy),
+                19. * b.s,
+                Stroke::new(0.9 * b.s, GOLD.gamma_multiply(0.45)),
+            );
+            self.glow_icon(
+                b,
+                "a_mdr_setup_func_icon_nc_optimizer",
+                icon_cx,
+                icon_cy,
+                22.,
+                22.,
+                mix(GOLD, WHITE, card_feel.glow * 0.25),
+                GOLD,
+                0.35 + card_feel.glow * 0.4,
+            );
+            b.weight("SST Medium").label(
+                68.,
+                y + 27.,
+                176.,
+                13.8,
+                WHITE,
+                "Noise Canceling Optimizer",
+                false,
+            );
+            let status_line = if !opt.enabled {
+                "Enable Noise Canceling to optimize".to_owned()
+            } else {
+                let mut parts: Vec<String> = Vec::new();
+                if opt.capability.supports_personal() {
+                    parts.push(if opt.personal_measured == Some(true) {
+                        "Personal · Optimized".into()
+                    } else {
+                        "Personal · Unmeasured".into()
+                    });
+                }
+                if opt.capability.supports_barometric() {
+                    if let Some(atm) = opt.barometric_atm {
+                        parts.push(format!("{atm:.1} atm"));
+                    } else {
+                        parts.push("Pressure · Unmeasured".into());
+                    }
+                }
+                if parts.is_empty() {
+                    "Ready to calibrate".into()
+                } else {
+                    parts.join("   ·   ")
+                }
+            };
+            b.label(
+                68.,
+                y + 49.,
+                178.,
+                11.4,
+                if opt.enabled {
+                    GOLD.gamma_multiply(0.9)
+                } else {
+                    DIM
+                },
+                &status_line,
+                false,
+            );
+            b.label(
+                68.,
+                y + 68.,
+                178.,
+                10.6,
+                rgba(146),
+                "Wear normally to calibrate",
+                false,
+            );
+            let btn_x = 252.;
+            let btn_y = y + (card_h - 32.) * 0.5;
+            let btn_w = 82.;
+            let btn_h = 32.;
+            let btn_feel = b.feel(Id::new("nc-opt-start-btn"), btn_x, btn_y, btn_w, btn_h, GOLD);
+            let btn_fill = if opt.enabled {
+                mix(GOLD, WHITE, btn_feel.hover * 0.14)
+            } else {
+                rgba(28)
+            };
+            if opt.enabled && btn_feel.glow > 0.02 {
+                b.ambient_ellipse(
+                    b.at(btn_x + btn_w * 0.5, btn_y + btn_h * 0.5),
+                    48. * b.s,
+                    22. * b.s,
+                    GOLD,
+                    0.22 * btn_feel.glow,
+                );
+            }
+            b.fill(btn_x, btn_y, btn_w, btn_h, 16., btn_fill);
+            let cta = if opt.personal_measured == Some(true) || opt.barometric_atm.is_some() {
+                "Optimize"
+            } else {
+                "Start"
+            };
+            b.weight("SST Bold").label(
+                btn_x,
+                btn_y + btn_h * 0.5,
+                btn_w,
+                12.2,
+                if opt.enabled {
+                    Color32::from_rgb(24, 19, 10)
+                } else {
+                    DIM
+                },
+                cta,
+                true,
+            );
+            if btn_feel.clicked && opt.enabled {
+                self.open_nc_opt_modal();
+                self.start_nc_optimizer(b.p.ctx());
+            } else if card_feel.clicked && !btn_feel.clicked {
+                self.open_nc_opt_modal();
+            }
+            y += card_h + 10.;
+        } else if report.as_ref().is_some_and(|h| h.has_auto_nc_optimizer()) {
+            let pill_h = 46.;
+            b.fill(12., y, 336., pill_h, 15., rgba(14));
+            b.p.rect_stroke(
+                b.rect(12., y, 336., pill_h),
+                15. * b.s,
+                Stroke::new(0.7 * b.s, rgba(28)),
+                StrokeKind::Inside,
+            );
+            self.icon(
+                b,
+                "a_mdr_setup_func_icon_nc_optimizer",
+                33.,
+                y + pill_h * 0.5,
+                19.,
+                19.,
+                GOLD,
+            );
+            b.weight("SST Medium").label(
+                52.,
+                y + pill_h * 0.5,
+                148.,
+                12.6,
+                WHITE,
+                "Auto NC Optimizer",
+                false,
+            );
+            b.label(
+                196.,
+                y + pill_h * 0.5,
+                138.,
+                11.3,
+                GOLD.gamma_multiply(0.85),
+                "Adapting automatically",
+                false,
+            );
+            y += pill_h + 10.;
+        }
         let mode = if self.opts.equalize {
             self.opts.fx.listening
         } else {
@@ -549,8 +728,8 @@ impl App {
                     y += 46.;
                 }
             }
-            if action.is_some() {
-                self.read_headset(action)
+            if let Some(setting) = action {
+                self.send_headset_setting(b.p.ctx(), setting);
             }
         }
 

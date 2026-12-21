@@ -15,6 +15,8 @@ mod asio;
 mod exclusive;
 #[cfg(windows)]
 mod win_media;
+#[cfg(windows)]
+mod win_taskbar;
 mod folders;
 mod library;
 mod lyrics;
@@ -113,7 +115,7 @@ fn launch(mut opts: eframe::NativeOptions, assets: PathBuf, folder: PathBuf) {
         .with_inner_size([1180., 760.])
         .with_min_inner_size([308., 490.])
         .with_icon(icon);
-    opts.run_and_return = false;
+    opts.run_and_return = cfg!(target_os = "android");
     let preview = std::env::var("WM_PREVIEW").ok();
     if preview.as_deref() == Some("tablet") {
         opts.viewport = opts.viewport.with_inner_size([850., 682.]);
@@ -134,7 +136,23 @@ fn launch(mut opts: eframe::NativeOptions, assets: PathBuf, folder: PathBuf) {
     let result = eframe::run_native(
         "Walkman",
         opts,
-        Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, assets, folder)))),
+        Box::new(move |cc| {
+            #[cfg(windows)]
+            let hwnd = {
+                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                match cc.window_handle().map(|handle| handle.as_raw()) {
+                    Ok(RawWindowHandle::Win32(handle)) => {
+                        Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+                    }
+                    _ => None,
+                }
+            };
+            Ok(Box::new(app::App::new(
+                &cc.egui_ctx, assets, folder,
+                #[cfg(windows)]
+                hwnd,
+            )))
+        }),
     );
     if let Err(err) = result {
         eprintln!("{err}");
@@ -150,7 +168,20 @@ pub extern "C" fn wm_main() {
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use std::{ffi::CString, fs};
-    let _ = peripheral::ACTIVITY.set(app.clone());
+
+    struct ActivityGuard;
+    impl Drop for ActivityGuard {
+        fn drop(&mut self) {
+            app::clear_android_ui_ctx();
+            android_bt::clear_insets_cache();
+            peripheral::clear_activity();
+        }
+    }
+
+    android_bt::init_process_jni(&app);
+    peripheral::set_activity(app.clone());
+    android_bt::clear_insets_cache();
+    let _activity_guard = ActivityGuard;
     let root = app.internal_data_path().unwrap();
     let assets = root.join("assets");
     let _ = fs::remove_dir_all(assets.join("demo"));

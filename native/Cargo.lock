@@ -4296,8 +4296,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",
@@ -4362,7 +4360,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wm-native"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "cpal",
  "directories",
@@ -4382,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "wm-player"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "lofty",
  "serde_json",

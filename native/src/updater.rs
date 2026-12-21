@@ -196,11 +196,18 @@ impl Drop for WinHttpHandle {
     }
 }
 
+#[derive(Debug)]
+pub enum HttpBytesResult {
+    Ok(Vec<u8>),
+    HttpStatus(u16),
+    NetworkError(#[allow(dead_code)] String),
+}
+
 #[cfg(windows)]
-fn win_http_open_request(
+fn win_http_open_request_status(
     url: &str,
     accept: &str,
-) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u64), String> {
+) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32, u64), String> {
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::*;
 
@@ -240,7 +247,7 @@ fn win_http_open_request(
 
     let connect = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), comps.nPort, 0) };
     if connect.is_null() {
-        return Err("Could not reach GitHub Releases.".into());
+        return Err("Could not reach remote host.".into());
     }
     let connect = WinHttpHandle(connect);
 
@@ -265,7 +272,7 @@ fn win_http_open_request(
     }
     let req = WinHttpHandle(req);
 
-    // Follow GitHub release CDN redirects cleanly
+    // Follow CDN redirects cleanly
     let redir: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     unsafe {
         let _ = WinHttpSetOption(
@@ -273,14 +280,15 @@ fn win_http_open_request(
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&redir.to_le_bytes()),
         );
+        let _ = WinHttpSetTimeouts(req.0, 5000, 6000, 6000, 10000);
     }
 
     let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
     unsafe {
         WinHttpSendRequest(req.0, Some(&headers), None, 0, 0, 0)
-            .map_err(|_| "Could not connect to GitHub. Check your internet connection.".to_owned())?;
+            .map_err(|_| "Could not connect to server. Check your internet connection.".to_owned())?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut())
-            .map_err(|_| "No response received from GitHub Releases.".to_owned())?;
+            .map_err(|_| "No response received from server.".to_owned())?;
     }
 
     let mut status_code: u32 = 0;
@@ -294,9 +302,6 @@ fn win_http_open_request(
             &mut status_len,
             std::ptr::null_mut(),
         );
-    }
-    if !(200..300).contains(&status_code) {
-        return Err(format!("GitHub Releases returned HTTP {status_code}."));
     }
 
     let mut cl_buf = [0u16; 64];
@@ -320,51 +325,70 @@ fn win_http_open_request(
             0
         }
     };
-    Ok((session, connect, req, content_len))
+    Ok((session, connect, req, status_code, content_len))
 }
 
-/// Reusable zero-crate native HTTPS binary GET (Windows WinHTTP / Android HttpURLConnection).
-/// Used for lightweight background fetches such as artist portraits.
-pub fn https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+#[cfg(windows)]
+fn win_http_open_request(
+    url: &str,
+    accept: &str,
+) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u64), String> {
+    let (s, c, req, code, cl) = win_http_open_request_status(url, accept)?;
+    if !(200..300).contains(&code) {
+        return Err(format!("GitHub Releases returned HTTP {code}."));
+    }
+    Ok((s, c, req, cl))
+}
+
+/// Reusable zero-crate native HTTPS binary GET with explicit HTTP status reporting.
+pub fn https_get_bytes_status(url: &str, accept: &str, max_bytes: usize) -> HttpBytesResult {
     #[cfg(windows)]
     {
-        win_https_get_bytes(url, accept, max_bytes)
+        win_https_get_bytes_status(url, accept, max_bytes)
     }
     #[cfg(target_os = "android")]
     {
-        crate::android_bt::https_get_bytes(url, accept, max_bytes)
+        match crate::android_bt::https_get_bytes_with_status(url, accept, max_bytes) {
+            Ok((code, body)) if (200..300).contains(&code) => HttpBytesResult::Ok(body),
+            Ok((code, _)) => HttpBytesResult::HttpStatus(code),
+            Err(e) => HttpBytesResult::NetworkError(e),
+        }
     }
     #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (url, accept, max_bytes);
-        Err("HTTPS fetch unavailable on this target".into())
+        HttpBytesResult::NetworkError("HTTPS fetch unavailable on this target".into())
     }
 }
 
 #[cfg(windows)]
-fn win_https_get_bytes(url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    use windows::Win32::Networking::WinHttp::{WinHttpReadData, WinHttpSetTimeouts};
-    let (_s, _c, req, _) = win_http_open_request(url, accept)?;
-    unsafe {
-        let _ = WinHttpSetTimeouts(req.0, 5000, 6000, 6000, 8000);
+fn win_https_get_bytes_status(url: &str, accept: &str, max_bytes: usize) -> HttpBytesResult {
+    use windows::Win32::Networking::WinHttp::WinHttpReadData;
+    let (_s, _c, req, code, _) = match win_http_open_request_status(url, accept) {
+        Ok(v) => v,
+        Err(e) => return HttpBytesResult::NetworkError(e),
+    };
+    if !(200..300).contains(&code) {
+        return HttpBytesResult::HttpStatus(code as u16);
     }
     let mut out = Vec::new();
     let mut buf = [0u8; 16384];
     loop {
         let mut read = 0u32;
-        unsafe {
+        if let Err(e) = unsafe {
             WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
-                .map_err(|e| format!("Failed reading HTTPS body: {e}"))?;
+        } {
+            return HttpBytesResult::NetworkError(format!("Failed reading HTTPS body: {e}"));
         }
         if read == 0 {
             break;
         }
         out.extend_from_slice(&buf[..read as usize]);
         if out.len() > max_bytes {
-            return Err("HTTPS response exceeded size cap".into());
+            return HttpBytesResult::NetworkError("HTTPS response exceeded size cap".into());
         }
     }
-    Ok(out)
+    HttpBytesResult::Ok(out)
 }
 
 #[cfg(windows)]

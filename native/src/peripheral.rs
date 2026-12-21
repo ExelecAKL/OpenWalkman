@@ -1,14 +1,36 @@
 //! Endpoint routing is local. Device commands require an explicitly selected companion.
 #[cfg(target_os = "android")]
-pub static ACTIVITY: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
-    std::sync::OnceLock::new();
+static ACTIVITY: std::sync::RwLock<Option<winit::platform::android::activity::AndroidApp>> =
+    std::sync::RwLock::new(None);
+
+#[cfg(target_os = "android")]
+pub fn set_activity(app: winit::platform::android::activity::AndroidApp) {
+    if let Ok(mut guard) = ACTIVITY.write() {
+        *guard = Some(app);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn clear_activity() {
+    if let Ok(mut guard) = ACTIVITY.write() {
+        *guard = None;
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn current_activity() -> Option<winit::platform::android::activity::AndroidApp> {
+    ACTIVITY.read().ok().and_then(|g| g.clone())
+}
 #[cfg(target_os = "android")]
 pub fn open(package: &str) -> Result<(), String> {
     use jni::{
         objects::{JObject, JValue},
         JavaVM,
     };
-    let activity = ACTIVITY.get().ok_or("Android activity unavailable")?;
+    let activity = current_activity().ok_or("Android activity unavailable")?;
+    if activity.activity_as_ptr().is_null() {
+        return Err("Android activity unavailable".into());
+    }
     // NativeActivity owns the VM and the global activity reference for this event loop.
     let vm = unsafe { JavaVM::from_raw(activity.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;

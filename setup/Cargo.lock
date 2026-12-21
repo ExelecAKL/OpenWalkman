@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "wm-setup"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "eframe",
  "image",
