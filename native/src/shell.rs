@@ -727,6 +727,8 @@ struct Shell {
     esc_hold_secs: f32,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     esc_hold_consumed: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    esc_was_down: bool,
     last_autosave_at: f64,
     last_autosave_pos: f64,
     modal_t: f32,
@@ -1058,6 +1060,8 @@ impl Shell {
             esc_hold_secs: 0.0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             esc_hold_consumed: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            esc_was_down: false,
             last_autosave_at: 0.0,
             last_autosave_pos: 0.0,
             modal_t: 0.,
@@ -1872,34 +1876,33 @@ impl App {
         let escape_back = ctx.input(|i| i.key_pressed(Key::Escape));
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let escape_back = {
-            let (esc_down, esc_pressed, esc_released, esc_dt) = ctx.input(|i| {
-                (
-                    i.key_down(Key::Escape),
-                    i.key_pressed(Key::Escape),
-                    i.key_released(Key::Escape),
-                    i.stable_dt.clamp(0.001, 0.05),
-                )
-            });
+            // Track pure key_down rising/falling edges so Windows OS key auto-repeat (~500ms)
+            // never resets the hold timer before reaching the exit threshold.
+            let (esc_down, esc_dt) =
+                ctx.input(|i| (i.key_down(Key::Escape), i.stable_dt.clamp(0.001, 0.05)));
             let downloading = matches!(
                 self.shell.update_status,
                 crate::updater::UpdateState::Downloading { .. }
             );
             let mut tap = false;
-            if esc_pressed {
+            let rising = esc_down && !self.shell.esc_was_down;
+            let falling = !esc_down && self.shell.esc_was_down;
+            if rising {
                 self.shell.esc_hold_secs = 0.0;
                 self.shell.esc_hold_consumed = false;
             }
             if esc_down && !self.shell.esc_hold_consumed && !downloading {
                 self.shell.esc_hold_secs += esc_dt;
                 ctx.request_repaint();
-                if self.shell.esc_hold_secs >= 0.72 {
+                if self.shell.esc_hold_secs >= 0.68 {
                     self.shell.esc_hold_consumed = true;
                     self.shell.esc_hold_secs = 0.0;
+                    self.shell.esc_was_down = true;
                     self.begin_quit_outro();
                     return;
                 }
             }
-            if esc_released {
+            if falling {
                 if !self.shell.esc_hold_consumed && self.shell.esc_hold_secs < 0.30 {
                     tap = true;
                 }
@@ -1909,6 +1912,7 @@ impl App {
                 self.shell.esc_hold_secs = 0.0;
                 self.shell.esc_hold_consumed = false;
             }
+            self.shell.esc_was_down = esc_down;
             tap
         };
         if escape_back || extra_back {

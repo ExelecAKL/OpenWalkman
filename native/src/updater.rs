@@ -4,7 +4,7 @@
 use serde_json::Value;
 use std::sync::mpsc::Sender;
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = "1.5.2b";
 #[allow(dead_code)]
 pub const GITHUB_REPO: &str = "ExelecAKL/OpenWalkman";
 pub const LATEST_API_URL: &str =
@@ -39,14 +39,27 @@ pub enum DownloadProgress {
     Error(String),
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32, u8)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let core = trimmed.split(['-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    Some((major, minor, patch))
+    let patch_raw = parts.next().unwrap_or("0");
+    if parts.next().is_some() {
+        return None;
+    }
+    let digit_end = patch_raw
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch_raw.len());
+    let patch = patch_raw[..digit_end].parse::<u32>().ok()?;
+    let tail = &patch_raw[digit_end..];
+    let hotfix = match tail.as_bytes() {
+        [] => 0u8,
+        [b] if b.is_ascii_alphabetic() => (b.to_ascii_lowercase() - b'a') + 1,
+        _ => return None,
+    };
+    Some((major, minor, patch, hotfix))
 }
 
 pub fn is_newer(remote_tag: &str, current_version: &str) -> bool {
@@ -528,8 +541,14 @@ mod tests {
         assert!(is_newer("v1.0.1", "1.0.0"));
         assert!(is_newer("v1.2.0", "1.0.9"));
         assert!(is_newer("2.0.0", "1.9.9"));
+        assert!(is_newer("v1.5.2b", "1.5.2"));
+        assert!(is_newer("v1.5.2c", "1.5.2b"));
+        assert!(is_newer("v1.5.3", "1.5.2b"));
+        assert!(!is_newer("v1.5.2b", "1.5.2b"));
+        assert!(!is_newer("v1.5.2", "1.5.2b"));
         assert!(!is_newer("v1.0.0", "1.0.0"));
         assert!(!is_newer("v0.9.9", "1.0.0"));
+        assert_eq!(parse_semver("v1.5.2bb"), None);
     }
 
     #[test]

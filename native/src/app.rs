@@ -529,8 +529,8 @@ impl App {
                 }
                 "update-modal" | "update-pulse" => {
                     let info = crate::updater::ReleaseInfo {
-                        tag: "v1.5.2".into(),
-                        notes: "What's New in Walkman v1.5.2\n\nAudio & Playback\n• Fixed Symphonia MP3 invalid main_data offset stream recovery with bit-reservoir seek preroll.\n• Saved last played track and exact playback position across restarts while keeping first launch cleanly idle.\n• Zero-pause Bluetooth, 3.5 mm, and USB DAC output hot-swap recovery.\n\nSony Headphones & Controls\n• Fixed Sony MDR Table 1/2 battery packet isolation across WH-1000XM5/XM6, WF-1000XM5, LinkBuds, and ULT WEAR.\n• Added TPS-L2 volume rocker control suite and Sony headphone HOT LINE ambient toggle.\n\nLibrary & Desktop Polish\n• Upgraded Sort & Filter modal across Songs, Albums, Artists, Favorites, and Hi-Res.\n• Deep multi-section Song Information metadata viewer with zero truncation.\n• PC Quit confirmation modal with reverse Walkman Sound Pulse exit and Hold Esc quick exit.".into(),
+                        tag: "v1.5.2b".into(),
+                        notes: "What's New in Walkman v1.5.2b\n\nSony Headphones & Battery\n• Fixed Sony MDR v2 CONNECT_RET_SUPPORT_FUNCTION 2-byte stride parsing (verified against Sony Sound Connect v13.4) so WH-1000XM5/XM6 and other over-ear headsets never misread priority bytes as TWS L/R battery.\n• Added MDR v1 support-table handling (WH-1000XM3/XM2) and strict threshold byte validation across all Sony headphones and earbuds.\n\nDesktop & Modal Polish\n• Fixed Hold Esc exit on Windows (immune to OS key auto-repeat) and removed the Hold Esc toast HUD.\n• Minimal Quit Walkman? dialog (removed logo & subtext) and upgraded all modals to a smooth Gaussian-feathered drop shadow.\n• Added hotfix letter suffix support (e.g. v1.5.2b) to the in-app auto-updater.".into(),
                         asset_name: if cfg!(target_os = "android") {
                             "Walkman-Android-arm64.apk".into()
                         } else {

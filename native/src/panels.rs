@@ -2460,12 +2460,17 @@ impl App {
 
     fn draw_modal_card(c: &Canvas, x: f32, y: f32, w: f32, h: f32) -> Rect {
         let card = c.rect(x, y, w, h);
-        // Subtle outer ambient shadow + obsidian Sony Walkman glass card
-        c.p.rect_filled(
-            card.expand(3. * c.s),
-            21. * c.s,
-            Color32::from_black_alpha(95),
-        );
+        // Smooth multi-layered Gaussian-feathered ambient drop shadow behind obsidian glass card
+        const LAYERS: usize = 14;
+        for i in (0..LAYERS).rev() {
+            let t = (i + 1) as f32 / LAYERS as f32; // 0..1 from inner umbra to outer feathered mist
+            let spread = (1.5 + t.powf(1.38) * 26.0) * c.s;
+            let y_off = (0.5 + t.powf(1.25) * 9.0) * c.s;
+            let radius = 18.0 * c.s + spread * 0.72;
+            let alpha = ((1.0 - t).powf(2.05) * 21.0).round().clamp(1.0, 22.0) as u8;
+            let shadow_rect = card.expand(spread).translate(vec2(0.0, y_off));
+            c.p.rect_filled(shadow_rect, radius, Color32::from_black_alpha(alpha));
+        }
         c.fill(x, y, w, h, 18., Color32::from_rgb(20, 22, 27));
         c.p.rect_stroke(
             card,
@@ -3807,40 +3812,16 @@ impl App {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn render_quit_modal(&mut self, c: &Canvas) {
-        let cw = 308.;
-        let ch = 212.;
+        let cw = 296.;
+        let ch = 126.;
         let cx = (360. - cw) * 0.5;
         let cy = ((c.h - ch) * 0.5).max(20.);
         let card = Self::draw_modal_card(c, cx, cy, cw, ch);
 
-        let mut head_clip = c.clone();
-        head_clip.p = c.p.with_clip_rect(card);
-        head_clip.bloom = head_clip.p.clone();
-        head_clip.ambient_ellipse(
-            c.at(cx + cw * 0.5, cy + 44.),
-            96. * c.s,
-            42. * c.s,
-            GOLD,
-            0.16,
-        );
-
-        let [tw, th] = self.shell.header.size();
-        let mw = 54.;
-        let mh = mw * th as f32 / tw.max(1) as f32;
-        c.sprite(&self.shell.header, cx + cw * 0.5, cy + 44., mw, mh, WHITE);
-
         c.weight("SST Bold")
-            .text(cx + cw * 0.5, cy + 88., 17.5, WHITE, "Quit Walkman?");
-        let sub = if self.has_session && !self.lib.songs.is_empty() {
-            "Playback progress will be saved."
-        } else {
-            "Hold Esc anytime to exit immediately."
-        };
-        c.text(cx + cw * 0.5, cy + 113., 12.2, DIM, sub);
+            .text(cx + cw * 0.5, cy + 36., 16.5, WHITE, "Quit Walkman?");
 
-        c.hairline_h(cx + 18., cy + 138., cw - 36., 32);
-
-        let btn_y = cy + 154.;
+        let btn_y = cy + 68.;
         let half = (cw - 48.) * 0.5;
         let cancel = self.pill(c, cx + 18., btn_y, half, 40., "Cancel");
 

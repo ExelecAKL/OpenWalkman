@@ -1320,10 +1320,7 @@ impl eframe::App for App {
         self.navigation(ctx);
         let c = self.desktop(ctx, r);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            self.render_esc_hold_hud(ctx, r);
-            self.render_quit_outro(ctx, r);
-        }
+        self.render_quit_outro(ctx, r);
         if std::env::var("WM_PREVIEW").as_deref() == Ok("intro") {
             let time = self.time;
             self.time = 2.75;

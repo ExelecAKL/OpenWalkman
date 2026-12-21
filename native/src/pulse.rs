@@ -567,62 +567,6 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// PC-only subtle HUD capsule shown while holding `Esc` to exit with no modal prompt.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn render_esc_hold_hud(&self, ctx: &Context, rect: Rect) {
-        let secs = self.shell.esc_hold_secs;
-        if secs < 0.14 || self.shell.quit_outro.is_some() {
-            return;
-        }
-        let prog = ((secs - 0.14) / (0.72 - 0.14)).clamp(0., 1.);
-        let fade = ease(((secs - 0.14) / 0.12).clamp(0., 1.));
-        let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("esc-hold-hud")));
-        let w = 186.;
-        let h = 34.;
-        let center = pos2(rect.center().x, rect.top() + 34. + (1. - fade) * 6.);
-        let pill = Rect::from_center_size(center, vec2(w, h));
-        p.rect_filled(
-            pill.expand(2.5),
-            19.,
-            Color32::from_black_alpha((125. * fade) as u8),
-        );
-        p.rect_filled(
-            pill,
-            17.,
-            Color32::from_rgba_unmultiplied(15, 16, 21, (242. * fade) as u8),
-        );
-        // Subtle gold progress sweep along bottom inside edge
-        let bar_x0 = pill.left() + 14.;
-        let bar_w = (w - 28.) * prog;
-        let bar_y = pill.bottom() - 4.5;
-        p.rect_filled(
-            Rect::from_min_size(pos2(bar_x0, bar_y), vec2(w - 28., 2.0)),
-            1.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (28. * fade) as u8),
-        );
-        if bar_w > 1.0 {
-            p.rect_filled(
-                Rect::from_min_size(pos2(bar_x0, bar_y), vec2(bar_w, 2.0)),
-                1.0,
-                GOLD.gamma_multiply(fade),
-            );
-        }
-        p.rect_stroke(
-            pill,
-            17.,
-            Stroke::new(0.95_f32, GOLD.gamma_multiply((0.35 + 0.55 * prog) * fade)),
-            StrokeKind::Inside,
-        );
-        p.text(
-            center - vec2(0., 1.5),
-            Align2::CENTER_CENTER,
-            "Hold Esc to exit…",
-            FontId::new(12.2, FontFamily::Name("SST Medium".into())),
-            mix(WHITE, GOLD, prog * 0.65).gamma_multiply(fade),
-        );
-        ctx.request_repaint();
-    }
-
     /// PC-only Reverse-Opening Walkman Sound Pulse Exit Animation (1.02s total, emblem-free):
     /// 1) 0.00–0.64s: Smooth 24×24 radial obsidian curtain sweeps inward from screen edges while
     ///    the glowing Gold -> White Sound Pulse dot lattice converges cleanly to center.

@@ -752,9 +752,16 @@ impl Headset {
                 true
             }
             // Table 1 Single Battery: legacy BATTERY (0x00, 4B) & BATTERY_WITH_THRESHOLD (0x08, 5B)
-            [0x23 | 0x25, 0x00, p, chg] | [0x23 | 0x25, 0x08, p, chg, _]
-                if p <= 100 && chg <= 3 =>
-            {
+            // Verified against Sony Sound Connect v13.4 jn0.a0.a (4B) & jn0.c0.a (5B, thr <= 100).
+            [0x23 | 0x25, 0x00, p, chg] if p <= 100 && chg <= 3 => {
+                if (1..=100).contains(&p) || (p == 0 && chg == 1) {
+                    self.battery = format!("{p}%");
+                    true
+                } else {
+                    false
+                }
+            }
+            [0x23 | 0x25, 0x08, p, chg, thr] if p <= 100 && chg <= 3 && thr <= 100 => {
                 if (1..=100).contains(&p) || (p == 0 && chg == 1) {
                     self.battery = format!("{p}%");
                     true
@@ -763,8 +770,8 @@ impl Headset {
                 }
             }
             // Table 1 TWS Left/Right Battery: legacy (0x01, 6B) & WITH_THRESHOLD (0x09, 8B)
+            // Verified against Sony Sound Connect v13.4 jn0.h0.a (6B) & jn0.i0.b (8B, l/r thr <= 100).
             [0x23 | 0x25, 0x01, l, l_chg, r, r_chg]
-            | [0x23 | 0x25, 0x09, l, l_chg, r, r_chg, _, _]
                 if !self.single_battery_only
                     && l <= 100
                     && r <= 100
@@ -789,9 +796,45 @@ impl Headset {
                     (false, false) => false,
                 }
             }
+            [0x23 | 0x25, 0x09, l, l_chg, r, r_chg, l_thr, r_thr]
+                if !self.single_battery_only
+                    && l <= 100
+                    && r <= 100
+                    && l_chg <= 3
+                    && r_chg <= 3
+                    && l_thr <= 100
+                    && r_thr <= 100 =>
+            {
+                let l_ok = (1..=100).contains(&l) || (l == 0 && l_chg == 1);
+                let r_ok = (1..=100).contains(&r) || (r == 0 && r_chg == 1);
+                match (l_ok, r_ok) {
+                    (true, true) => {
+                        self.battery = format!("L {l}%    R {r}%");
+                        true
+                    }
+                    (true, false) => {
+                        self.battery = format!("L {l}%");
+                        true
+                    }
+                    (false, true) => {
+                        self.battery = format!("R {r}%");
+                        true
+                    }
+                    (false, false) => false,
+                }
+            }
             // Table 1 TWS Cradle/Case Battery: legacy (0x02, 4B) & WITH_THRESHOLD (0x0a, 5B)
-            [0x23 | 0x25, 0x02, v, chg] | [0x23 | 0x25, 0x0a, v, chg, _]
-                if !self.single_battery_only && v <= 100 && chg <= 3 =>
+            // Verified against Sony Sound Connect v13.4 jn0.e0 (4B) & jn0.f0 (5B, thr <= 100).
+            [0x23 | 0x25, 0x02, v, chg] if !self.single_battery_only && v <= 100 && chg <= 3 => {
+                if (1..=100).contains(&v) || (v == 0 && chg == 1) {
+                    self.cradle = Some(v);
+                } else {
+                    self.cradle = None;
+                }
+                true
+            }
+            [0x23 | 0x25, 0x0a, v, chg, thr]
+                if !self.single_battery_only && v <= 100 && chg <= 3 && thr <= 100 =>
             {
                 if (1..=100).contains(&v) || (v == 0 && chg == 1) {
                     self.cradle = Some(v);
@@ -1009,58 +1052,125 @@ impl Headset {
     }
 }
 
-/// Returns `Some(true)` if the support-function table declares single-battery over-ear/neckband
-/// reporting (`0x20` / `0x28`), `Some(false)` if it declares TWS L/R reporting (`0x21` / `0x29`).
-fn support_single_battery(resp: &[u8]) -> Option<bool> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SupportFunctions {
+    /// MDR v2 (`tm0.l.b.b` / `tm0.l.c` in Sony Sound Connect v13.4):
+    /// `[0x07, 0x00, count, func_0, prio_0, ..., func_{n-1}, prio_{n-1}]`
+    /// Exact packet length is `3 + count * 2`; odd offsets are priority integers and MUST be skipped.
+    V2(Vec<u8>),
+    /// MDR v1 (`em0.s2.c` in Sony Sound Connect v13.4):
+    /// `[0x07, 0x00, count, func_0, ..., func_{n-1}]`
+    /// Exact packet length is `3 + count`; uses MDR v1 `FunctionType` codes (`0x11` single, `0x15` L/R, `0x21` POWER_OFF).
+    V1(Vec<u8>),
+}
+
+/// Decodes `CONNECT_RET_SUPPORT_FUNCTION` (`[0x07, 0x00, count, ...]`) strictly matching Sony Sound Connect v13.4.
+fn parse_support_functions(resp: &[u8]) -> Option<SupportFunctions> {
     if resp.len() < 4 || resp[0] != 0x07 || resp[1] != 0x00 {
         return None;
     }
     let count = resp[2] as usize;
-    let funcs = &resp[3..resp.len().min(3 + count)];
-    if funcs.contains(&0x29) || funcs.contains(&0x21) {
-        Some(false)
-    } else if funcs.contains(&0x28) || funcs.contains(&0x20) {
-        Some(true)
+    if count == 0 {
+        return None;
+    }
+    if resp.len() == 3 + count * 2 {
+        let mut funcs = Vec::with_capacity(count);
+        for i in 0..count {
+            let code = resp[3 + i * 2];
+            if code != 0x00 {
+                funcs.push(code);
+            }
+        }
+        Some(SupportFunctions::V2(funcs))
+    } else if resp.len() == 3 + count {
+        let funcs = resp[3..3 + count]
+            .iter()
+            .copied()
+            .filter(|&c| c != 0x00)
+            .collect();
+        Some(SupportFunctions::V1(funcs))
     } else {
         None
     }
 }
 
-/// Builds the exact query plan from a `CONNECT_RET_SUPPORT_FUNCTION` (`[0x07, 0x00, n, funcs...]`)
-/// bitmap so we NEVER waste timeout waiting on unsupported features on any Sony headset!
-fn queries_from_support_functions(resp: &[u8], is_tws: bool) -> Option<Vec<[u8; 2]>> {
-    if resp.len() < 4 || resp[0] != 0x07 || resp[1] != 0x00 {
-        return None;
+/// Returns `Some(true)` if the support-function table declares single-battery over-ear/neckband
+/// reporting (MDR v2 `0x20`/`0x28`, MDR v1 `0x11`), or `Some(false)` if it declares TWS L/R
+/// reporting (MDR v2 `0x21`/`0x29`, MDR v1 `0x15`).
+fn support_single_battery(resp: &[u8]) -> Option<bool> {
+    match parse_support_functions(resp)? {
+        SupportFunctions::V2(funcs) => {
+            if funcs.contains(&0x28) || funcs.contains(&0x20) {
+                Some(true)
+            } else if funcs.contains(&0x29) || funcs.contains(&0x21) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        SupportFunctions::V1(funcs) => {
+            if funcs.contains(&0x11) {
+                Some(true)
+            } else if funcs.contains(&0x15) {
+                Some(false)
+            } else {
+                None
+            }
+        }
     }
-    let count = resp[2] as usize;
-    let funcs = &resp[3..resp.len().min(3 + count)];
+}
+
+/// Builds the exact MDR v2 query plan from a `CONNECT_RET_SUPPORT_FUNCTION` (`[0x07, 0x00, count, (func, prio)...]`)
+/// table so we NEVER waste timeout waiting on unsupported features and NEVER send TWS L/R battery
+/// queries to single-battery over-ear/neckband headsets. Returns `None` for MDR v1 tables so
+/// `sync_initial` falls through cleanly to the MDR v1 probe sequence.
+fn queries_from_support_functions(
+    resp: &[u8],
+    single_battery_only: bool,
+    is_tws: bool,
+) -> Option<Vec<[u8; 2]>> {
+    let SupportFunctions::V2(funcs) = parse_support_functions(resp)? else {
+        return None;
+    };
     let has = |code: u8| funcs.contains(&code);
 
     let mut q = vec![[0x04, 0x03]]; // Model color
-    // Table 1 Battery capability: prefer *_WITH_THRESHOLD (0x28/0x29/0x2a -> 0x08/0x09/0x0a)
-    // used by WH-1000XM5/XM6, WF-1000XM5, LinkBuds, ULT WEAR; fall back to legacy (0x20/0x21/0x22).
-    if has(0x29) {
-        q.push([0x22, 0x09]);
-    } else if has(0x21) {
-        q.push([0x22, 0x01]);
-    } else if has(0x28) {
-        q.push([0x22, 0x08]);
-    } else if has(0x20) {
-        q.push([0x22, 0x00]);
-    } else if is_tws {
-        q.push([0x22, 0x09]);
-        q.push([0x22, 0x01]);
+    // Table 1 Battery capability matching Sony Sound Connect v13.4 a60.f.a():
+    // Single-battery headsets ONLY query BATTERY_WITH_THRESHOLD (0x28 -> 0x08) or BATTERY (0x20 -> 0x00).
+    // TWS earbuds query LR_BATTERY_WITH_THRESHOLD (0x29 -> 0x09) or LEFT_RIGHT_BATTERY (0x21 -> 0x01) + cradle.
+    if single_battery_only {
+        if has(0x28) {
+            q.push([0x22, 0x08]);
+        } else if has(0x20) {
+            q.push([0x22, 0x00]);
+        } else {
+            q.push([0x22, 0x08]);
+            q.push([0x22, 0x00]);
+        }
     } else {
-        q.push([0x22, 0x08]);
-        q.push([0x22, 0x00]);
-    }
-    if has(0x2a) {
-        q.push([0x22, 0x0a]);
-    } else if has(0x22) {
-        q.push([0x22, 0x02]);
-    } else if is_tws {
-        q.push([0x22, 0x0a]);
-        q.push([0x22, 0x02]);
+        if has(0x29) {
+            q.push([0x22, 0x09]);
+        } else if has(0x21) {
+            q.push([0x22, 0x01]);
+        } else if has(0x28) {
+            q.push([0x22, 0x08]);
+        } else if has(0x20) {
+            q.push([0x22, 0x00]);
+        } else if is_tws {
+            q.push([0x22, 0x09]);
+            q.push([0x22, 0x01]);
+        } else {
+            q.push([0x22, 0x08]);
+            q.push([0x22, 0x00]);
+        }
+        if has(0x2a) {
+            q.push([0x22, 0x0a]);
+        } else if has(0x22) {
+            q.push([0x22, 0x02]);
+        } else if is_tws {
+            q.push([0x22, 0x0a]);
+            q.push([0x22, 0x02]);
+        }
     }
     if has(0x12) {
         q.push([0x12, 0x02]);
@@ -1130,13 +1240,20 @@ fn queries_from_support_functions(resp: &[u8], is_tws: bool) -> Option<Vec<[u8; 
 fn sync_initial<S: RfcommStream>(link: &mut PacketLink<S>, h: &mut Headset) -> io::Result<()> {
     link.stream.set_timeout(Duration::from_millis(380));
     let is_tws = model_is_tws(&h.model);
+    let known_single = model_is_single_battery_headset(&h.model);
 
     // Step 1: Fast capability discovery (1 single 15ms packet on all MDR v2 Sony headsets!)
     if let Ok(support_resp) = link.exchange_query(&[0x06, 0x00], h, Duration::from_millis(420)) {
-        if let Some(single) = support_single_battery(&support_resp) {
-            h.single_battery_only = single;
+        // Known over-ear/neckband models stay single_battery_only=true and known TWS models
+        // stay single_battery_only=false; only unknown Sony models adopt the table's battery mode.
+        if !known_single && !is_tws {
+            if let Some(single) = support_single_battery(&support_resp) {
+                h.single_battery_only = single;
+            }
         }
-        if let Some(queries) = queries_from_support_functions(&support_resp, is_tws) {
+        if let Some(queries) =
+            queries_from_support_functions(&support_resp, h.single_battery_only, is_tws)
+        {
             for q in queries {
                 if let Ok(v) = link.exchange_query(&q, h, Duration::from_millis(450)) {
                     h.accept(&v);
@@ -1750,10 +1867,26 @@ mod tests {
 
     #[test]
     fn support_function_builds_exact_targeted_queries() {
-        let resp = [
-            0x07, 0x00, 10, 0x20, 0x12, 0x13, 0x6b, 0xe2, 0xe3, 0xfc, 0xf1, 0xd1, 0x80,
+        // Real MDR v2 CONNECT_RET_SUPPORT_FUNCTION layout (tm0.l.c): 2 bytes per entry (FunctionType, priority)
+        let pairs: &[(u8, u8)] = &[
+            (0x20, 0x01),
+            (0x12, 0x02),
+            (0x13, 0x03),
+            (0x6b, 0x04),
+            (0xe2, 0x05),
+            (0xe3, 0x06),
+            (0xfc, 0x07),
+            (0xf1, 0x08),
+            (0xd1, 0x09),
+            (0x80, 0x0a),
         ];
-        let q = queries_from_support_functions(&resp, false).unwrap();
+        let mut resp = vec![0x07, 0x00, pairs.len() as u8];
+        for &(f, p) in pairs {
+            resp.push(f);
+            resp.push(p);
+        }
+        let q = queries_from_support_functions(&resp, true, false).unwrap();
+        assert!(q.contains(&[0x22, 0x00]));
         assert!(q.contains(&[0x66, 0x17]));
         assert!(q.contains(&[0xe6, 0x01]));
         assert!(q.contains(&[0xe6, 0x02]));
@@ -1766,11 +1899,59 @@ mod tests {
     }
 
     #[test]
+    fn xm5_mdr_v2_two_byte_stride_never_misreads_priority_as_lr_battery() {
+        // Reproduce the exact real-world WH-1000XM5 bug:
+        // 44 supported functions whose priority bytes run 0x01..=0x2c — explicitly containing
+        // priority byte 0x21 (33) and 0x29 (41), which previously matched LEFT_RIGHT_BATTERY (0x21)
+        // and LR_BATTERY_WITH_THRESHOLD (0x29) when parsed at 1-byte stride!
+        let mut resp = vec![0x07, 0x00, 44];
+        let mut funcs = vec![
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x18, 0x19, 0x23, 0x25, 0x27, 0x28, 0x2c,
+            0x30, 0x32, 0x50, 0x51, 0x53, 0x6b, 0x70, 0x71, 0x90, 0x93, 0xa1, 0xa2, 0xb0, 0xb1,
+            0xc1, 0xc2, 0xd1, 0xd2, 0xe2, 0xe3, 0xe4, 0xe5, 0xed, 0xf1, 0xf3, 0xf4, 0xf6, 0xf9,
+            0xfc, 0xfd,
+        ];
+        assert_eq!(funcs.len(), 44);
+        assert!(!funcs.contains(&0x21));
+        assert!(!funcs.contains(&0x29));
+        for (idx, f) in funcs.drain(..).enumerate() {
+            resp.push(f);
+            resp.push((idx + 1) as u8); // priority 33 = 0x21, priority 41 = 0x29!
+        }
+
+        // Must decode as single battery (0x28), NEVER TWS L/R, and discover late-table controls!
+        assert_eq!(support_single_battery(&resp), Some(true));
+        let q = queries_from_support_functions(&resp, true, false).unwrap();
+        assert!(q.contains(&[0x22, 0x08]));
+        assert!(!q.contains(&[0x22, 0x01]));
+        assert!(!q.contains(&[0x22, 0x09]));
+        // Late-table functions past entry 22 MUST NOT be truncated!
+        assert!(q.contains(&[0xd6, 0xd1]));
+        assert!(q.contains(&[0xd6, 0xd2]));
+        assert!(q.contains(&[0xe6, 0x0b]));
+        assert!(q.contains(&[0xf6, 0x0c]));
+        assert!(q.contains(&[0xf6, 0x01]));
+    }
+
+    #[test]
+    fn mdr_v1_support_function_power_off_0x21_never_triggers_lr_battery() {
+        // MDR v1 (WH-1000XM3, em0.s2): 1-byte stride where 0x11 = BATTERY_LEVEL and 0x21 = POWER_OFF!
+        let xm3_v1 = [0x07, 0x00, 6, 0x11, 0x12, 0x13, 0x21, 0x62, 0x81];
+        assert_eq!(support_single_battery(&xm3_v1), Some(true));
+        // MDR v1 must return None from v2 query builder so Step 2 runs v1 probes cleanly.
+        assert!(queries_from_support_functions(&xm3_v1, true, false).is_none());
+
+        // MDR v1 TWS (WF-1000XM3): 0x15 = LEFT_RIGHT_BATTERY_LEVEL, 0x18 = CRADLE_BATTERY_LEVEL
+        let wf3_v1 = [0x07, 0x00, 4, 0x15, 0x18, 0x21, 0x62];
+        assert_eq!(support_single_battery(&wf3_v1), Some(false));
+    }
+
+    #[test]
     fn table2_isolation_and_universal_battery_decoding() {
         // 1) WH-1000XM5 (over-ear single battery with threshold 0x28 -> [0x22, 0x08]):
-        let xm5_support = [0x07, 0x00, 3, 0x28, 0x12, 0x6b];
+        let xm5_support = [0x07, 0x00, 3, 0x28, 0x01, 0x12, 0x21, 0x6b, 0x29];
         assert_eq!(support_single_battery(&xm5_support), Some(true));
-        let xm5_q = queries_from_support_functions(&xm5_support, false).unwrap();
+        let xm5_q = queries_from_support_functions(&xm5_support, true, false).unwrap();
         assert!(xm5_q.contains(&[0x22, 0x08]));
         assert!(!xm5_q.contains(&[0x22, 0x01]));
         assert!(!xm5_q.contains(&[0x22, 0x09]));
@@ -1780,23 +1961,26 @@ mod tests {
         // MUST be ignored and NEVER produce "L 0%    R 64%"!
         assert!(!xm5.accept_frame(DATA_NO2, &[0x25, 0x01, 0x00, 0x00, 0x40, 0x00]));
         assert!(xm5.battery.is_empty());
-        // Valid Table 1 BATTERY_WITH_THRESHOLD (5 bytes)
-        assert!(xm5.accept_frame(DATA, &[0x23, 0x08, 72, 0, 20]));
-        assert_eq!(xm5.battery, "72%");
+        // Valid Table 1 BATTERY_WITH_THRESHOLD (5 bytes, threshold <= 100)
+        assert!(xm5.accept_frame(DATA, &[0x23, 0x08, 80, 0, 20]));
+        assert_eq!(xm5.battery, "80%");
+        // Threshold > 100 must be rejected per Sound Connect jn0.c0.a
+        assert!(!xm5.accept_frame(DATA, &[0x23, 0x08, 42, 0, 255]));
+        assert_eq!(xm5.battery, "80%");
         // Valid Table 1 legacy BATTERY (4 bytes)
         assert!(xm5.accept_frame(DATA, &[0x25, 0x00, 68, 1]));
         assert_eq!(xm5.battery, "68%");
         // Malformed charging status byte (> 3) or L/R on headset rejected
         assert!(!xm5.accept_frame(DATA, &[0x25, 0x00, 50, 9]));
-        assert!(!xm5.accept_frame(DATA, &[0x25, 0x09, 77, 0, 81, 0, 20, 20]));
+        assert!(!xm5.accept_frame(DATA, &[0x25, 0x09, 0, 0, 9, 0, 20, 20]));
         assert!(!xm5.accept_frame(DATA, &[0x25, 0x0a, 95, 0, 20]));
         assert_eq!(xm5.battery, "68%");
         assert_eq!(xm5.cradle, None);
 
         // 2) WF-1000XM5 (TWS L/R + cradle with threshold 0x29/0x2a -> [0x22, 0x09], [0x22, 0x0a]):
-        let wf_support = [0x07, 0x00, 3, 0x29, 0x2a, 0x6b];
+        let wf_support = [0x07, 0x00, 3, 0x29, 0x01, 0x2a, 0x02, 0x6b, 0x03];
         assert_eq!(support_single_battery(&wf_support), Some(false));
-        let wf_q = queries_from_support_functions(&wf_support, true).unwrap();
+        let wf_q = queries_from_support_functions(&wf_support, false, true).unwrap();
         assert!(wf_q.contains(&[0x22, 0x09]));
         assert!(wf_q.contains(&[0x22, 0x0a]));
 
@@ -1807,6 +1991,9 @@ mod tests {
         assert!(wf.battery.is_empty());
         // Both buds connected
         assert!(wf.accept_frame(DATA, &[0x23, 0x09, 88, 0, 91, 0, 20, 20]));
+        assert_eq!(wf.battery, "L 88%    R 91%");
+        // Invalid threshold (> 100) rejected per Sound Connect jn0.i0.b
+        assert!(!wf.accept_frame(DATA, &[0x23, 0x09, 10, 0, 10, 0, 200, 20]));
         assert_eq!(wf.battery, "L 88%    R 91%");
         // Cradle with threshold
         assert!(wf.accept_frame(DATA, &[0x23, 0x0a, 65, 1, 20]));
