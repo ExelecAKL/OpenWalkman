@@ -3,36 +3,197 @@ use lofty::{
     config::ParseOptions,
     file::{AudioFile, FileType, TaggedFileExt},
     probe::Probe,
-    tag::{Accessor, ItemKey},
+    tag::{Accessor, ItemKey, TagType},
 };
 use serde_json::{json, Value};
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::{
+    fs::File,
+    io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+fn tag_type_label(t: TagType) -> &'static str {
+    match t {
+        TagType::Ape => "APEv2",
+        TagType::Id3v1 => "ID3v1",
+        TagType::Id3v2 => "ID3v2",
+        TagType::Mp4Ilst => "MP4 iTunes",
+        TagType::VorbisComments => "Vorbis Comments",
+        TagType::RiffInfo => "RIFF INFO",
+        TagType::AiffText => "AIFF Text",
+        _ => "Embedded Tag",
+    }
+}
+
+fn push_unique_joined(tag: &lofty::tag::Tag, key: &ItemKey) -> Option<String> {
+    let mut vals: Vec<&str> = Vec::new();
+    for v in tag.get_strings(key) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && !vals.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            vals.push(trimmed);
+        }
+    }
+    (!vals.is_empty()).then(|| vals.join(", "))
+}
+
+fn first_non_empty(tag: &lofty::tag::Tag, keys: &[ItemKey]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = tag.get_string(k).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_year_num(raw: &str) -> Option<u32> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() >= 4 {
+        let y = digits[..4].parse::<u32>().ok()?;
+        if (1850..=2150).contains(&y) {
+            return Some(y);
+        }
+    }
+    None
+}
 
 fn extract_tag_fields(tag: &lofty::tag::Tag, info: &mut Value, art: &mut Vec<u8>) {
+    info["tag_type"] = json!(tag_type_label(tag.tag_type()));
     if let Some(t) = tag.title() {
         info["title"] = json!(t);
     }
-    let mut multi_artists: Vec<&str> = Vec::new();
-    for a in tag.get_strings(&ItemKey::TrackArtist) {
-        let trimmed = a.trim();
-        if !trimmed.is_empty()
-            && !multi_artists
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(trimmed))
-        {
-            multi_artists.push(trimmed);
-        }
-    }
-    if !multi_artists.is_empty() {
-        info["artist"] = json!(multi_artists.join(", "));
+    if let Some(joined) = push_unique_joined(tag, &ItemKey::TrackArtist) {
+        info["artist"] = json!(joined);
     } else if let Some(a) = tag.artist() {
         info["artist"] = json!(a);
+    }
+    if let Some(aa) = push_unique_joined(tag, &ItemKey::AlbumArtist) {
+        info["album_artist"] = json!(aa);
     }
     if let Some(al) = tag.album() {
         info["album"] = json!(al);
     }
-    if let Some(g) = tag.genre() {
+    if let Some(g) = push_unique_joined(tag, &ItemKey::Genre).or_else(|| tag.genre().map(|s| s.into_owned())) {
         info["genre"] = json!(g);
+    }
+    if let Some(c) = push_unique_joined(tag, &ItemKey::Composer) {
+        info["composer"] = json!(c);
+    }
+    if let Some(cond) = push_unique_joined(tag, &ItemKey::Conductor) {
+        info["conductor"] = json!(cond);
+    }
+    if let Some(lyr) = push_unique_joined(tag, &ItemKey::Lyricist) {
+        info["lyricist"] = json!(lyr);
+    }
+    if let Some(prod) = push_unique_joined(tag, &ItemKey::Producer) {
+        info["producer"] = json!(prod);
+    }
+    if let Some(eng) = push_unique_joined(tag, &ItemKey::Engineer)
+        .or_else(|| push_unique_joined(tag, &ItemKey::MixEngineer))
+    {
+        info["engineer"] = json!(eng);
+    }
+    if let Some(lbl) = first_non_empty(tag, &[ItemKey::Label, ItemKey::Publisher]) {
+        info["label"] = json!(lbl);
+    }
+    if let Some(n) = tag.track() {
+        info["track_number"] = json!(n);
+    }
+    if let Some(n) = tag.track_total() {
+        info["track_total"] = json!(n);
+    }
+    if let Some(n) = tag.disk() {
+        info["disc_number"] = json!(n);
+    }
+    if let Some(n) = tag.disk_total() {
+        info["disc_total"] = json!(n);
+    }
+    if let Some(date) = first_non_empty(
+        tag,
+        &[
+            ItemKey::ReleaseDate,
+            ItemKey::RecordingDate,
+            ItemKey::OriginalReleaseDate,
+            ItemKey::Year,
+        ],
+    ) {
+        if let Some(y) = parse_year_num(&date) {
+            info["year"] = json!(y);
+        }
+        info["date"] = json!(date);
+    } else if let Some(y) = tag.year() {
+        if (1850..=2150).contains(&y) {
+            info["year"] = json!(y);
+            info["date"] = json!(y.to_string());
+        }
+    }
+    if let Some(bpm) = first_non_empty(tag, &[ItemKey::Bpm, ItemKey::IntegerBpm]) {
+        info["bpm"] = json!(bpm);
+    }
+    if let Some(isrc) = first_non_empty(tag, &[ItemKey::Isrc]) {
+        info["isrc"] = json!(isrc);
+    }
+    if let Some(cat) = first_non_empty(tag, &[ItemKey::CatalogNumber]) {
+        info["catalog_number"] = json!(cat);
+    }
+    if let Some(bc) = first_non_empty(tag, &[ItemKey::Barcode]) {
+        info["barcode"] = json!(bc);
+    }
+    if let Some(cr) = first_non_empty(tag, &[ItemKey::CopyrightMessage]) {
+        info["copyright"] = json!(cr);
+    }
+    if let Some(enc) = first_non_empty(tag, &[ItemKey::EncoderSoftware, ItemKey::EncoderSettings]) {
+        info["encoder"] = json!(enc);
+    }
+    if let Some(mood) = first_non_empty(tag, &[ItemKey::Mood]) {
+        info["mood"] = json!(mood);
+    }
+    if let Some(lang) = first_non_empty(tag, &[ItemKey::Language]) {
+        info["language"] = json!(lang);
+    }
+    if let Some(cmt) = tag
+        .comment()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| first_non_empty(tag, &[ItemKey::Comment]))
+    {
+        info["comment"] = json!(cmt);
+    }
+    if let Some(rg_tg) = first_non_empty(tag, &[ItemKey::ReplayGainTrackGain]) {
+        info["rg_track_gain"] = json!(rg_tg);
+    }
+    if let Some(rg_tp) = first_non_empty(tag, &[ItemKey::ReplayGainTrackPeak]) {
+        info["rg_track_peak"] = json!(rg_tp);
+    }
+    if let Some(rg_ag) = first_non_empty(tag, &[ItemKey::ReplayGainAlbumGain]) {
+        info["rg_album_gain"] = json!(rg_ag);
+    }
+    if let Some(rg_ap) = first_non_empty(tag, &[ItemKey::ReplayGainAlbumPeak]) {
+        info["rg_album_peak"] = json!(rg_ap);
+    }
+    // Check custom/unknown keys (e.g. Vorbis/ID3 TXXX DYNAMIC RANGE / DR / VENDOR)
+    for item in tag.items() {
+        if let ItemKey::Unknown(k) = item.key() {
+            let ku = k.to_ascii_uppercase();
+            if let Some(val) = item.value().text().map(str::trim).filter(|s| !s.is_empty()) {
+                if (ku == "DYNAMIC RANGE" || ku == "DR" || ku == "ALBUM DYNAMIC RANGE")
+                    && info.get("dynamic_range").is_none()
+                {
+                    info["dynamic_range"] = json!(val);
+                } else if ku == "REPLAYGAIN_TRACK_GAIN" && info.get("rg_track_gain").is_none() {
+                    info["rg_track_gain"] = json!(val);
+                } else if ku == "REPLAYGAIN_ALBUM_GAIN" && info.get("rg_album_gain").is_none() {
+                    info["rg_album_gain"] = json!(val);
+                } else if (ku == "ENCODER" || ku == "ENCODEDBY" || ku == "ENCODED_BY")
+                    && info.get("encoder").is_none()
+                {
+                    info["encoder"] = json!(val);
+                }
+            }
+        }
     }
     if let Some(l) = tag.get_string(&ItemKey::Lyrics) {
         info["lyrics"] = json!(l);
@@ -42,14 +203,27 @@ fn extract_tag_fields(tag: &lofty::tag::Tag, info: &mut Value, art: &mut Vec<u8>
         .first()
         .filter(|p| p.data().len() < 16 * 1024 * 1024)
     {
+        info["art_bytes"] = json!(pic.data().len() as u64);
+        if let Some(mime) = pic.mime_type() {
+            info["art_mime"] = json!(mime.as_str());
+        }
         art.extend_from_slice(pic.data());
     }
 }
 
 pub fn inspect<R: Read + Seek>(source: R, art: &mut Vec<u8>) -> Option<Value> {
     let mut buf = BufReader::with_capacity(128 * 1024, source);
+    let file_size = buf.seek(SeekFrom::End(0)).ok();
+    buf.rewind().ok()?;
     if let Some(d) = dsd::Header::parse(&mut buf) {
         let mut info = d.info();
+        if let Some(sz) = file_size {
+            info["file_size"] = json!(sz);
+        }
+        if let Some(rate) = info["rate"].as_f64() {
+            let ch = info["channels"].as_u64().unwrap_or(2) as f64;
+            info["bitrate"] = json!(((rate * ch) / 1000.0).round() as u64);
+        }
         if let Some(offset) = d.metadata_offset() {
             if buf.seek(SeekFrom::Start(offset)).is_ok() {
                 let mut id3_bytes = Vec::new();
@@ -83,19 +257,45 @@ pub fn inspect<R: Read + Seek>(source: R, art: &mut Vec<u8>) -> Option<Value> {
         FileType::Vorbis => "Vorbis",
         _ => return None,
     };
+    let duration = p.duration().as_secs_f64();
+    let bitrate = p.audio_bitrate().or_else(|| p.overall_bitrate()).or_else(|| {
+        let sz = file_size?;
+        (duration > 0.5).then(|| ((sz as f64 * 8.0) / (duration * 1000.0)).round() as u32)
+    });
     let mut info = json!({
         "format": format,
         "rate": p.sample_rate(),
         "bits": p.bit_depth(),
-        "bitrate": p.audio_bitrate().or_else(|| p.overall_bitrate()),
-        "duration": p.duration().as_secs_f64(),
+        "bitrate": bitrate,
+        "duration": duration,
         "channels": p.channels(),
+        "file_size": file_size,
         "hires": matches!(format, "ALAC" | "WAV" | "FLAC" | "AIFF")
             && ((p.sample_rate().unwrap_or(0) > 48000 && p.bit_depth().unwrap_or(0) >= 16)
                 || (p.sample_rate().unwrap_or(0) >= 44100 && p.bit_depth().unwrap_or(0) > 16))
     });
     if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
         extract_tag_fields(tag, &mut info, art);
+    }
+    // Harvest secondary tags (e.g. ID3v1 fallback or APE alongside ID3v2) without overwriting primary fields
+    for tag in file.tags() {
+        if info.get("tag_type").is_none() {
+            info["tag_type"] = json!(tag_type_label(tag.tag_type()));
+        }
+    }
+    Some(info)
+}
+
+/// Inspects a file path on disk to retrieve full embedded metadata on demand
+/// (used by Song Information so already-cached libraries immediately show deep tags).
+pub fn inspect_path(path: &Path) -> Option<Value> {
+    let f = File::open(path).ok()?;
+    let mut art = Vec::new();
+    let mut info = inspect(f, &mut art)?;
+    if info.get("file_size").and_then(|v| v.as_u64()).is_none() {
+        if let Ok(meta) = std::fs::metadata(path) {
+            info["file_size"] = json!(meta.len());
+        }
     }
     Some(info)
 }
@@ -195,5 +395,64 @@ mod tests {
         let mut art = Vec::new();
         extract_tag_fields(tag, &mut info, &mut art);
         assert_eq!(info["artist"], "Phil Collins, Disney");
+    }
+
+    #[test]
+    fn deep_id3v2_metadata_extracts_extended_fields() {
+        let mut body = Vec::new();
+        for (id, text) in [
+            (b"TIT2", "You'll Be in My Heart"),
+            (b"TPE1", "Niki"),
+            (b"TPE2", "NIKI"),
+            (b"TALB", "You'll Be In My Heart"),
+            (b"TCOM", "Phil Collins"),
+            (b"TPUB", "88rising"),
+            (b"TSRC", "USZZZ2400001"),
+            (b"TRCK", "3/12"),
+            (b"TPOS", "1/2"),
+            (b"TDRC", "2024-09-14"),
+            (b"TBPM", "104"),
+            (b"TSSE", "Lavf60.16.100"),
+        ] {
+            body.extend_from_slice(id);
+            let payload_len = 1 + text.len();
+            body.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            body.extend_from_slice(&[0, 0]);
+            body.push(3); // UTF-8
+            body.extend_from_slice(text.as_bytes());
+        }
+        let mut id3 = Vec::new();
+        id3.extend_from_slice(b"ID3");
+        id3.extend_from_slice(&[4, 0, 0]);
+        let sz = body.len() as u32;
+        id3.extend_from_slice(&[
+            ((sz >> 21) & 0x7F) as u8,
+            ((sz >> 14) & 0x7F) as u8,
+            ((sz >> 7) & 0x7F) as u8,
+            (sz & 0x7F) as u8,
+        ]);
+        id3.extend_from_slice(&body);
+
+        let tagged = Probe::with_file_type(Cursor::new(id3), FileType::Mpeg)
+            .options(ParseOptions::new().read_properties(false))
+            .read()
+            .expect("parsed ID3v2.4 tag");
+        let tag = tagged.primary_tag().expect("primary tag");
+        let mut info = json!({});
+        let mut art = Vec::new();
+        extract_tag_fields(tag, &mut info, &mut art);
+        assert_eq!(info["album_artist"], "NIKI");
+        assert_eq!(info["composer"], "Phil Collins");
+        assert_eq!(info["label"], "88rising");
+        assert_eq!(info["isrc"], "USZZZ2400001");
+        assert_eq!(info["track_number"], 3);
+        assert_eq!(info["track_total"], 12);
+        assert_eq!(info["disc_number"], 1);
+        assert_eq!(info["disc_total"], 2);
+        assert_eq!(info["year"], 2024);
+        assert_eq!(info["date"], "2024-09-14");
+        assert_eq!(info["bpm"], "104");
+        assert_eq!(info["encoder"], "Lavf60.16.100");
+        assert_eq!(info["tag_type"], "ID3v2");
     }
 }

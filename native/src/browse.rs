@@ -160,8 +160,13 @@ impl App {
                 Stroke::new(1.4 * fc.s, cl_col),
             );
             if close_feel.clicked {
-                self.save();
-                fc.p.ctx().send_viewport_cmd(ViewportCommand::Close);
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                self.open_quit_modal();
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    self.save();
+                    fc.p.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
             }
         }
     }
@@ -378,7 +383,8 @@ impl App {
                 top = 104.;
             }
             if page != Queue {
-                let pill_w = w - 122.;
+                let sort_w = 102.;
+                let pill_w = w - sort_w - 40.;
                 let search_feel = c.feel(Id::new("search-box"), 16., top, pill_w, 33., GOLD);
                 let focus_t = ease(c.p.ctx().animate_bool_with_time(
                     Id::new("search-focus"),
@@ -409,9 +415,9 @@ impl App {
                 let ctx = c.p.ctx();
                 let key = Id::new("search-songs");
                 let edit_w = if self.shell.search.is_empty() {
-                    w - 166.
+                    pill_w - 44.
                 } else {
-                    w - 194.
+                    pill_w - 72.
                 };
                 let mut ui = Ui::new(
                     ctx.clone(),
@@ -428,15 +434,16 @@ impl App {
                     c.rect(48., top + 1., edit_w, 31.),
                     TextEdit::singleline(&mut self.shell.search)
                         .id(key)
-                        .hint_text("Search songs, artists, albums")
+                        .hint_text("Search music, artists, format")
                         .font(FontId::proportional(13. * c.s))
                         .text_color(WHITE)
                         .frame(false)
                         .vertical_align(Align::Center)
                         .margin(0),
                 );
-                if self.shell.searching && !response.has_focus() && !response.lost_focus()
-                    || c.hit(16., top, 28., 33.)
+                if (self.shell.searching && !response.has_focus() && !response.lost_focus()
+                    || c.hit(16., top, 28., 33.))
+                    && !self.has_modal()
                 {
                     response.request_focus()
                 }
@@ -445,11 +452,12 @@ impl App {
                     self.scroll = 0.
                 }
                 if !self.shell.search.is_empty() {
-                    let clr_feel = c.feel(Id::new("search-clear"), w - 138., top, 32., 33., GOLD);
+                    let clr_x = 16. + pill_w - 16.;
+                    let clr_feel = c.feel(Id::new("search-clear"), clr_x - 16., top, 32., 33., GOLD);
                     self.glow_icon(
                         c,
                         "btn_audio_play_popup_close_normal",
-                        w - 122.,
+                        clr_x,
                         top + 16.5,
                         22.,
                         22.,
@@ -457,25 +465,132 @@ impl App {
                         GOLD,
                         clr_feel.glow,
                     );
-                    if clr_feel.clicked || c.hit(w - 140., top, 34., 33.) {
+                    if clr_feel.clicked || c.hit(clr_x - 18., top, 34., 33.) {
                         self.shell.search.clear();
                         response.request_focus();
                         self.shell.searching = true;
                         self.scroll = 0.;
                     }
                 }
-                if self.pill(
-                    c,
-                    w - 96.,
+                // Premium Walkman Sort & Filter button pill (opens full Sort & Filter modal)
+                let eff_sort = self.shell.sort.effective(page, self.shell.group.0);
+                let eff_filter = self.shell.audio_filter.effective(page);
+                let has_active_filter = eff_filter != AudioFilter::All;
+                let non_default_sort = eff_sort != SortMode::for_page(page, self.shell.group.0)[0]
+                    || self.shell.sort_desc != eff_sort.default_desc();
+                let sx = w - sort_w - 16.;
+                let sf = c.feel(Id::new("sort-filter-pill"), sx, top, sort_w, 33., GOLD);
+                let accent = if has_active_filter {
+                    0.85
+                } else if non_default_sort {
+                    0.48
+                } else {
+                    0.0
+                };
+                let pill_glow = sf.glow.max(accent * 0.45);
+                c.fill(
+                    sx,
                     top,
-                    80.,
+                    sort_w,
                     33.,
-                    ["Added", "Title", "Artist"][self.shell.sort],
-                ) {
-                    self.shell.sort = (self.shell.sort + 1) % 3;
-                    self.scroll = 0.;
+                    16.5,
+                    mix(
+                        rgba(16),
+                        Color32::from_rgb(38, 31, 18),
+                        (accent * 0.85 + sf.hover * 0.35).clamp(0., 1.),
+                    ),
+                );
+                c.p.rect_stroke(
+                    c.rect(sx, top, sort_w, 33.),
+                    16.5 * c.s,
+                    Stroke::new(
+                        0.85 * c.s,
+                        mix(rgba(40), GOLD, pill_glow.clamp(0., 1.)),
+                    ),
+                    StrokeKind::Inside,
+                );
+                // Crisp geometric 3-bar sort icon on left
+                let ix = sx + 12.;
+                let iy = top + 16.5;
+                let icon_col = if has_active_filter || non_default_sort {
+                    mix(GOLD, WHITE, sf.glow * 0.25)
+                } else {
+                    mix(rgba(195), GOLD, sf.glow * 0.85)
+                };
+                for (bi, bw) in [(0, 10.5f32), (1, 7.2), (2, 4.2)] {
+                    let by = iy - 3.6 + bi as f32 * 3.6;
+                    c.fill(ix, by - 0.65, bw, 1.3, 0.65, icon_col);
                 }
-                top += 43.;
+                let sort_lbl = eff_sort.pill_label(page, self.shell.sort_desc);
+                c.weight("SST Medium").glow_label(
+                    sx + 27.,
+                    top + 16.5,
+                    sort_w - if has_active_filter { 40. } else { 32. },
+                    11.8,
+                    if has_active_filter || non_default_sort {
+                        mix(GOLD, WHITE, sf.glow * 0.25)
+                    } else {
+                        mix(WHITE, GOLD, sf.glow * 0.72)
+                    },
+                    GOLD,
+                    sf.glow,
+                    &sort_lbl,
+                    false,
+                );
+                if has_active_filter {
+                    c.ambient_glow(c.at(sx + sort_w - 11., top + 16.5), 9. * c.s, GOLD, 0.38);
+                    c.circle(sx + sort_w - 11., top + 16.5, 3.0, GOLD);
+                }
+                if sf.clicked {
+                    self.open_sort_modal(page);
+                }
+                top += 42.;
+
+                // Compact active filter chip banner when an audio filter is applied
+                if has_active_filter {
+                    let chip_lbl = format!("Filter  ·  {}", eff_filter.label());
+                    c.fill(
+                        16.,
+                        top,
+                        126.,
+                        24.,
+                        12.,
+                        Color32::from_rgba_unmultiplied(245, 206, 121, 24),
+                    );
+                    c.p.rect_stroke(
+                        c.rect(16., top, 126., 24.),
+                        12. * c.s,
+                        Stroke::new(0.75 * c.s, GOLD.gamma_multiply(0.55)),
+                        StrokeKind::Inside,
+                    );
+                    c.weight("SST Medium").label(
+                        27.,
+                        top + 12.,
+                        106.,
+                        11.0,
+                        GOLD,
+                        &chip_lbl,
+                        false,
+                    );
+                    let clr_f = c.feel(Id::new("clear-audio-filter"), 148., top, 54., 24., GOLD);
+                    c.weight("SST Medium").glow_label(
+                        152.,
+                        top + 12.,
+                        48.,
+                        11.0,
+                        mix(DIM, GOLD, clr_f.glow * 0.85),
+                        GOLD,
+                        clr_f.glow,
+                        "Clear",
+                        false,
+                    );
+                    if clr_f.clicked {
+                        self.shell.audio_filter = AudioFilter::All;
+                        self.scroll = 0.;
+                        self.shell.scroll_main.reset();
+                    }
+                    top += 31.;
+                }
             } else {
                 // Play Queue compact header bar: track count + drag hint + Clear button.
                 let q_len = self.q["order"]
@@ -526,17 +641,45 @@ impl App {
             Artists => Some("artist"),
             _ => None,
         };
+        let eff_sort = self.shell.sort.effective(page, self.shell.group.0);
+        let eff_filter = self.shell.audio_filter.effective(page);
         let cache_key = (
             page as u8,
             self.lib.songs.len(),
-            self.shell.sort,
+            eff_sort as u8,
+            self.shell.sort_desc,
+            eff_filter as u8,
             self.shell.search.clone(),
             self.shell.group.0,
             self.shell.group.1.clone(),
             self.shell.list_rev,
         );
         if self.shell.row_cache.key != cache_key {
-            let query = self.shell.search.to_lowercase();
+            let tokens: Vec<String> = self
+                .shell
+                .search
+                .split_whitespace()
+                .map(|t| t.to_lowercase())
+                .collect();
+            let matches_query = |s: &Song| -> bool {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {} {} {} {} {}",
+                    s.text("title"),
+                    s.text("artist"),
+                    s.text("album"),
+                    s.info["album_artist"].as_str().unwrap_or(""),
+                    s.text("genre"),
+                    s.info["composer"].as_str().unwrap_or(""),
+                    s.info["label"].as_str().unwrap_or(""),
+                    s.info["date"].as_str().unwrap_or(""),
+                    s.label(),
+                )
+                .to_lowercase();
+                tokens.iter().all(|tok| hay.contains(tok))
+            };
             let mut items: Vec<usize> = if page == Queue {
                 self.q["order"]
                     .as_array()
@@ -559,11 +702,9 @@ impl App {
                     .into_iter()
                     .flat_map(|(_, paths)| paths)
                     .filter_map(|p| reverse.get(p).copied())
-                    .filter(|id| {
-                        query.is_empty()
-                            || ["artist", "album", "title"].iter().any(|k| {
-                                self.lib.songs[*id].text(k).to_lowercase().contains(&query)
-                            })
+                    .filter(|&id| {
+                        let s = &self.lib.songs[id];
+                        eff_filter.matches(s) && matches_query(s)
                     })
                     .collect()
             } else {
@@ -575,7 +716,7 @@ impl App {
                     .filter(|(_, s)| {
                         (match page {
                             Favorites => s.favorite,
-                            HiRes => s.info["hires"] == true,
+                            HiRes => s.info["hires"] == true || s.bits() == 1,
                             Collection if self.shell.group.0 == "directory" => {
                                 s.path.parent() == Some(std::path::Path::new(&self.shell.group.1))
                             }
@@ -587,10 +728,8 @@ impl App {
                             Collection => s.text(self.shell.group.0) == self.shell.group.1,
                             Transfers => !s.path.starts_with(self.lib.root.join("demo")),
                             _ => true,
-                        }) && (query.is_empty()
-                            || ["title", "artist", "album", "genre"]
-                                .iter()
-                                .any(|k| s.text(k).to_lowercase().contains(&query)))
+                        }) && eff_filter.matches(s)
+                            && matches_query(s)
                     })
                     .map(|(i, _)| i)
                     .collect()
@@ -605,36 +744,200 @@ impl App {
                 });
                 items.truncate(TRANSFER_COUNT);
             }
+            let desc = self.shell.sort_desc;
             let mut people = Vec::new();
+            let mut counts = Vec::new();
             if page == Artists {
-                let mut seen = HashSet::new();
-                let mut pairs = Vec::new();
-                for &id in &items {
+                let mut map: HashMap<String, (usize, String, usize, usize)> = HashMap::new();
+                for (ord, &id) in items.iter().enumerate() {
                     for name in credits(self.lib.songs[id].text("artist")) {
-                        if seen.insert(name.to_lowercase()) {
-                            pairs.push((id, name.to_string()))
-                        }
+                        let key = name.to_lowercase();
+                        map.entry(key)
+                            .and_modify(|e| e.2 += 1)
+                            .or_insert((id, name.to_string(), 1, ord));
                     }
                 }
-                if self.shell.sort != 0 {
-                    pairs.sort_by_cached_key(|p| p.1.to_lowercase())
+                let mut entries: Vec<(usize, String, usize, usize)> = map.into_values().collect();
+                match eff_sort {
+                    SortMode::Added => entries.sort_by_key(|e| e.3),
+                    SortMode::Title => entries.sort_by(|a, b| {
+                        a.1.to_lowercase().cmp(&b.1.to_lowercase())
+                    }),
+                    SortMode::Tracks => entries.sort_by(|a, b| {
+                        a.2.cmp(&b.2)
+                            .then_with(|| b.1.to_lowercase().cmp(&a.1.to_lowercase()))
+                    }),
+                    _ => {}
                 }
-                (items, people) = pairs.into_iter().unzip();
+                if (eff_sort == SortMode::Added && !desc) || (eff_sort != SortMode::Added && desc) {
+                    entries.reverse();
+                }
+                items = Vec::with_capacity(entries.len());
+                for (id, name, cnt, _) in entries {
+                    items.push(id);
+                    people.push(name);
+                    counts.push(cnt);
+                }
             } else if let Some(g) = group {
-                let mut seen = HashSet::new();
-                items.retain(|&id| seen.insert(self.lib.songs[id].text(g)));
-            }
-            if !matches!(page, Queue | Artists) && self.shell.sort != 0 {
-                let k = group.unwrap_or(if self.shell.sort == 1 {
-                    "title"
-                } else {
-                    "artist"
-                });
-                items.sort_by_cached_key(|&i| self.lib.songs[i].text(k).to_lowercase())
+                // Albums or Genres: aggregate track counts, max quality, and release year per group!
+                struct GroupEntry {
+                    rep_id: usize,
+                    name_lc: String,
+                    artist_lc: String,
+                    count: usize,
+                    max_quality: u64,
+                    max_year: u64,
+                    first_ord: usize,
+                }
+                let mut map: HashMap<String, GroupEntry> = HashMap::new();
+                for (ord, &id) in items.iter().enumerate() {
+                    let s = &self.lib.songs[id];
+                    let gname = s.text(g);
+                    let gkey = gname.to_lowercase();
+                    let qscore = song_quality_score(s);
+                    let yr = s.info["year"].as_u64().unwrap_or(0);
+                    map.entry(gkey)
+                        .and_modify(|e| {
+                            e.count += 1;
+                            if qscore > e.max_quality {
+                                e.max_quality = qscore;
+                            }
+                            if yr > e.max_year {
+                                e.max_year = yr;
+                            }
+                        })
+                        .or_insert_with(|| {
+                            let art_key = s.info["album_artist"]
+                                .as_str()
+                                .filter(|x| !x.is_empty())
+                                .unwrap_or_else(|| s.text("artist"))
+                                .to_lowercase();
+                            GroupEntry {
+                                rep_id: id,
+                                name_lc: gname.to_lowercase(),
+                                artist_lc: art_key,
+                                count: 1,
+                                max_quality: qscore,
+                                max_year: yr,
+                                first_ord: ord,
+                            }
+                        });
+                }
+                let mut entries: Vec<GroupEntry> = map.into_values().collect();
+                match eff_sort {
+                    SortMode::Added => entries.sort_by_key(|e| e.first_ord),
+                    SortMode::Title => entries.sort_by(|a, b| a.name_lc.cmp(&b.name_lc)),
+                    SortMode::Artist => entries.sort_by(|a, b| {
+                        a.artist_lc.cmp(&b.artist_lc).then_with(|| a.name_lc.cmp(&b.name_lc))
+                    }),
+                    SortMode::Year => entries.sort_by(|a, b| {
+                        a.max_year.cmp(&b.max_year).then_with(|| a.name_lc.cmp(&b.name_lc))
+                    }),
+                    SortMode::Tracks => entries.sort_by(|a, b| {
+                        a.count.cmp(&b.count).then_with(|| b.name_lc.cmp(&a.name_lc))
+                    }),
+                    SortMode::Quality => entries.sort_by(|a, b| {
+                        a.max_quality.cmp(&b.max_quality).then_with(|| b.name_lc.cmp(&a.name_lc))
+                    }),
+                    _ => entries.sort_by_key(|e| e.first_ord),
+                }
+                if (eff_sort == SortMode::Added && !desc) || (eff_sort != SortMode::Added && desc) {
+                    entries.reverse();
+                }
+                items = Vec::with_capacity(entries.len());
+                for e in entries {
+                    items.push(e.rep_id);
+                    counts.push(e.count);
+                }
+            } else if page != Queue {
+                match eff_sort {
+                    SortMode::Added => {
+                        // items already starts in newest-first order
+                        if !desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::Title => {
+                        items.sort_by_cached_key(|&i| self.lib.songs[i].text("title").to_lowercase());
+                        if desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::Artist => {
+                        items.sort_by_cached_key(|&i| {
+                            (
+                                self.lib.songs[i].text("artist").to_lowercase(),
+                                self.lib.songs[i].text("album").to_lowercase(),
+                                self.lib.songs[i].text("title").to_lowercase(),
+                            )
+                        });
+                        if desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::Album => {
+                        items.sort_by_cached_key(|&i| {
+                            let s = &self.lib.songs[i];
+                            (
+                                s.text("album").to_lowercase(),
+                                s.info["disc_number"].as_u64().unwrap_or(1),
+                                s.info["track_number"].as_u64().unwrap_or(u64::MAX),
+                                s.text("title").to_lowercase(),
+                            )
+                        });
+                        if desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::TrackNo => {
+                        items.sort_by_cached_key(|&i| {
+                            let s = &self.lib.songs[i];
+                            (
+                                s.info["disc_number"].as_u64().unwrap_or(1),
+                                s.info["track_number"].as_u64().unwrap_or(u64::MAX),
+                                s.text("title").to_lowercase(),
+                            )
+                        });
+                        if desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::Year => {
+                        items.sort_by_cached_key(|&i| {
+                            let s = &self.lib.songs[i];
+                            (
+                                s.info["year"].as_u64().unwrap_or(0),
+                                s.text("album").to_lowercase(),
+                                s.info["track_number"].as_u64().unwrap_or(0),
+                            )
+                        });
+                        if desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::Duration => {
+                        items.sort_by(|&a, &b| {
+                            self.lib.songs[a]
+                                .duration()
+                                .total_cmp(&self.lib.songs[b].duration())
+                        });
+                        if desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::Quality => {
+                        items.sort_by_key(|&i| song_quality_score(&self.lib.songs[i]));
+                        if desc {
+                            items.reverse();
+                        }
+                    }
+                    SortMode::Tracks => {}
+                }
             }
             self.shell.row_cache.key = cache_key;
             self.shell.row_cache.items = items;
             self.shell.row_cache.people = people;
+            self.shell.row_cache.counts = counts;
         }
         let item_count = self.shell.row_cache.items.len();
         if page == Transfers && item_count == 0 && self.shell.search.is_empty() {
@@ -670,7 +973,7 @@ impl App {
             1
         };
         let cw = (w - 22.) / cols as f32;
-        let height = if grid { cw + 34. } else { 60. };
+        let height = if grid { cw + 46. } else { 60. };
         let max_scroll = (item_count.div_ceil(cols) as f32 * height - bottom + top).max(0.);
         let dragging_queue = page == Queue && self.shell.queue_drag.is_some();
         let dt = c.p.ctx().input(|i| i.stable_dt.clamp(0.001, 0.045));
@@ -833,13 +1136,33 @@ impl App {
                 };
                 area.weight("SST Medium").glow_label(
                     x + 6.,
-                    y + cw + 10.,
+                    y + cw + 9.,
                     cw - 12.,
-                    14.,
+                    13.5,
                     mix(WHITE, GOLD, art_feel.glow * 0.85),
                     GOLD,
                     art_feel.glow,
                     title_text,
+                    false,
+                );
+                let cnt = self.shell.row_cache.counts.get(n).copied().unwrap_or(1);
+                let sub_line = if page == Albums {
+                    let s = &self.lib.songs[id];
+                    let art = s.info["album_artist"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| s.text("artist"));
+                    format!("{}  ·  {} {}", format_artists(art), cnt, if cnt == 1 { "track" } else { "tracks" })
+                } else {
+                    format!("{cnt} {}", if cnt == 1 { "track" } else { "tracks" })
+                };
+                area.label(
+                    x + 6.,
+                    y + cw + 25.,
+                    cw - 12.,
+                    11.2,
+                    DIM,
+                    &sub_line,
                     false,
                 );
                 if art_feel.clicked || (in_list && c.hit(x, y, cw, height)) {

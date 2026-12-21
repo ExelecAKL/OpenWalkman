@@ -586,67 +586,379 @@ impl App {
     }
     pub(super) fn details(&mut self, c: &Canvas) {
         let target_id = self.shell.info_song.unwrap_or(self.id);
-        let t = self
+        let song_path = self
             .lib
             .songs
             .get(target_id)
-            .unwrap_or_else(|| self.song());
-        let is_current = target_id == self.id;
-        let fields = [
-            ("Track", t.text("title").to_string()),
-            ("Artist", format_artists(t.text("artist"))),
-            ("Album", t.text("album").to_string()),
-            ("Source", t.label().to_owned()),
-            (
-                "Channels",
-                if t.info["channels"] == 2 {
-                    "Stereo".into()
-                } else {
-                    "Mono".into()
-                },
-            ),
-            (
-                "Render path",
-                if !is_current {
-                    "Play track to inspect output path".into()
-                } else if self.route.is_empty() {
-                    "Start playback to check output".into()
-                } else {
-                    self.route.clone()
-                },
-            ),
-            (
-                "Bluetooth codec",
-                if self.codec.is_empty() {
-                    "Not reported".into()
-                } else {
-                    self.codec.clone()
-                },
-            ),
-            (
-                "File",
-                t.path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-        ];
-        let height = (c.h - 194.) / fields.len() as f32;
-        for (n, (k, v)) in fields.iter().enumerate() {
-            let y = 65. + n as f32 * height;
-            c.label(22., y + 11., 320., 11.5, DIM, k, false);
-            c.label(22., y + 31., 320., 14., WHITE, v, false);
-            c.hairline_h(22., y + height - 3., 316., 30);
+            .map(|s| s.path.clone())
+            .unwrap_or_default();
+        if self.shell.info_deep.as_ref().map(|(id, _)| *id) != Some(target_id) {
+            let deep = if !song_path.as_os_str().is_empty() && song_path.is_file() {
+                wm_player::tags::inspect_path(&song_path).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            self.shell.info_deep = Some((target_id, deep));
         }
-        if self.pill(
-            c,
-            21.,
-            c.h - 123.,
-            318.,
-            37.,
-            "Analyze spectrum and bit depth",
+        let deep = self
+            .shell
+            .info_deep
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Null);
+        let (t_info, t_path, t_label, t_bits, dur, t_title, t_artist, t_album, cover_path) = {
+            let t = self
+                .lib
+                .songs
+                .get(target_id)
+                .unwrap_or_else(|| self.song());
+            (
+                t.info.clone(),
+                t.path.clone(),
+                t.label().to_owned(),
+                t.bits(),
+                t.duration(),
+                t.text("title").to_owned(),
+                t.text("artist").to_owned(),
+                t.text("album").to_owned(),
+                t.cover.clone(),
+            )
+        };
+        let is_current = target_id == self.id && self.has_session;
+        let (cover_tex, cover_cols) = self.lib.cover(c.p.ctx(), &cover_path);
+        let cover_dim = cover_tex.size();
+
+        let pick_str = |key: &str| -> Option<String> {
+            deep.get(key)
+                .and_then(|v| v.as_str())
+                .or_else(|| t_info.get(key).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let pick_u64 = |key: &str| -> Option<u64> {
+            deep.get(key)
+                .and_then(|v| v.as_u64())
+                .or_else(|| t_info.get(key).and_then(|v| v.as_u64()))
+        };
+
+        let title = pick_str("title").unwrap_or(t_title);
+        let artist_raw = pick_str("artist").unwrap_or(t_artist);
+        let artist = format_artists(&artist_raw);
+        let album = pick_str("album").unwrap_or(t_album);
+        let hires = t_info["hires"] == true || t_bits == 1;
+        let file_size = pick_u64("file_size")
+            .or_else(|| std::fs::metadata(&t_path).ok().map(|m| m.len()));
+        let bitrate_kbps = pick_u64("bitrate").filter(|&b| b > 0).or_else(|| {
+            let sz = file_size?;
+            (dur > 0.5).then(|| ((sz as f64 * 8.0) / (dur * 1000.0)).round() as u64)
+        });
+        let format_size = |bytes: u64| -> String {
+            if bytes >= 1_048_576 {
+                format!("{:.2} MB ({} bytes)", bytes as f64 / 1_048_576.0, bytes)
+            } else if bytes >= 1024 {
+                format!("{:.1} KB ({} bytes)", bytes as f64 / 1024.0, bytes)
+            } else {
+                format!("{bytes} bytes")
+            }
+        };
+        let channels = match pick_u64("channels").unwrap_or(2) {
+            1 => "Mono (1 ch)".into(),
+            2 => "Stereo (2 ch)".into(),
+            n => format!("{n} channels"),
+        };
+        let render_path = if !is_current {
+            "Play track to inspect live output path".into()
+        } else if self.route.is_empty() {
+            "Paused  ·  Start playback to inspect path".into()
+        } else {
+            self.route.clone()
+        };
+        let bt_codec = if self.codec.is_empty() {
+            "Not reported".into()
+        } else {
+            self.codec.clone()
+        };
+
+        let mut sections: Vec<(&'static str, Vec<(&'static str, String, bool)>)> = Vec::new();
+
+        // 1. Playback & Signal Path
+        let mut sig: Vec<(&'static str, String, bool)> = vec![
+            ("Source", t_label.clone(), hires),
+            ("Channels", channels, false),
+            ("Duration", clock(dur), false),
+        ];
+        if let Some(kbps) = bitrate_kbps {
+            sig.push(("Bitrate", format!("{kbps} kbps"), false));
+        }
+        let path_gold = is_current
+            && (render_path.contains("DSD")
+                || render_path.contains("Exclusive")
+                || render_path.contains("Direct"));
+        sig.push(("Render path", render_path, path_gold));
+        sig.push(("Bluetooth codec", bt_codec, !self.codec.is_empty()));
+        sections.push(("PLAYBACK & SIGNAL PATH", sig));
+
+        // 2. Track Metadata
+        let mut meta: Vec<(&'static str, String, bool)> = vec![
+            ("Track", title.clone(), false),
+            ("Artist", artist.clone(), false),
+        ];
+        if let Some(aa) = pick_str("album_artist") {
+            let fmt_aa = format_artists(&aa);
+            if fmt_aa != artist {
+                meta.push(("Album artist", fmt_aa, false));
+            }
+        }
+        meta.push(("Album", album, false));
+        let track_disc = match (
+            pick_u64("track_number"),
+            pick_u64("track_total"),
+            pick_u64("disc_number"),
+            pick_u64("disc_total"),
         ) {
+            (Some(tn), tt, dn, dt) => {
+                let mut s = match tt {
+                    Some(tot) if tot > 0 => format!("Track {tn:02} / {tot:02}"),
+                    _ => format!("Track {tn:02}"),
+                };
+                if let Some(d) = dn {
+                    match dt {
+                        Some(dtot) if dtot > 0 => s.push_str(&format!("  ·  Disc {d} / {dtot}")),
+                        _ => s.push_str(&format!("  ·  Disc {d}")),
+                    }
+                }
+                Some(s)
+            }
+            (None, _, Some(d), dt) => Some(match dt {
+                Some(dtot) if dtot > 0 => format!("Disc {d} / {dtot}"),
+                _ => format!("Disc {d}"),
+            }),
+            _ => None,
+        };
+        if let Some(td) = track_disc {
+            meta.push(("Track / Disc", td, false));
+        }
+        if let Some(date) = pick_str("date").or_else(|| pick_u64("year").map(|y| y.to_string())) {
+            meta.push(("Release date", date, false));
+        }
+        if let Some(genre) = pick_str("genre") {
+            meta.push(("Genre", genre, false));
+        }
+        if let Some(comp) = pick_str("composer") {
+            meta.push(("Composer", comp, false));
+        }
+        if let Some(lyr) = pick_str("lyricist") {
+            meta.push(("Lyricist", lyr, false));
+        }
+        if let Some(cond) = pick_str("conductor") {
+            meta.push(("Conductor", cond, false));
+        }
+        if let Some(bpm) = pick_str("bpm") {
+            meta.push(("Tempo", format!("{bpm} BPM"), false));
+        }
+        if let Some(mood) = pick_str("mood") {
+            meta.push(("Mood", mood, false));
+        }
+        if let Some(lang) = pick_str("language") {
+            meta.push(("Language", lang, false));
+        }
+        sections.push(("TRACK METADATA", meta));
+
+        // 3. Production & Technical
+        let mut tech: Vec<(&'static str, String, bool)> = Vec::new();
+        if let Some(prod) = pick_str("producer") {
+            tech.push(("Producer", prod, false));
+        }
+        if let Some(eng) = pick_str("engineer") {
+            tech.push(("Engineer", eng, false));
+        }
+        if let Some(lbl) = pick_str("label") {
+            tech.push(("Label / Publisher", lbl, false));
+        }
+        if let Some(cat) = pick_str("catalog_number") {
+            tech.push(("Catalog #", cat, false));
+        }
+        if let Some(isrc) = pick_str("isrc") {
+            tech.push(("ISRC", isrc, false));
+        }
+        if let Some(bc) = pick_str("barcode") {
+            tech.push(("Barcode", bc, false));
+        }
+        if let Some(cr) = pick_str("copyright") {
+            tech.push(("Copyright", cr, false));
+        }
+        let rg_parts: Vec<String> = [
+            pick_str("rg_track_gain").map(|v| format!("Track {v}")),
+            pick_str("rg_track_peak").map(|v| format!("Peak {v}")),
+            pick_str("rg_album_gain").map(|v| format!("Album {v}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !rg_parts.is_empty() {
+            tech.push(("ReplayGain", rg_parts.join("  ·  "), false));
+        }
+        if let Some(dr) = pick_str("dynamic_range") {
+            tech.push(("Dynamic range", format!("DR{dr}"), true));
+        }
+        let tag_enc: Vec<String> = [pick_str("tag_type"), pick_str("encoder")]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !tag_enc.is_empty() {
+            tech.push(("Tag / Encoder", tag_enc.join("  ·  "), false));
+        }
+        if let Some(ab) = pick_u64("art_bytes") {
+            let mime = pick_str("art_mime")
+                .map(|m| m.rsplit('/').next().unwrap_or(&m).to_ascii_uppercase())
+                .unwrap_or_else(|| "IMG".into());
+            let dim = if cover_dim[0] > 0 && cover_dim[1] > 0 {
+                format!("{} × {}  ·  ", cover_dim[0], cover_dim[1])
+            } else {
+                String::new()
+            };
+            tech.push((
+                "Embedded cover",
+                format!("{dim}{mime}  ·  {:.0} KB", ab as f64 / 1024.0),
+                false,
+            ));
+        }
+        if let Some(cmt) = pick_str("comment") {
+            tech.push(("Comment", cmt, false));
+        }
+        if !tech.is_empty() {
+            sections.push(("PRODUCTION & TECHNICAL", tech));
+        }
+
+        // 4. File Location
+        let mut file_sec: Vec<(&'static str, String, bool)> = Vec::new();
+        if let Some(sz) = file_size {
+            file_sec.push(("File size", format_size(sz), false));
+        }
+        file_sec.push((
+            "File name",
+            t_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            false,
+        ));
+        if let Some(parent) = t_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            file_sec.push(("Folder", parent.to_string_lossy().into_owned(), false));
+        }
+        sections.push(("FILE LOCATION", file_sec));
+
+        // Smooth scrollable body with sticky Spectrum CTA above Mini player
+        let top = 62.;
+        let bottom = c.h - if self.shell.wide { 68. } else { 126. };
+        let h = (bottom - top).max(160.);
+        let max_scroll = (self.shell.info_end - h).max(0.);
+        self.shell.scroll_main.offset = self.scroll;
+        self.scroll = self.shell.scroll_main.step(
+            c.p.ctx(),
+            c.inside(0., top, 360., h),
+            c.held,
+            c.s,
+            max_scroll,
+            self.time,
+        );
+        let mut sc = c.shift(0., top - self.scroll);
+        sc.p = c.p.with_clip_rect(Rect::from_min_max(
+            pos2(c.pane.left(), c.at(0., top).y),
+            pos2(c.pane.right(), c.at(0., bottom).y),
+        ));
+        sc.clicked &= c.inside(0., top, 360., h);
+        let b = &sc;
+
+        // Compact Hero Header Card (artwork + title + artist + quick spec)
+        let mut y = 8.;
+        b.fill(16., y, 328., 82., 14., rgba(12));
+        b.p.rect_stroke(
+            b.rect(16., y, 328., 82.),
+            14. * b.s,
+            Stroke::new(0.8 * b.s, rgba(28)),
+            StrokeKind::Inside,
+        );
+        b.ambient_ellipse(
+            b.at(58., y + 41.),
+            62. * b.s,
+            38. * b.s,
+            mix(cover_cols[0], GOLD, 0.35),
+            0.18,
+        );
+        b.art(&cover_tex, 57., y + 41., 58., 8.);
+        b.weight("SST Bold")
+            .label(98., y + 23., 234., 14.5, WHITE, &title, false);
+        b.weight("SST Medium")
+            .label(98., y + 42., 234., 12.2, rgba(196), &artist, false);
+        let quick_spec = match bitrate_kbps {
+            Some(kbps) => format!("{t_label}  ·  {kbps} kbps"),
+            None => t_label,
+        };
+        b.weight("SST Medium").label(
+            98.,
+            y + 60.,
+            234.,
+            10.8,
+            if hires { GOLD } else { DIM },
+            &quick_spec,
+            false,
+        );
+        y += 96.;
+
+        let val_font = FontId::new(13.2 * b.s, FontFamily::Proportional);
+        let wrap_w = 304. * b.s;
+        for (heading, rows) in sections {
+            b.weight("SST Bold")
+                .label(22., y + 10., 316., 10.6, GOLD, heading, false);
+            y += 22.;
+            let card_start = y;
+            let mut row_layouts = Vec::with_capacity(rows.len());
+            let mut total_rows_h = 8.0f32;
+            for (k, v, is_gold) in rows {
+                let col = if is_gold { GOLD } else { WHITE };
+                let g = b.p.layout(v, val_font.clone(), col, wrap_w);
+                let gh = (g.size().y / b.s).max(16.);
+                let rh = 24. + gh + 10.;
+                total_rows_h += rh;
+                row_layouts.push((k, g, col, rh));
+            }
+            b.fill(16., card_start, 328., total_rows_h, 14., rgba(12));
+            b.p.rect_stroke(
+                b.rect(16., card_start, 328., total_rows_h),
+                14. * b.s,
+                Stroke::new(0.75 * b.s, rgba(26)),
+                StrokeKind::Inside,
+            );
+            let mut ry = card_start + 4.;
+            let rlen = row_layouts.len();
+            for (ri, (k, g, col, rh)) in row_layouts.into_iter().enumerate() {
+                b.label(28., ry + 11., 304., 10.8, DIM, k, false);
+                b.p.galley(b.at(28., ry + 20.), g, col);
+                if ri + 1 < rlen {
+                    b.hairline_h(28., ry + rh - 1., 304., 24);
+                }
+                ry += rh;
+            }
+            y = card_start + total_rows_h + 14.;
+        }
+        self.shell.info_end = y + 8.;
+
+        if self.shell.info_end > h {
+            c.fill(
+                355.,
+                top + h * self.scroll / self.shell.info_end,
+                2.,
+                (h * h / self.shell.info_end).max(24.),
+                1.,
+                rgba(56),
+            );
+        }
+
+        let cta_y = c.h - if self.shell.wide { 54. } else { 114. };
+        if self.pill(c, 21., cta_y, 318., 37., "Analyze spectrum and bit depth") {
             self.goto(Spectrum)
         }
         self.mini(c);
@@ -927,6 +1239,22 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let bench_t0 = std::env::var_os("WM_BENCH").map(|_| std::time::Instant::now());
         self.time = ctx.input(|i| i.time);
+        // PC-only close interception: prompt "Quit Walkman?" on OS X / Alt+F4 instead of abrupt exit.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if std::env::var_os("WM_PREVIEW").is_none()
+            && !self.shell.quit_ready
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            if self.shell.quit_outro.is_some() || self.shell.intro.is_some() {
+                self.stop_player();
+                self.save();
+                self.shell.quit_outro = None;
+                self.shell.quit_ready = true;
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.open_quit_modal();
+            }
+        }
         self.lib.pump_covers(ctx);
         self.pump_fonts(ctx);
         self.ensure_initial_fullscreen(ctx);
@@ -991,6 +1319,11 @@ impl eframe::App for App {
         let r = ctx.screen_rect();
         self.navigation(ctx);
         let c = self.desktop(ctx, r);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.render_esc_hold_hud(ctx, r);
+            self.render_quit_outro(ctx, r);
+        }
         if std::env::var("WM_PREVIEW").as_deref() == Ok("intro") {
             let time = self.time;
             self.time = 2.75;

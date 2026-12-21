@@ -39,10 +39,14 @@ static TAPE_VOLUME_QUEUE: std::sync::OnceLock<Mutex<VecDeque<u8>>> = std::sync::
 pub(crate) fn set_tape_volume_capture(enabled: bool) {
     TAPE_VOLUME_CAPTURE.store(enabled, Ordering::Relaxed);
     if !enabled {
-        if let Some(q) = TAPE_VOLUME_QUEUE.get() {
-            if let Ok(mut g) = q.lock() {
-                g.clear();
-            }
+        clear_tape_volume_queue();
+    }
+}
+
+fn clear_tape_volume_queue() {
+    if let Some(q) = TAPE_VOLUME_QUEUE.get() {
+        if let Ok(mut g) = q.lock() {
+            g.clear();
         }
     }
 }
@@ -305,7 +309,8 @@ impl<T: 'static> EventLoop<T> {
                 MainEvent::Pause => {
                     debug!("App Paused - stopped running");
                     self.running = false;
-                    set_tape_volume_capture(false);
+                    // Keep TAPE_VOLUME_CAPTURE armed for instant resume; HAS_FOCUS guards background!
+                    clear_tape_volume_queue();
                 },
                 MainEvent::Stop => {
                     // XXX: how to forward this state to applications?
@@ -455,12 +460,12 @@ impl<T: 'static> EventLoop<T> {
                         if TAPE_VOLUME_CAPTURE.load(Ordering::Relaxed)
                             && HAS_FOCUS.load(Ordering::Relaxed) =>
                     {
+                        let is_up = key.key_code() == Keycode::VolumeUp;
                         if key.action() == KeyAction::Down && key.repeat_count() == 0 {
-                            push_tape_volume_action(if key.key_code() == Keycode::VolumeUp {
-                                1
-                            } else {
-                                2
-                            });
+                            push_tape_volume_action(if is_up { 1 } else { 3 });
+                            self.window_target.p.redraw_requester.request_redraw();
+                        } else if key.action() == KeyAction::Up {
+                            push_tape_volume_action(if is_up { 2 } else { 4 });
                             self.window_target.p.redraw_requester.request_redraw();
                         }
                         input_status = InputStatus::Handled;

@@ -1222,8 +1222,17 @@ pub fn download_and_install_apk(
     }
 }
 
-/// Enable or disable Android hardware Volume `+` (Play) / `-` (Stop) interception
-/// strictly while Walkman's TPS-L2 Cassette Player is open in the foreground.
+/// Raw hardware Volume `+` / `−` press and release events captured strictly in TPS-L2 Tape mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapeRockerEvent {
+    VolUpDown,
+    VolUpUp,
+    VolDownDown,
+    VolDownUp,
+}
+
+/// Enable or disable Android hardware Volume rocker interception strictly while
+/// Walkman's TPS-L2 Cassette Player is active in the foreground.
 pub fn set_tape_volume_transport(enabled: bool) {
     winit::platform::android::set_tape_volume_capture(enabled);
     let _ = java_process(|e, _, cls| {
@@ -1237,12 +1246,29 @@ pub fn set_tape_volume_transport(enabled: bool) {
     });
 }
 
-/// Poll the next hardware Volume `+` ("play") or `-` ("stop") command captured in Tape mode.
-pub fn poll_tape_key() -> Option<&'static str> {
+/// Monotonic generation incremented on every `WmActivity.onResume()` so Rust can
+/// force-resync hardware volume capture and clear stale held-key states on return.
+pub fn resume_generation() -> i32 {
+    java_process(|e, _, cls| Ok(e.call_static_method(cls, "getResumeGen", "()I", &[])?.i()?))
+        .unwrap_or(0)
+}
+
+/// Crisp tactile Android haptic click when a TPS-L2 volume-rocker pattern fires.
+pub fn tape_haptic_click() {
+    let _ = java(|e, a| {
+        e.call_method(a, "performTapeHaptic", "()V", &[])?;
+        Ok(())
+    });
+}
+
+/// Poll the next hardware Volume `+` / `−` press or release event captured in Tape mode.
+pub fn poll_tape_rocker_event() -> Option<TapeRockerEvent> {
     if let Some(code) = winit::platform::android::poll_tape_volume_action() {
         return match code {
-            1 => Some("play"),
-            2 => Some("stop"),
+            1 => Some(TapeRockerEvent::VolUpDown),
+            2 => Some(TapeRockerEvent::VolUpUp),
+            3 => Some(TapeRockerEvent::VolDownDown),
+            4 => Some(TapeRockerEvent::VolDownUp),
             _ => None,
         };
     }
@@ -1260,8 +1286,10 @@ pub fn poll_tape_key() -> Option<&'static str> {
     .ok()
     .flatten()?;
     match raw.as_str() {
-        "play" => Some("play"),
-        "stop" => Some("stop"),
+        "up_down" => Some(TapeRockerEvent::VolUpDown),
+        "up_up" => Some(TapeRockerEvent::VolUpUp),
+        "down_down" => Some(TapeRockerEvent::VolDownDown),
+        "down_up" => Some(TapeRockerEvent::VolDownUp),
         _ => None,
     }
 }

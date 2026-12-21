@@ -132,12 +132,16 @@ impl Output {
                 return;
             }
             if let Err(err) = render(&worker, rate, bits, channels, &device_name, &tx) {
-                let msg = format!(
-                    "Exclusive output unavailable at {} Hz / {} bit ({})",
-                    rate,
-                    bits,
-                    err.code()
-                );
+                let msg = if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                    "Output device disconnected".to_owned()
+                } else {
+                    format!(
+                        "Exclusive output unavailable at {} Hz / {} bit ({})",
+                        rate,
+                        bits,
+                        err.code()
+                    )
+                };
                 worker.lock().unwrap().error = Some(msg.clone());
                 let _ = tx.send(Err(msg));
             }

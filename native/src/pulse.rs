@@ -567,6 +567,202 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// PC-only subtle HUD capsule shown while holding `Esc` to exit with no modal prompt.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn render_esc_hold_hud(&self, ctx: &Context, rect: Rect) {
+        let secs = self.shell.esc_hold_secs;
+        if secs < 0.14 || self.shell.quit_outro.is_some() {
+            return;
+        }
+        let prog = ((secs - 0.14) / (0.72 - 0.14)).clamp(0., 1.);
+        let fade = ease(((secs - 0.14) / 0.12).clamp(0., 1.));
+        let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("esc-hold-hud")));
+        let w = 186.;
+        let h = 34.;
+        let center = pos2(rect.center().x, rect.top() + 34. + (1. - fade) * 6.);
+        let pill = Rect::from_center_size(center, vec2(w, h));
+        p.rect_filled(
+            pill.expand(2.5),
+            19.,
+            Color32::from_black_alpha((125. * fade) as u8),
+        );
+        p.rect_filled(
+            pill,
+            17.,
+            Color32::from_rgba_unmultiplied(15, 16, 21, (242. * fade) as u8),
+        );
+        // Subtle gold progress sweep along bottom inside edge
+        let bar_x0 = pill.left() + 14.;
+        let bar_w = (w - 28.) * prog;
+        let bar_y = pill.bottom() - 4.5;
+        p.rect_filled(
+            Rect::from_min_size(pos2(bar_x0, bar_y), vec2(w - 28., 2.0)),
+            1.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (28. * fade) as u8),
+        );
+        if bar_w > 1.0 {
+            p.rect_filled(
+                Rect::from_min_size(pos2(bar_x0, bar_y), vec2(bar_w, 2.0)),
+                1.0,
+                GOLD.gamma_multiply(fade),
+            );
+        }
+        p.rect_stroke(
+            pill,
+            17.,
+            Stroke::new(0.95_f32, GOLD.gamma_multiply((0.35 + 0.55 * prog) * fade)),
+            StrokeKind::Inside,
+        );
+        p.text(
+            center - vec2(0., 1.5),
+            Align2::CENTER_CENTER,
+            "Hold Esc to exit…",
+            FontId::new(12.2, FontFamily::Name("SST Medium".into())),
+            mix(WHITE, GOLD, prog * 0.65).gamma_multiply(fade),
+        );
+        ctx.request_repaint();
+    }
+
+    /// PC-only Reverse-Opening Walkman Sound Pulse Exit Animation (1.02s total, emblem-free):
+    /// 1) 0.00–0.64s: Smooth 24×24 radial obsidian curtain sweeps inward from screen edges while
+    ///    the glowing Gold -> White Sound Pulse dot lattice converges cleanly to center.
+    /// 2) 0.60–0.90s: Soft final White Sound Pulse dissipates over pure OLED black.
+    /// 3) 0.90–1.02s: Pure OLED black beat, stops playback cleanly, saves final state & closes window.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn render_quit_outro(&mut self, ctx: &Context, rect: Rect) {
+        const TOTAL_DUR: f32 = 1.02;
+        let Some(mut elapsed) = self.shell.quit_outro else {
+            return;
+        };
+        let preview = std::env::var_os("WM_PREVIEW").is_some();
+        if !preview {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.045);
+            elapsed += dt;
+            let skip = elapsed > 0.22
+                && ctx.input(|i| {
+                    i.pointer.primary_clicked()
+                        || i.key_pressed(Key::Enter)
+                        || i.key_pressed(Key::Space)
+                });
+            if elapsed >= TOTAL_DUR || skip {
+                self.stop_player();
+                self.shell.tail = None;
+                self.save();
+                self.shell.quit_outro = None;
+                self.shell.quit_ready = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            self.shell.quit_outro = Some(elapsed);
+        }
+
+        let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("quit-outro")));
+        let center = rect.center();
+        let far = rect.size().length() * 0.54;
+        let pitch = (rect.width().min(rect.height()) / 45.).max(11.);
+
+        // Phase 1 (0.00..0.64s): Inward radial curtain + converging Gold -> White dot lattice
+        let p1 = (elapsed / 0.64).clamp(0.0, 1.0);
+        let inward_norm = (1.0 - ease(p1)) * 1.28;
+        let black_mix = ease(((elapsed - 0.54) / 0.36).clamp(0.0, 1.0));
+        let curtain_col = mix(Color32::from_rgb(5, 6, 8), Color32::BLACK, black_mix);
+
+        if p1 < 0.999 {
+            let n = 24u32;
+            let mut mask = epaint::Mesh::default();
+            mask.vertices.reserve(((n + 1) * (n + 1)) as usize);
+            mask.indices.reserve((n * n * 6) as usize);
+            let inv_n = 1. / n as f32;
+            let inv_far = 1. / far;
+            let base_veil = ease(p1 * 1.65) * 0.34;
+            for y in 0..=n {
+                for x in 0..=n {
+                    let pt = rect.lerp_inside(vec2(x as f32 * inv_n, y as f32 * inv_n));
+                    let d = pt.distance(center) * inv_far;
+                    let radial_a = ease((d - inward_norm + 0.24) / 0.26);
+                    let a = radial_a.max(base_veil).clamp(0.0, 1.0);
+                    mask.colored_vertex(pt, curtain_col.gamma_multiply(a));
+                    if x < n && y < n {
+                        let i = y * (n + 1) + x;
+                        mask.add_triangle(i, i + 1, i + n + 1);
+                        mask.add_triangle(i + 1, i + n + 2, i + n + 1);
+                    }
+                }
+            }
+            painter.add(mask);
+        } else {
+            painter.rect_filled(rect, 0.0, curtain_col);
+        }
+
+        // Converging dot wave (Phase 1) + soft final closing White echo (Phase 2)
+        let fx = self.shell.fx.id();
+        let mut halos = epaint::Mesh::with_texture(fx);
+        let mut lights = epaint::Mesh::with_texture(fx);
+        halos.vertices.reserve(2048);
+        halos.indices.reserve(3072);
+        lights.vertices.reserve(4096);
+        lights.indices.reserve(6144);
+
+        if p1 < 0.98 {
+            let wave_r = inward_norm * far;
+            let echo_r = (wave_r + far * 0.16).min(far * 1.35);
+            let decay = ease((p1 * 5.0).min(1.0)) * (1.0 - ease(((p1 - 0.68) / 0.32).clamp(0.0, 1.0)));
+            let crest_col = mix(GOLD, WHITE, ease(p1));
+            let crest_w = (pitch * 3.5).max(far * 0.105);
+            emit_wave_dots(
+                &mut halos,
+                &mut lights,
+                None,
+                center,
+                center,
+                rect,
+                pitch,
+                wave_r,
+                crest_w,
+                echo_r,
+                crest_w * 0.85,
+                0.45,
+                decay,
+                0.55,
+                |_, _| crest_col,
+                0.96,
+                0.54,
+            );
+        } else if elapsed < 0.92 {
+            let p2 = ((elapsed - 0.60) / 0.32).clamp(0.0, 1.0);
+            let wave_r = far * 0.34 * (1.0 - (1.0 - p2).powi(3));
+            let decay = (1.0 - ease((p2 - 0.12) / 0.88)) * ease(p2 * 7.0) * 0.58;
+            let crest_w = (pitch * 2.8).max(far * 0.08);
+            emit_wave_dots(
+                &mut halos,
+                &mut lights,
+                None,
+                center,
+                center,
+                rect,
+                pitch,
+                wave_r,
+                crest_w,
+                0.0,
+                crest_w,
+                0.0,
+                decay,
+                0.40,
+                |_, _| WHITE,
+                0.92,
+                0.48,
+            );
+        }
+        if !halos.vertices.is_empty() {
+            painter.add(halos);
+        }
+        if !lights.vertices.is_empty() {
+            painter.add(lights);
+        }
+
+        ctx.request_repaint();
+    }
+
     /// Materializes every UI element in exact concentric synchrony with the Climax Reveal White Sound Pulse.
     fn entrance(&self, c: &Canvas, x: f32, y: f32) -> Canvas {
         let Some((wave, p)) = self.intro_wave() else {

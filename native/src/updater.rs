@@ -115,22 +115,63 @@ fn select_platform_asset(assets: &[Value], for_android: bool) -> Option<(String,
 }
 
 fn summarize_notes(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
-        let cleaned = line
-            .trim()
+    let mut lines: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    let mut prev_blank = true;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank && !lines.is_empty() {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("![")
+            || trimmed.starts_with('|')
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("***")
+            || trimmed.starts_with("```")
+            || trimmed.starts_with("<img")
+            || trimmed.starts_with("<div")
+            || trimmed.starts_with("</div")
+        {
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        let is_bullet = trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("• ");
+        let body = trimmed
             .trim_start_matches('#')
             .trim_start_matches(['-', '*', '•'])
             .replace("**", "")
+            .replace("__", "")
+            .replace('`', "")
             .trim()
             .to_owned();
-        if cleaned.is_empty() || cleaned.starts_with("![") || cleaned.starts_with('|') {
+        if body.is_empty() {
             continue;
         }
-        lines.push(cleaned);
-        if lines.len() >= 4 {
+        let formatted = if is_heading {
+            if !prev_blank && !lines.is_empty() {
+                lines.push(String::new());
+            }
+            body
+        } else if is_bullet {
+            format!("• {body}")
+        } else {
+            body
+        };
+        chars += formatted.len() + 1;
+        lines.push(formatted);
+        prev_blank = false;
+        if lines.len() >= 64 || chars >= 3200 {
             break;
         }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
     }
     if lines.is_empty() {
         "New Walkman improvements, fixes, and audio refinements.".into()
@@ -513,5 +554,15 @@ mod tests {
         assert_eq!(android.asset_name, "Walkman-Android-arm64.apk");
 
         assert!(parse_release_json(sample, "1.2.0", false).unwrap().is_none());
+    }
+
+    #[test]
+    fn release_notes_preserve_full_scrollable_bullets() {
+        let body = "## What's New\n- Fix 1\n- Fix 2\n- Fix 3\n- Fix 4\n- Fix 5\n- Fix 6\n\n## Audio\n- DSD Native\n- **MP3** recovery";
+        let notes = summarize_notes(body);
+        assert!(notes.contains("What's New"));
+        assert!(notes.contains("• Fix 1"));
+        assert!(notes.contains("• Fix 6"));
+        assert!(notes.contains("• MP3 recovery"));
     }
 }

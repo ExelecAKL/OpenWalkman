@@ -309,7 +309,11 @@ impl App {
             name = h.model.clone();
             battery = h.battery.clone();
             if let Some(n) = h.cradle {
-                battery.push_str(&format!("    Case {n}%"))
+                if battery.is_empty() {
+                    battery = format!("Case {n}%");
+                } else {
+                    battery.push_str(&format!("    Case {n}%"));
+                }
             }
             effect = h.effect;
         }

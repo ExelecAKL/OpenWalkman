@@ -735,7 +735,8 @@ impl App {
             }
             if !more_clicked && feel.clicked && !self.shell.hold_consumed {
                 if dest == Collection {
-                    self.shell.sort = 0;
+                    self.shell.sort = SortMode::Added;
+                    self.shell.sort_desc = true;
                     self.collection(if lists { "list" } else { "directory" }, name)
                 } else {
                     self.open_group(dest)

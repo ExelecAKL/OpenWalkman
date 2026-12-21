@@ -1568,6 +1568,7 @@ impl App {
                 false,
             );
             if !selected && feel.clicked {
+                let was_playing = self.is_playing();
                 self.stop_player();
                 self.opts.exclusive = false;
                 self.opts.device = key;
@@ -1575,8 +1576,13 @@ impl App {
                 self.codec.clear();
                 self.save();
                 self.sync_bg_deck();
-                self.sync_os_media(true);
-                self.notice("Output changed. Press play to resume.");
+                if was_playing {
+                    self.start();
+                    self.notice("Output switched");
+                } else {
+                    self.sync_os_media(true);
+                    self.notice("Output changed");
+                }
             }
         }
         c.hairline_h(20., bottom + 6., 320., 24);
@@ -1925,8 +1931,22 @@ impl App {
         mc.clicked &= !closing && u > 0.45;
         mc.held &= !closing && u > 0.45;
 
-        if self.shell.update_modal {
+        if {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                self.shell.quit_modal
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                false
+            }
+        } {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            self.render_quit_modal(&mc);
+        } else if self.shell.update_modal {
             self.render_update_modal(&mc);
+        } else if let Some(sort_page) = self.shell.sort_modal {
+            self.render_sort_modal(&mc, sort_page);
         } else if {
             #[cfg(any(windows, target_os = "android"))]
             {
@@ -3250,9 +3270,9 @@ impl App {
         );
 
         let cw = 328.;
-        let ch = if pulsing { 366. } else { 324. };
+        let ch = if pulsing { 366. } else { 398. };
         let cx = (360. - cw) * 0.5;
-        let cy = ((c.h - ch) * 0.5).max(20.);
+        let cy = ((c.h - ch) * 0.5).max(16.);
         let card = Self::draw_modal_card(c, cx, cy, cw, ch);
 
         if pulsing {
@@ -3481,20 +3501,71 @@ impl App {
         c.weight("SST Bold")
             .text(cx + cw * 0.5, cy + 123., 11.5, GOLD, &badge_txt);
 
-        // Concise release highlights
+        // Scrollable release highlights inside a recessed obsidian frame
+        let note_x = cx + 18.;
+        let note_y = cy + 146.;
+        let note_w = cw - 36.;
+        let note_h = 166.;
+        c.fill(note_x, note_y, note_w, note_h, 12., Color32::from_rgb(12, 13, 17));
+        c.p.rect_stroke(
+            c.rect(note_x, note_y, note_w, note_h),
+            12. * c.s,
+            Stroke::new(0.75 * c.s, rgba(30)),
+            StrokeKind::Inside,
+        );
         let galley = c.p.layout(
             body_txt,
-            FontId::proportional(12.6 * c.s),
-            rgba(202),
-            (cw - 44.) * c.s,
+            FontId::proportional(12.2 * c.s),
+            rgba(212),
+            (note_w - 26.) * c.s,
         );
-        let note_clip = c.rect(cx + 22., cy + 148., cw - 44., 92.);
+        let text_h = galley.size().y / c.s;
+        let max_scroll = (text_h + 18. - note_h).max(0.0);
+        let note_scroll = self.shell.scroll_dev.step(
+            c.p.ctx(),
+            c.inside(note_x, note_y, note_w, note_h),
+            c.held,
+            c.s,
+            max_scroll,
+            self.time,
+        );
+        let note_clip = c.rect(note_x + 4., note_y + 4., note_w - 8., note_h - 8.);
         c.p.with_clip_rect(note_clip)
-            .galley(c.at(cx + 22., cy + 150.), galley, WHITE);
+            .galley(c.at(note_x + 12., note_y + 9. - note_scroll), galley, WHITE);
+        // Subtle top/bottom fade cues + slim gold scrollbar when notes exceed the frame height
+        if max_scroll > 1.0 {
+            let track_x = note_x + note_w - 6.5;
+            let track_y = note_y + 10.;
+            let track_h = note_h - 20.;
+            c.fill(track_x, track_y, 2.5, track_h, 1.25, rgba(28));
+            let thumb_h = (track_h * (note_h / (text_h + 18.))).clamp(22., track_h);
+            let thumb_y = track_y + (track_h - thumb_h) * (note_scroll / max_scroll);
+            c.fill(track_x, thumb_y, 2.5, thumb_h, 1.25, GOLD.gamma_multiply(0.78));
+            if note_scroll > 3.0 {
+                c.fill(
+                    note_x + 2.,
+                    note_y + 2.,
+                    note_w - 12.,
+                    12.,
+                    4.,
+                    Color32::from_rgba_unmultiplied(12, 13, 17, 170),
+                );
+            }
+            if note_scroll < max_scroll - 3.0 {
+                c.fill(
+                    note_x + 2.,
+                    note_y + note_h - 14.,
+                    note_w - 12.,
+                    12.,
+                    4.,
+                    Color32::from_rgba_unmultiplied(12, 13, 17, 190),
+                );
+            }
+        }
 
-        c.hairline_h(cx + 18., cy + 250., cw - 36., 34);
+        c.hairline_h(cx + 18., cy + 324., cw - 36., 34);
 
-        let btn_y = cy + 266.;
+        let btn_y = cy + 340.;
         let half = (cw - 48.) * 0.5;
         let later = self.pill(c, cx + 18., btn_y, half, 40., "Later");
 
@@ -3535,6 +3606,276 @@ impl App {
             self.dismiss_modal();
         } else if upd_feel.clicked {
             self.start_update_download();
+        }
+    }
+
+    fn render_sort_modal(&mut self, c: &Canvas, page: Page) {
+        let modes = SortMode::for_page(page, self.shell.group.0);
+        let filters = AudioFilter::for_page(page);
+        let eff_sort = self.shell.sort.effective(page, self.shell.group.0);
+        let eff_filter = self.shell.audio_filter.effective(page);
+
+        let cw = 324.;
+        let row_h = 38.;
+        let filter_rows = filters.len().div_ceil(3);
+        let ch = 66. + 22. + modes.len() as f32 * row_h + 18. + 24. + filter_rows as f32 * 36. + 54.;
+        let cx = (360. - cw) * 0.5;
+        let cy = ((c.h - ch) * 0.5).max(16.);
+        let card = Self::draw_modal_card(c, cx, cy, cw, ch);
+
+        c.weight("SST Bold")
+            .label(cx + 18., cy + 28., cw - 110., 15.5, WHITE, "Sort & Filter", false);
+        // Quick direction toggle pill in top header
+        let dir_lbl = if self.shell.sort_desc { "Desc ↓" } else { "Asc ↑" };
+        let dir_feel = c.feel(
+            Id::new("sort-dir-toggle"),
+            cx + cw - 114.,
+            cy + 14.,
+            68.,
+            26.,
+            GOLD,
+        );
+        c.fill(
+            cx + cw - 114.,
+            cy + 14.,
+            68.,
+            26.,
+            13.,
+            mix(rgba(24), Color32::from_rgb(40, 33, 20), dir_feel.hover * 0.7),
+        );
+        c.p.rect_stroke(
+            c.rect(cx + cw - 114., cy + 14., 68., 26.),
+            13. * c.s,
+            Stroke::new(0.8 * c.s, mix(rgba(48), GOLD, dir_feel.glow * 0.8 + 0.2)),
+            StrokeKind::Inside,
+        );
+        c.weight("SST Medium")
+            .text(cx + cw - 80., cy + 27., 11.4, GOLD, dir_lbl);
+        if dir_feel.clicked {
+            self.shell.sort_desc = !self.shell.sort_desc;
+            self.scroll = 0.;
+            self.shell.scroll_main.reset();
+        }
+
+        let close_feel = c.feel(
+            Id::new("sort-modal-close"),
+            cx + cw - 38.,
+            cy + 12.,
+            30.,
+            30.,
+            GOLD,
+        );
+        self.glow_icon(
+            c,
+            "btn_audio_play_popup_close_normal",
+            cx + cw - 23.,
+            cy + 27.,
+            19.,
+            19.,
+            mix(rgba(165), GOLD, close_feel.glow),
+            GOLD,
+            close_feel.glow,
+        );
+        if close_feel.clicked {
+            self.dismiss_modal();
+            return;
+        }
+        c.hairline_h(cx + 16., cy + 52., cw - 32., 34);
+
+        let mut y = cy + 66.;
+        c.weight("SST Bold")
+            .label(cx + 18., y, cw - 36., 10.5, GOLD, "SORT BY", false);
+        y += 14.;
+
+        for (i, &mode) in modes.iter().enumerate() {
+            let selected = mode == eff_sort;
+            let ry = y + i as f32 * row_h;
+            let feel = c.feel(
+                Id::new(("sort-opt", i)),
+                cx + 10.,
+                ry,
+                cw - 20.,
+                row_h,
+                GOLD,
+            );
+            c.surface_glow(cx + 10., ry + row_h * 0.5, cw - 20., row_h, feel, selected, GOLD);
+            c.weight(if selected { "SST Bold" } else { "SST Medium" })
+                .glow_label(
+                    cx + 22. + feel.hover * 1.5,
+                    ry + row_h * 0.5,
+                    cw - 92.,
+                    13.4,
+                    if selected {
+                        mix(GOLD, WHITE, feel.glow * 0.25)
+                    } else {
+                        mix(WHITE, GOLD, feel.glow * 0.78)
+                    },
+                    GOLD,
+                    feel.glow.max(if selected { 0.25 } else { 0. }),
+                    mode.label(page),
+                    false,
+                );
+            if selected {
+                let badge = if self.shell.sort_desc { "↓" } else { "↑" };
+                c.weight("SST Bold")
+                    .text(cx + cw - 28., ry + row_h * 0.5, 13.5, GOLD, badge);
+            }
+            if feel.clicked {
+                if selected {
+                    self.shell.sort_desc = !self.shell.sort_desc;
+                } else {
+                    self.shell.sort = mode;
+                    self.shell.sort_desc = mode.default_desc();
+                }
+                self.scroll = 0.;
+                self.shell.scroll_main.reset();
+            }
+        }
+        y += modes.len() as f32 * row_h + 12.;
+        c.hairline_h(cx + 16., y, cw - 32., 28);
+        y += 16.;
+
+        c.weight("SST Bold")
+            .label(cx + 18., y, cw - 36., 10.5, GOLD, "AUDIO FILTER", false);
+        y += 14.;
+
+        let chip_w = (cw - 36. - 12.) / 3.;
+        for (i, &flt) in filters.iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let fx = cx + 18. + col as f32 * (chip_w + 6.);
+            let fy = y + row as f32 * 36.;
+            let sel = flt == eff_filter;
+            let feel = c.feel(Id::new(("filter-chip", i)), fx, fy, chip_w, 29., GOLD);
+            let a = c
+                .p
+                .ctx()
+                .animate_bool_with_time(Id::new(("filter-chip-on", i)), sel, 0.16);
+            c.fill(fx, fy, chip_w, 29., 14.5, mix(rgba(22), GOLD, a));
+            if !sel {
+                c.p.rect_stroke(
+                    c.rect(fx, fy, chip_w, 29.),
+                    14.5 * c.s,
+                    Stroke::new(0.75 * c.s, mix(rgba(38), GOLD, feel.glow * 0.6)),
+                    StrokeKind::Inside,
+                );
+            }
+            c.weight("SST Medium").glow_text(
+                fx + chip_w * 0.5,
+                fy + 14.5,
+                11.6,
+                if sel {
+                    Color32::from_rgb(20, 16, 10)
+                } else {
+                    mix(WHITE, GOLD, feel.glow * 0.72)
+                },
+                GOLD,
+                if sel { 0. } else { feel.glow },
+                flt.label(),
+            );
+            if feel.clicked {
+                self.shell.audio_filter = flt;
+                self.scroll = 0.;
+                self.shell.scroll_main.reset();
+            }
+        }
+
+        let btn_y = cy + ch - 48.;
+        let bw = (cw - 48.) * 0.5;
+        if self.pill(c, cx + 18., btn_y, bw, 34., "Reset") {
+            let def = SortMode::for_page(page, self.shell.group.0)[0];
+            self.shell.sort = def;
+            self.shell.sort_desc = def.default_desc();
+            self.shell.audio_filter = AudioFilter::All;
+            self.scroll = 0.;
+            self.shell.scroll_main.reset();
+        }
+        let done_x = cx + 30. + bw;
+        let df = c.feel(Id::new("sort-modal-done"), done_x, btn_y, bw, 34., GOLD);
+        c.fill(done_x, btn_y, bw, 34., 17., mix(GOLD, WHITE, df.hover * 0.15));
+        c.weight("SST Bold").text(
+            done_x + bw * 0.5,
+            btn_y + 17.,
+            13.,
+            Color32::from_rgb(22, 17, 10),
+            "Done",
+        );
+        if df.clicked || (c.clicked && !card.contains(c.at(c.pointer.x, c.pointer.y))) {
+            self.dismiss_modal();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn render_quit_modal(&mut self, c: &Canvas) {
+        let cw = 308.;
+        let ch = 212.;
+        let cx = (360. - cw) * 0.5;
+        let cy = ((c.h - ch) * 0.5).max(20.);
+        let card = Self::draw_modal_card(c, cx, cy, cw, ch);
+
+        let mut head_clip = c.clone();
+        head_clip.p = c.p.with_clip_rect(card);
+        head_clip.bloom = head_clip.p.clone();
+        head_clip.ambient_ellipse(
+            c.at(cx + cw * 0.5, cy + 44.),
+            96. * c.s,
+            42. * c.s,
+            GOLD,
+            0.16,
+        );
+
+        let [tw, th] = self.shell.header.size();
+        let mw = 54.;
+        let mh = mw * th as f32 / tw.max(1) as f32;
+        c.sprite(&self.shell.header, cx + cw * 0.5, cy + 44., mw, mh, WHITE);
+
+        c.weight("SST Bold")
+            .text(cx + cw * 0.5, cy + 88., 17.5, WHITE, "Quit Walkman?");
+        let sub = if self.has_session && !self.lib.songs.is_empty() {
+            "Playback progress will be saved."
+        } else {
+            "Hold Esc anytime to exit immediately."
+        };
+        c.text(cx + cw * 0.5, cy + 113., 12.2, DIM, sub);
+
+        c.hairline_h(cx + 18., cy + 138., cw - 36., 32);
+
+        let btn_y = cy + 154.;
+        let half = (cw - 48.) * 0.5;
+        let cancel = self.pill(c, cx + 18., btn_y, half, 40., "Cancel");
+
+        let qx = cx + 30. + half;
+        let qf = c.feel(Id::new("quit-modal-ok"), qx, btn_y, half, 40., GOLD);
+        if qf.glow > 0.01 {
+            c.ambient_ellipse(
+                c.at(qx + half * 0.5, btn_y + 20.),
+                (half * 0.58) * c.s,
+                24. * c.s,
+                GOLD,
+                0.22 * qf.glow,
+            );
+        }
+        c.fill(
+            qx,
+            btn_y,
+            half,
+            40.,
+            20.,
+            mix(GOLD, WHITE, 0.16 * qf.hover + 0.14 * qf.impact),
+        );
+        c.weight("SST Bold").text(
+            qx + half * 0.5,
+            btn_y + 20.,
+            13.8,
+            Color32::from_rgb(24, 19, 10),
+            "Quit",
+        );
+
+        let enter_confirm = !self.shell.modal_closing && c.p.ctx().input(|i| i.key_pressed(Key::Enter));
+        if qf.clicked || enter_confirm {
+            self.begin_quit_outro();
+        } else if cancel || (c.clicked && !card.contains(c.at(c.pointer.x, c.pointer.y))) {
+            self.dismiss_modal();
         }
     }
 }

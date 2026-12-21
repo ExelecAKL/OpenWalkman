@@ -175,6 +175,227 @@ fn tape_volume_capture_gate(page: Page, modal_open: bool, enabled: bool) -> bool
     page == Tape && !modal_open && enabled
 }
 
+#[cfg(any(windows, target_os = "android"))]
+fn resolve_hotline_sony_transition(
+    entering_hotline: bool,
+    cur_mode: crate::xm::Noise,
+    saved_prev: Option<crate::xm::Noise>,
+) -> (crate::xm::Noise, Option<crate::xm::Noise>, &'static str) {
+    use crate::xm::Noise;
+    if entering_hotline {
+        let prev = if cur_mode == Noise::Ambient {
+            saved_prev.unwrap_or(Noise::Cancel)
+        } else {
+            cur_mode
+        };
+        (Noise::Ambient, Some(prev), "HOT LINE · Ambient Sound")
+    } else {
+        let restore = saved_prev.unwrap_or(Noise::Cancel);
+        let lbl = match restore {
+            Noise::Cancel => "HOT LINE · Noise Canceling",
+            Noise::Off => "HOT LINE · Ambient Off",
+            Noise::Ambient => "HOT LINE · Off",
+        };
+        (restore, None, lbl)
+    }
+}
+
+// Hardware Volume Rocker Multi-Pattern Recognizer timing constants
+const ROCKER_CHORD_WINDOW_S: f64 = 0.14;
+const ROCKER_MULTI_TAP_WINDOW_S: f64 = 0.26;
+const ROCKER_HOLD_THRESHOLD_S: f64 = 0.38;
+const ROCKER_CHORD_MAX_HOLD_S: f64 = 0.45;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RockerBtn {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RockerInput {
+    Press(RockerBtn),
+    Release(RockerBtn),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TapeRockerAction {
+    Play,
+    StopOrEject,
+    Next,
+    Prev,
+    ScrubStart(i8), // +1 = FF, -1 = REW
+    ScrubEnd,
+    HotLine,
+    ToggleEject,
+}
+
+/// Pure-Rust hardware Volume `+` / `−` pattern state machine for TPS-L2 eyes-free control:
+/// - Single `+` = Play · Single `−` = Stop / Eject
+/// - Double `+` = Next Track (or Next Cassette) · Double `−` = Prev Track (or Prev Cassette)
+/// - Hold `+` / `−` (>= 380 ms) = 7x live FF / REW whirl scrub until released
+/// - Short Chord (`+` & `−` together) or Triple `+` = Orange HOT LINE toggle
+/// - Triple `−` = Direct Eject / Switch Cassette door toggle even while playing
+#[derive(Default, Clone, Debug)]
+struct TapeRocker {
+    up_down: bool,
+    down_down: bool,
+    active_btn: Option<RockerBtn>,
+    press_at: f64,
+    chord_started_at: Option<f64>,
+    scrubbing: i8,
+    pending_btn: Option<RockerBtn>,
+    pending_count: u8,
+    pending_last_up: f64,
+}
+
+impl TapeRocker {
+    fn commit_tap(btn: RockerBtn, count: u8) -> TapeRockerAction {
+        match (btn, count) {
+            (RockerBtn::Up, 1) => TapeRockerAction::Play,
+            (RockerBtn::Up, 2) => TapeRockerAction::Next,
+            (RockerBtn::Up, _) => TapeRockerAction::HotLine,
+            (RockerBtn::Down, 1) => TapeRockerAction::StopOrEject,
+            (RockerBtn::Down, 2) => TapeRockerAction::Prev,
+            (RockerBtn::Down, _) => TapeRockerAction::ToggleEject,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.active_btn.is_some()
+            || self.pending_btn.is_some()
+            || self.chord_started_at.is_some()
+            || self.scrubbing != 0
+    }
+
+    fn reset(&mut self) -> Option<TapeRockerAction> {
+        let was_scrub = self.scrubbing != 0;
+        *self = Self::default();
+        was_scrub.then_some(TapeRockerAction::ScrubEnd)
+    }
+
+    fn on_input(&mut self, input: RockerInput, now: f64) -> Option<TapeRockerAction> {
+        match input {
+            RockerInput::Press(btn) => {
+                match btn {
+                    RockerBtn::Up => self.up_down = true,
+                    RockerBtn::Down => self.down_down = true,
+                }
+                let other_down = match btn {
+                    RockerBtn::Up => self.down_down,
+                    RockerBtn::Down => self.up_down,
+                };
+                // Detect simultaneous `+` & `−` chord press
+                if other_down
+                    && self.scrubbing == 0
+                    && self.chord_started_at.is_none()
+                    && self.active_btn.is_some()
+                    && (now - self.press_at) <= ROCKER_CHORD_WINDOW_S
+                {
+                    self.chord_started_at = Some(self.press_at);
+                    self.pending_btn = None;
+                    self.pending_count = 0;
+                    return None;
+                }
+                if self.chord_started_at.is_some() || self.scrubbing != 0 {
+                    return None;
+                }
+                // If user switched directly from one button's pending tap to the opposite button,
+                // commit the previous button's tap cleanly without dropping it.
+                let flushed = if let Some(prev) = self.pending_btn {
+                    if prev != btn {
+                        let c = self.pending_count;
+                        self.pending_btn = None;
+                        self.pending_count = 0;
+                        Some(Self::commit_tap(prev, c))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                self.active_btn = Some(btn);
+                self.press_at = now;
+                flushed
+            }
+            RockerInput::Release(btn) => {
+                match btn {
+                    RockerBtn::Up => self.up_down = false,
+                    RockerBtn::Down => self.down_down = false,
+                }
+                if let Some(t0) = self.chord_started_at {
+                    if !self.up_down && !self.down_down {
+                        self.chord_started_at = None;
+                        self.active_btn = None;
+                        if (now - t0) <= ROCKER_CHORD_MAX_HOLD_S {
+                            return Some(TapeRockerAction::HotLine);
+                        }
+                    }
+                    return None;
+                }
+                if self.scrubbing != 0 {
+                    let matches_dir = (self.scrubbing > 0 && btn == RockerBtn::Up)
+                        || (self.scrubbing < 0 && btn == RockerBtn::Down);
+                    if matches_dir {
+                        self.scrubbing = 0;
+                        self.active_btn = None;
+                        self.pending_btn = None;
+                        self.pending_count = 0;
+                        return Some(TapeRockerAction::ScrubEnd);
+                    }
+                    return None;
+                }
+                if self.active_btn == Some(btn) {
+                    self.active_btn = None;
+                    if self.pending_btn == Some(btn) {
+                        self.pending_count = self.pending_count.saturating_add(1);
+                    } else {
+                        self.pending_btn = Some(btn);
+                        self.pending_count = 1;
+                    }
+                    self.pending_last_up = now;
+                    // Instant zero-latency commit on 3rd tap!
+                    if self.pending_count >= 3 {
+                        let count = self.pending_count;
+                        self.pending_btn = None;
+                        self.pending_count = 0;
+                        return Some(Self::commit_tap(btn, count));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn tick(&mut self, now: f64) -> Option<TapeRockerAction> {
+        if self.chord_started_at.is_some() {
+            return None;
+        }
+        if self.scrubbing == 0 {
+            if let Some(btn) = self.active_btn {
+                if (now - self.press_at) >= ROCKER_HOLD_THRESHOLD_S {
+                    self.pending_btn = None;
+                    self.pending_count = 0;
+                    let dir = if btn == RockerBtn::Up { 1 } else { -1 };
+                    self.scrubbing = dir;
+                    return Some(TapeRockerAction::ScrubStart(dir));
+                }
+            }
+        }
+        if self.active_btn.is_none() {
+            if let Some(btn) = self.pending_btn {
+                if (now - self.pending_last_up) >= ROCKER_MULTI_TAP_WINDOW_S {
+                    let count = self.pending_count;
+                    self.pending_btn = None;
+                    self.pending_count = 0;
+                    return Some(Self::commit_tap(btn, count));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Smooth overshoot ease-out curve for crisp tactile mechanical clicks & cassette seating.
 fn ease_out_back(v: f32) -> f32 {
     let t = v.clamp(0.0, 1.0) - 1.0;
@@ -250,6 +471,7 @@ impl App {
         let target_vol = (self.volume() as f32 / self.shell.ceiling.max(1) as f32).clamp(0.0, 1.0);
         self.is_playing()
             || self.shell.tape_scrub_dir != 0
+            || self.shell.tape_rocker.is_pending()
             || self.shell.tape_reel_vel.abs() > 0.03
             || (self.shell.tape_door_t - target_door).abs() > 0.0015
             || (self.shell.tape_play_t - target_play).abs() > 0.002
@@ -316,32 +538,37 @@ impl App {
         }
     }
 
-    /// Physical 1979 TPS-L2 Orange HOT LINE talk-through button:
-    /// toggles Ambient Sound on connected Sony headphones, or gently ducks volume while active.
+        /// Physical 1979 TPS-L2 Orange HOT LINE talk-through button:
+    /// When a supported Sony headphone (e.g. WH-1000XM5/XM6/XM4) is connected, switches to
+    /// Ambient Sound and re-triggering restores the exact previous mode (Noise Canceling or Off).
+    /// Falls back to gentle talk-through volume ducking for non-Sony audio outputs.
     pub(super) fn tape_toggle_hotline(&mut self, ctx: &Context) {
         let next = !self.shell.tape_hotline_active;
         self.shell.tape_hotline_active = next;
 
         #[cfg(any(windows, target_os = "android"))]
         {
+            if self.shell.headset_session.is_none() && std::env::var_os("WM_PREVIEW").is_none() {
+                self.ensure_headset_session(ctx);
+            }
             if let Some(h) = self.shell.headset.as_ref() {
                 if let Some(cur_mode) = h.noise {
-                    use crate::xm::{Noise, Setting};
-                    if next {
-                        self.shell.tape_hotline_prev_noise = Some(cur_mode);
-                        if cur_mode != Noise::Ambient {
-                            self.send_headset_setting(ctx, Setting::Noise(Noise::Ambient));
+                    use crate::xm::Setting;
+                    let (target, next_saved, lbl) = resolve_hotline_sony_transition(
+                        next,
+                        cur_mode,
+                        self.shell.tape_hotline_prev_noise,
+                    );
+                    self.shell.tape_hotline_prev_noise = next_saved;
+                    if !next {
+                        if let Some(prev_vol) = self.shell.tape_hotline_prev_vol.take() {
+                            self.set_volume(prev_vol);
                         }
-                        self.notice("HOT LINE · Ambient Sound On");
-                    } else {
-                        let restore = self
-                            .shell
-                            .tape_hotline_prev_noise
-                            .take()
-                            .unwrap_or(Noise::Cancel);
-                        self.send_headset_setting(ctx, Setting::Noise(restore));
-                        self.notice("HOT LINE · Off");
                     }
+                    if target != cur_mode {
+                        self.send_headset_setting(ctx, Setting::Noise(target));
+                    }
+                    self.notice(lbl);
                     return;
                 }
             }
@@ -364,50 +591,182 @@ impl App {
         }
     }
 
-    /// Polls Tape-mode hardware Volume `+` / `-` (Android) and PC keyboard shortcuts strictly on `Page::Tape`.
+    fn tape_step_cassette(&mut self, delta: i32) {
+        let n = TapeSkin::MODELS.len() as i32;
+        let cur = if self.shell.tape_door_open {
+            self.shell.tape_carousel_target.round() as i32
+        } else {
+            self.resolved_tape_skin().model_index().unwrap_or(2) as i32
+        };
+        let next = (cur + delta).rem_euclid(n) as usize;
+        self.tape_select_skin(TapeSkin::from_model_index(next));
+    }
+
+    fn tape_apply_rocker_action(&mut self, ctx: &Context, action: TapeRockerAction) {
+        #[cfg(target_os = "android")]
+        if action != TapeRockerAction::ScrubEnd {
+            crate::android_bt::tape_haptic_click();
+        }
+        match action {
+            TapeRockerAction::Play => self.tape_press_play(),
+            TapeRockerAction::StopOrEject => self.tape_press_stop_eject(),
+            TapeRockerAction::Next => {
+                if self.shell.tape_door_open {
+                    self.tape_step_cassette(1);
+                } else {
+                    self.shell.tape_ff_kick = 1.0;
+                    self.step("next");
+                }
+            }
+            TapeRockerAction::Prev => {
+                if self.shell.tape_door_open {
+                    self.tape_step_cassette(-1);
+                } else {
+                    self.shell.tape_rew_kick = 1.0;
+                    self.step("prev");
+                }
+            }
+            TapeRockerAction::ScrubStart(dir) => {
+                if self.shell.tape_door_open {
+                    self.tape_step_cassette(if dir > 0 { 1 } else { -1 });
+                } else {
+                    self.shell.tape_scrub_dir = dir;
+                    self.shell.tape_ff_rocker_held = dir > 0;
+                    self.shell.tape_rew_rocker_held = dir < 0;
+                }
+            }
+            TapeRockerAction::ScrubEnd => {
+                let was_scrub = self.shell.tape_scrub_dir != 0;
+                self.shell.tape_ff_rocker_held = false;
+                self.shell.tape_rew_rocker_held = false;
+                self.shell.tape_scrub_dir = 0;
+                if was_scrub {
+                    let target = self.position;
+                    self.jump(target);
+                }
+            }
+            TapeRockerAction::HotLine => {
+                if self.shell.tape_door_open {
+                    let cur = self.resolved_tape_skin();
+                    let next = if self.shell.tape_skin == TapeSkin::Auto {
+                        cur
+                    } else {
+                        TapeSkin::Auto
+                    };
+                    self.tape_select_skin(next);
+                } else {
+                    self.tape_toggle_hotline(ctx);
+                }
+            }
+            TapeRockerAction::ToggleEject => {
+                let next = !self.shell.tape_door_open;
+                self.tape_set_door(next);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Polls Tape-mode hardware Volume `+` / `−` patterns (Android) and PC keyboard shortcuts strictly on `Page::Tape`.
     pub(super) fn tape_handle_keys(&mut self, ctx: &Context) {
         let capture = tape_volume_capture_gate(self.page, self.has_modal(), self.shell.tape_vol_keys);
         #[cfg(target_os = "android")]
         {
-            if self.shell.tape_vol_capture_synced != capture {
+            android_audio_host()
+                .tape_active
+                .store(self.page == Tape, std::sync::atomic::Ordering::Relaxed);
+            let resume_gen = crate::android_bt::resume_generation();
+            let resumed = resume_gen != self.shell.tape_resume_gen;
+            if resumed {
+                self.shell.tape_resume_gen = resume_gen;
+                if let Some(end_act) = self.shell.tape_rocker.reset() {
+                    self.tape_apply_rocker_action(ctx, end_act);
+                }
+                self.shell.tape_ff_rocker_held = false;
+                self.shell.tape_rew_rocker_held = false;
+            }
+            if resumed || self.shell.tape_vol_capture_synced != capture {
                 self.shell.tape_vol_capture_synced = capture;
                 crate::android_bt::set_tape_volume_transport(capture);
             }
             if capture {
-                while let Some(cmd) = crate::android_bt::poll_tape_key() {
-                    match cmd {
-                        "play" => self.tape_press_play(),
-                        "stop" => self.tape_press_stop_eject(),
-                        _ => {}
+                while let Some(ev) = crate::android_bt::poll_tape_rocker_event() {
+                    let input = match ev {
+                        crate::android_bt::TapeRockerEvent::VolUpDown => {
+                            RockerInput::Press(RockerBtn::Up)
+                        }
+                        crate::android_bt::TapeRockerEvent::VolUpUp => {
+                            RockerInput::Release(RockerBtn::Up)
+                        }
+                        crate::android_bt::TapeRockerEvent::VolDownDown => {
+                            RockerInput::Press(RockerBtn::Down)
+                        }
+                        crate::android_bt::TapeRockerEvent::VolDownUp => {
+                            RockerInput::Release(RockerBtn::Down)
+                        }
+                    };
+                    if let Some(act) = self.shell.tape_rocker.on_input(input, self.time) {
+                        self.tape_apply_rocker_action(ctx, act);
                     }
                     ctx.request_repaint();
                 }
-                // Keep Android hardware volume key response < 33ms even while deck is stopped
-                ctx.request_repaint_after(Duration::from_millis(33));
+                if let Some(act) = self.shell.tape_rocker.tick(self.time) {
+                    self.tape_apply_rocker_action(ctx, act);
+                }
+                // Keep timing crisp (16ms while multi-tap/hold active, 33ms idle poll)
+                let wait_ms = if self.shell.tape_rocker.is_pending() {
+                    16
+                } else {
+                    33
+                };
+                ctx.request_repaint_after(Duration::from_millis(wait_ms));
+            } else if let Some(end_act) = self.shell.tape_rocker.reset() {
+                self.tape_apply_rocker_action(ctx, end_act);
             }
         }
         #[cfg(not(target_os = "android"))]
-        let _ = capture;
+        {
+            let _ = capture;
+            if self.page != Tape || self.has_modal() {
+                if let Some(end_act) = self.shell.tape_rocker.reset() {
+                    self.tape_apply_rocker_action(ctx, end_act);
+                }
+            }
+        }
 
         if self.page != Tape || self.has_modal() || self.shell.searching || ctx.wants_keyboard_input() {
             return;
         }
-        let (k_plus, k_minus, k_eject, k_left, k_right, k_enter) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
-                i.key_pressed(Key::Minus),
-                i.key_pressed(Key::E),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-                i.key_pressed(Key::Enter),
-            )
-        });
+        let (k_plus_p, k_plus_r, k_minus_p, k_minus_r, k_eject, k_left, k_right, k_enter) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                    i.key_released(Key::Plus) || i.key_released(Key::Equals),
+                    i.key_pressed(Key::Minus),
+                    i.key_released(Key::Minus),
+                    i.key_pressed(Key::E),
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                    i.key_pressed(Key::Enter),
+                )
+            });
         if self.shell.tape_vol_keys {
-            if k_plus {
-                self.tape_press_play();
+            for (cond, inp) in [
+                (k_plus_p, RockerInput::Press(RockerBtn::Up)),
+                (k_plus_r, RockerInput::Release(RockerBtn::Up)),
+                (k_minus_p, RockerInput::Press(RockerBtn::Down)),
+                (k_minus_r, RockerInput::Release(RockerBtn::Down)),
+            ] {
+                if cond {
+                    if let Some(act) = self.shell.tape_rocker.on_input(inp, self.time) {
+                        self.tape_apply_rocker_action(ctx, act);
+                    }
+                }
             }
-            if k_minus {
-                self.tape_press_stop_eject();
+            if let Some(act) = self.shell.tape_rocker.tick(self.time) {
+                self.tape_apply_rocker_action(ctx, act);
+            }
+            if self.shell.tape_rocker.is_pending() {
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
         if k_eject {
@@ -416,13 +775,9 @@ impl App {
         }
         if self.shell.tape_door_open {
             if k_left {
-                let cur = self.shell.tape_carousel_target.round() as i32;
-                let next = (cur - 1).clamp(0, (TapeSkin::MODELS.len() - 1) as i32) as usize;
-                self.tape_select_skin(TapeSkin::from_model_index(next));
+                self.tape_step_cassette(-1);
             } else if k_right {
-                let cur = self.shell.tape_carousel_target.round() as i32;
-                let next = (cur + 1).clamp(0, (TapeSkin::MODELS.len() - 1) as i32) as usize;
-                self.tape_select_skin(TapeSkin::from_model_index(next));
+                self.tape_step_cassette(1);
             } else if k_enter {
                 self.tape_set_door(false);
             }
@@ -495,12 +850,20 @@ impl App {
         self.shell.tape_rew_kick = lerp_exp(self.shell.tape_rew_kick, 0.0, 11.5);
         self.shell.tape_ff_t = lerp_exp(
             self.shell.tape_ff_t,
-            if self.shell.tape_ff_held_since.is_some() { 1.0 } else { 0.0 },
+            if self.shell.tape_ff_held_since.is_some() || self.shell.tape_ff_rocker_held {
+                1.0
+            } else {
+                0.0
+            },
             20.0,
         );
         self.shell.tape_rew_t = lerp_exp(
             self.shell.tape_rew_t,
-            if self.shell.tape_rew_held_since.is_some() { 1.0 } else { 0.0 },
+            if self.shell.tape_rew_held_since.is_some() || self.shell.tape_rew_rocker_held {
+                1.0
+            } else {
+                0.0
+            },
             20.0,
         );
         self.shell.tape_hotline_t = lerp_exp(
@@ -1310,5 +1673,128 @@ mod tape_tests {
         for p in [Now, Home, Library, Sound, Settings, Queue, Lyrics, Volume] {
             assert!(!tape_volume_capture_gate(p, false, true));
         }
+    }
+
+    #[test]
+    fn rocker_single_double_triple_tap_patterns() {
+        let mut r = TapeRocker::default();
+        // Single Vol+ -> Play
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 1.00), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Up), 1.08), None);
+        assert_eq!(r.tick(1.25), None);
+        assert_eq!(r.tick(1.36), Some(TapeRockerAction::Play));
+
+        // Single Vol- -> StopOrEject
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 2.00), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Down), 2.07), None);
+        assert_eq!(r.tick(2.35), Some(TapeRockerAction::StopOrEject));
+
+        // Double Vol+ -> Next
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 3.00), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Up), 3.06), None);
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 3.16), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Up), 3.22), None);
+        assert_eq!(r.tick(3.50), Some(TapeRockerAction::Next));
+
+        // Double Vol- -> Prev
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 4.00), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Down), 4.05), None);
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 4.14), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Down), 4.20), None);
+        assert_eq!(r.tick(4.48), Some(TapeRockerAction::Prev));
+
+        // Triple Vol+ -> instant HotLine on 3rd release!
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 5.00), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Up), 5.05), None);
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 5.14), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Up), 5.19), None);
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 5.28), None);
+        assert_eq!(
+            r.on_input(RockerInput::Release(RockerBtn::Up), 5.33),
+            Some(TapeRockerAction::HotLine)
+        );
+
+        // Triple Vol- -> instant ToggleEject on 3rd release!
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 6.00), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Down), 6.05), None);
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 6.14), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Down), 6.19), None);
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 6.28), None);
+        assert_eq!(
+            r.on_input(RockerInput::Release(RockerBtn::Down), 6.33),
+            Some(TapeRockerAction::ToggleEject)
+        );
+    }
+
+    #[test]
+    fn rocker_hold_scrub_and_release() {
+        let mut r = TapeRocker::default();
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 1.00), None);
+        assert_eq!(r.tick(1.30), None);
+        assert_eq!(r.tick(1.40), Some(TapeRockerAction::ScrubStart(1)));
+        assert_eq!(r.tick(1.80), None);
+        assert_eq!(
+            r.on_input(RockerInput::Release(RockerBtn::Up), 2.10),
+            Some(TapeRockerAction::ScrubEnd)
+        );
+        // No stray Play tap after releasing a hold!
+        assert_eq!(r.tick(2.50), None);
+
+        // Hold Vol- -> REW scrub (-1)
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 3.00), None);
+        assert_eq!(r.tick(3.40), Some(TapeRockerAction::ScrubStart(-1)));
+        assert_eq!(
+            r.on_input(RockerInput::Release(RockerBtn::Down), 3.90),
+            Some(TapeRockerAction::ScrubEnd)
+        );
+        assert_eq!(r.tick(4.40), None);
+    }
+
+    #[test]
+    fn rocker_chord_toggles_hotline_without_spurious_taps() {
+        let mut r = TapeRocker::default();
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Up), 1.00), None);
+        assert_eq!(r.on_input(RockerInput::Press(RockerBtn::Down), 1.06), None);
+        assert_eq!(r.on_input(RockerInput::Release(RockerBtn::Up), 1.18), None);
+        assert_eq!(
+            r.on_input(RockerInput::Release(RockerBtn::Down), 1.22),
+            Some(TapeRockerAction::HotLine)
+        );
+        // Zero leaked Play/Stop actions afterwards
+        assert_eq!(r.tick(2.00), None);
+    }
+
+    #[test]
+    fn rocker_reset_on_pause_resume_prevents_stuck_hold() {
+        let mut r = TapeRocker::default();
+        r.on_input(RockerInput::Press(RockerBtn::Up), 1.00);
+        assert_eq!(r.tick(1.40), Some(TapeRockerAction::ScrubStart(1)));
+        assert_eq!(r.reset(), Some(TapeRockerAction::ScrubEnd));
+        assert!(!r.is_pending());
+        assert_eq!(r.tick(2.00), None);
+    }
+
+    #[cfg(any(windows, target_os = "android"))]
+    #[test]
+    fn hotline_sony_peripheral_restores_exact_prior_nc_or_off_mode() {
+        use crate::xm::Noise;
+        // Starting from Noise Canceling -> Ambient Sound -> restores Noise Canceling
+        let (t1, saved1, l1) = resolve_hotline_sony_transition(true, Noise::Cancel, None);
+        assert_eq!(t1, Noise::Ambient);
+        assert_eq!(saved1, Some(Noise::Cancel));
+        assert_eq!(l1, "HOT LINE · Ambient Sound");
+        let (t2, saved2, l2) = resolve_hotline_sony_transition(false, Noise::Ambient, saved1);
+        assert_eq!(t2, Noise::Cancel);
+        assert_eq!(saved2, None);
+        assert_eq!(l2, "HOT LINE · Noise Canceling");
+
+        // Starting from Ambient Off -> Ambient Sound -> restores exact Off
+        let (t3, saved3, _) = resolve_hotline_sony_transition(true, Noise::Off, None);
+        assert_eq!(t3, Noise::Ambient);
+        assert_eq!(saved3, Some(Noise::Off));
+        let (t4, saved4, l4) = resolve_hotline_sony_transition(false, Noise::Ambient, saved3);
+        assert_eq!(t4, Noise::Off);
+        assert_eq!(saved4, None);
+        assert_eq!(l4, "HOT LINE · Ambient Off");
     }
 }

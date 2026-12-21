@@ -258,6 +258,8 @@ struct Shared {
     count: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
     rate: u32,
+    #[cfg(windows)]
+    device_name: Option<String>,
 }
 
 impl Shared {
@@ -303,6 +305,8 @@ impl Shared {
         paused: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let dev = Self::resolve_device(&opts.device)?;
+        #[cfg(windows)]
+        let opened_name = dev.name().ok();
         let volume = opts
             .volume
             .clone()
@@ -334,7 +338,8 @@ impl Shared {
             );
         }
         let conf = config.config();
-        match config.sample_format() {
+        #[allow(unused_mut)]
+        let mut shared = match config.sample_format() {
             SampleFormat::F32 => Self::build::<f32>(
                 &dev,
                 &conf,
@@ -360,7 +365,12 @@ impl Shared {
                 paused,
             ),
             _ => Err("Unsupported output sample format".into()),
+        }?;
+        #[cfg(windows)]
+        {
+            shared.device_name = opened_name;
         }
+        Ok(shared)
     }
 
     fn build<T: SizedSample + FromSample<f32>>(
@@ -385,7 +395,8 @@ impl Shared {
                     .map_or(1., |g| f32::from_bits(g.load(Ordering::Relaxed)))
         };
         let mut gain = target_level();
-        let mut pause_env = if paused.load(Ordering::Acquire) { 0.0f32 } else { 1.0f32 };
+        // Always start from 0.0 for a pop-free 6 ms anti-click ramp on stream open / route hot-swap.
+        let mut pause_env = 0.0f32;
         let pause_slew = (1. / (0.006 * cfg.sample_rate.0 as f32)).min(1.);
         let mut fade = fade_from
             .map(|(out, seconds)| (out, (seconds * cfg.sample_rate.0 as f64).max(1.) as u64));
@@ -456,6 +467,8 @@ impl Shared {
             count,
             failed,
             rate: cfg.sample_rate.0,
+            #[cfg(windows)]
+            device_name: None,
         })
     }
 }
@@ -572,10 +585,61 @@ fn format_route_path(
     format!("{route} · {output_rate} Hz · {mode}")
 }
 
+const ROUTE_RETRY_DELAYS_MS: [u64; 7] = [100, 160, 240, 340, 460, 600, 750];
+
+fn is_recoverable_route_change(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("output device disconnected")
+        || lower.contains("usb dac disconnected")
+        || lower.contains("audio output unavailable")
+        || lower.contains("device is no longer available")
+        || lower.contains("device invalidated")
+        || lower.contains("stream was disconnected")
+        || lower.contains("aaudio_error_disconnected")
+        || lower.contains("0x88890004") // AUDCLNT_E_DEVICE_INVALIDATED
+        || lower.contains("0x8889000f") // AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        || lower.contains("0x88890010") // AUDCLNT_E_SERVICE_NOT_RUNNING
+}
+
+fn preserve_prefetched(
+    prefetched: &mut Option<NextTrack>,
+    pending_switches: &mut VecDeque<(u64, NextTrack)>,
+    deferred_next: &mut Option<NextTrack>,
+) {
+    if prefetched.is_none() {
+        if let Some((_, next)) = pending_switches.pop_front() {
+            *prefetched = Some(next);
+        } else if let Some(next) = deferred_next.take() {
+            *prefetched = Some(next);
+        }
+    }
+}
+
+fn sleep_interruptible(
+    stop: &AtomicBool,
+    cmd_rx: &Receiver<BgAction>,
+    total_ms: u64,
+) -> Option<BgAction> {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    while !stop.load(Ordering::Acquire) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        match cmd_rx.recv_timeout(rem.min(Duration::from_millis(25))) {
+            Ok(BgAction::Wake) => {}
+            Ok(act) => return Some(act),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
 fn run(
-    mut path: PathBuf,
+    path: PathBuf,
     mut at: f64,
-    mut bits: u16,
+    bits: u16,
     mut opts: Options,
     stop: &AtomicBool,
     is_tail: &AtomicBool,
@@ -584,29 +648,42 @@ fn run(
     live_dsp: &LiveDsp,
     cmd_rx: &Receiver<BgAction>,
 ) -> Result<(), String> {
+    let mut live_track = NextTrack {
+        id: opts.track_id,
+        path,
+        bits,
+    };
+    let mut prefetched: Option<NextTrack> = None;
     let mut notify_live = false;
+    let mut route_retries = 0usize;
+    let mut start_paused = paused_flag.load(Ordering::Acquire);
+
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        opts.track_id = live_track.id;
         if notify_live {
             if is_tail.load(Ordering::Acquire) {
                 return Ok(());
             }
             if let Ok(mut m) = meter.lock() {
-                m.track_id = Some(opts.track_id);
+                m.track_id = Some(live_track.id);
                 m.seconds = at;
                 m.paused = false;
             }
             paused_flag.store(false, Ordering::Release);
+            start_paused = false;
             if let Some(cb) = &opts.on_track_live {
-                cb(opts.track_id);
+                cb(live_track.id);
             }
         }
+        let attempt_started = Instant::now();
         match run_single(
-            path,
+            &mut live_track,
             at,
-            bits,
+            &mut prefetched,
+            start_paused,
             &opts,
             stop,
             is_tail,
@@ -614,17 +691,84 @@ fn run(
             meter,
             live_dsp,
             cmd_rx,
-        )? {
-            Some((next, seek_sec)) if !is_tail.load(Ordering::Acquire) => {
-                let same_track = next.id == opts.track_id && seek_sec > 0.0;
-                path = next.path;
+        ) {
+            Ok(Some((next, seek_sec))) if !is_tail.load(Ordering::Acquire) => {
+                let same_track = next.id == live_track.id && seek_sec > 0.0;
+                live_track = next;
                 at = seek_sec;
-                bits = next.bits;
-                opts.track_id = next.id;
+                opts.track_id = live_track.id;
                 opts.fade_from = None;
                 notify_live = !same_track;
+                route_retries = 0;
+                start_paused = false;
             }
-            _ => return Ok(()),
+            Ok(_) => return Ok(()),
+            Err(msg) => {
+                if stop.load(Ordering::Acquire) || is_tail.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if is_recoverable_route_change(&msg) {
+                    if attempt_started.elapsed() >= Duration::from_millis(1500) {
+                        route_retries = 0;
+                    }
+                    if route_retries < ROUTE_RETRY_DELAYS_MS.len() {
+                        let wait_ms = ROUTE_RETRY_DELAYS_MS[route_retries];
+                        route_retries += 1;
+                        at = meter.lock().map(|m| m.seconds).unwrap_or(at);
+                        opts.fade_from = None;
+                        notify_live = false;
+                        if let Some(act) = sleep_interruptible(stop, cmd_rx, wait_ms) {
+                            match act {
+                                BgAction::Jump(next, seek_sec) => {
+                                    live_track = next;
+                                    at = seek_sec;
+                                    prefetched = None;
+                                    paused_flag.store(false, Ordering::Release);
+                                    if let Ok(mut m) = meter.lock() {
+                                        m.paused = false;
+                                    }
+                                    notify_live = true;
+                                    route_retries = 0;
+                                }
+                                BgAction::Pause => {
+                                    paused_flag.store(true, Ordering::Release);
+                                    if let Ok(mut m) = meter.lock() {
+                                        m.paused = true;
+                                    }
+                                    if let Some(cb) = &opts.on_pause_changed {
+                                        cb(true, at);
+                                    }
+                                }
+                                BgAction::Play => {
+                                    paused_flag.store(false, Ordering::Release);
+                                    if let Ok(mut m) = meter.lock() {
+                                        m.paused = false;
+                                    }
+                                    if let Some(cb) = &opts.on_pause_changed {
+                                        cb(false, at);
+                                    }
+                                }
+                                BgAction::Toggle => {
+                                    let now_paused = !paused_flag.load(Ordering::Acquire);
+                                    paused_flag.store(now_paused, Ordering::Release);
+                                    if let Ok(mut m) = meter.lock() {
+                                        m.paused = now_paused;
+                                    }
+                                    if let Some(cb) = &opts.on_pause_changed {
+                                        cb(now_paused, at);
+                                    }
+                                }
+                                BgAction::Wake => {}
+                            }
+                        }
+                        // Preserve playing state across Bluetooth / 3.5mm / USB DAC route changes:
+                        // never pause an actively playing song!
+                        start_paused = paused_flag.load(Ordering::Acquire);
+                        continue;
+                    }
+                }
+                return Err(msg);
+            }
         }
     }
 }
@@ -938,10 +1082,14 @@ impl NativeDsdOut {
 }
 
 /// Runs the dedicated zero-conversion 1-bit Native DSD playback loop (ASIO / DoP v1.1).
+#[allow(clippy::too_many_arguments)]
 fn run_native_dsd(
+    live_track: &mut NextTrack,
     mut raw: RawDsd<BufReader<File>>,
     mut h: dsd::Header,
     at: f64,
+    prefetched: &mut Option<NextTrack>,
+    start_paused: bool,
     out: NativeDsdOut,
     opts: &Options,
     stop: &AtomicBool,
@@ -998,10 +1146,13 @@ fn run_native_dsd(
 
     let mut track_play_base = sent_units;
     let mut track_start_sec = at;
-    let mut pending_switches: VecDeque<(u64, usize)> = VecDeque::new();
+    let mut pending_switches: VecDeque<(u64, NextTrack)> = VecDeque::new();
     let mut deferred_next: Option<NextTrack> = None;
     let mut eof = false;
-    let mut bg_paused = false;
+    let mut bg_paused = start_paused;
+    if start_paused {
+        out.pause();
+    }
     let mut raw_buf = Vec::new();
     #[cfg(windows)]
     let mut left_planar = vec![0u8; 8192];
@@ -1076,30 +1227,43 @@ fn run_native_dsd(
         }
         let played = match &out {
             #[cfg(windows)]
-            NativeDsdOut::WasapiDop { out: w, .. } => w.played()?,
+            NativeDsdOut::WasapiDop { out: w, .. } => match w.played() {
+                Ok(v) => v,
+                Err(e) => {
+                    preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                    return Err(e);
+                }
+            },
             #[cfg(windows)]
-            NativeDsdOut::Asio { out: a, .. } => a.played()?,
+            NativeDsdOut::Asio { out: a, .. } => match a.played() {
+                Ok(v) => v,
+                Err(e) => {
+                    preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                    return Err(e);
+                }
+            },
             #[cfg(target_os = "android")]
             NativeDsdOut::AndroidBitPerfectDop { .. } => {
                 crate::android_bt::played_bitperfect_dop()
             }
         };
-        while let Some(&(boundary, next_id)) = pending_switches.front() {
+        while let Some(&(boundary, _)) = pending_switches.front() {
             if played >= boundary {
-                pending_switches.pop_front();
+                let (_, next_track) = pending_switches.pop_front().unwrap();
                 if is_tail.load(Ordering::Acquire) {
                     if let Ok(mut m) = meter.lock() {
                         m.ended = true;
                     }
                     return Ok(None);
                 }
+                *live_track = next_track;
                 track_play_base = boundary;
                 track_start_sec = 0.0;
                 if let Ok(mut m) = meter.lock() {
-                    m.track_id = Some(next_id);
+                    m.track_id = Some(live_track.id);
                 }
                 if let Some(cb) = &opts.on_track_live {
-                    cb(next_id);
+                    cb(live_track.id);
                 }
             } else {
                 break;
@@ -1133,7 +1297,10 @@ fn run_native_dsd(
                     .read_dop_frames(*channels, w.container_bytes(), &mut raw_buf, &mut marker_toggle, 4096)
                     .map_err(|e| e.to_string())?;
                 if frames > 0 {
-                    w.push_raw(&raw_buf)?;
+                    if let Err(e) = w.push_raw(&raw_buf) {
+                        preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                        return Err(e);
+                    }
                 }
                 frames as u64
             }
@@ -1169,6 +1336,7 @@ fn run_native_dsd(
                 if frames > 0 {
                     let written = crate::android_bt::write_bitperfect_dop(&raw_buf);
                     if written < 0 {
+                        preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
                         return Err("USB DAC disconnected".into());
                     }
                 }
@@ -1180,28 +1348,29 @@ fn run_native_dsd(
             eof = true;
             // Gapless chain if next track is same DSD rate & channel layout (never on a dying tail!)
             if deferred_next.is_none() && !is_tail.load(Ordering::Acquire) {
-                if let Some(advance) = &opts.auto_advance {
-                    if let Some(next) = advance() {
-                        let mut chained = false;
-                        if next.bits == 1 {
-                            if let Ok(mut nf) = File::open(&next.path) {
-                                if let Some(nh) = dsd::Header::parse(&mut nf) {
-                                    if nh.rate() == h.rate() && nh.channels() == h.channels() {
-                                        let br = BufReader::with_capacity(256 * 1024, nf);
-                                        if let Some(nraw) = RawDsd::open(br, nh, 0.0) {
-                                            raw = nraw;
-                                            h = nh;
-                                            pending_switches.push_back((sent_units, next.id));
-                                            eof = false;
-                                            chained = true;
-                                        }
+                let next_opt = prefetched
+                    .take()
+                    .or_else(|| opts.auto_advance.as_ref().and_then(|advance| advance()));
+                if let Some(next) = next_opt {
+                    let mut chained = false;
+                    if next.bits == 1 {
+                        if let Ok(mut nf) = File::open(&next.path) {
+                            if let Some(nh) = dsd::Header::parse(&mut nf) {
+                                if nh.rate() == h.rate() && nh.channels() == h.channels() {
+                                    let br = BufReader::with_capacity(256 * 1024, nf);
+                                    if let Some(nraw) = RawDsd::open(br, nh, 0.0) {
+                                        raw = nraw;
+                                        h = nh;
+                                        pending_switches.push_back((sent_units, next.clone()));
+                                        eof = false;
+                                        chained = true;
                                     }
                                 }
                             }
                         }
-                        if !chained {
-                            deferred_next = Some(next);
-                        }
+                    }
+                    if !chained {
+                        deferred_next = Some(next);
                     }
                 }
             }
@@ -1217,9 +1386,10 @@ fn run_native_dsd(
 /// into ASIO Native DSD or DoP v1.1 frames with 20 ms DSD 0x69 safe mute transitions.
 #[allow(clippy::too_many_arguments)]
 fn run_native_dsd_remaster(
-    path: PathBuf,
+    live_track: &mut NextTrack,
     at: f64,
-    bits: u16,
+    prefetched: &mut Option<NextTrack>,
+    start_paused: bool,
     mut decoder: Stream,
     mut src_rate: u32,
     mut channels: usize,
@@ -1276,10 +1446,13 @@ fn run_native_dsd_remaster(
     let mut sent_units = out.send_silence_ms(dsd_rate_hz, dop_rate_hz, 20, &mut marker_toggle)?;
     let mut track_play_base = sent_units;
     let mut track_start_sec = at;
-    let mut pending_switches: VecDeque<(u64, usize)> = VecDeque::new();
+    let mut pending_switches: VecDeque<(u64, NextTrack)> = VecDeque::new();
     let mut deferred_next: Option<NextTrack> = None;
     let mut eof = false;
-    let mut bg_paused = false;
+    let mut bg_paused = start_paused;
+    if start_paused {
+        out.pause();
+    }
     let mut pending = [VecDeque::new(), VecDeque::new()];
     let mut delay = convert.as_ref().map_or(0, |r| r.output_delay());
     let mut source_frames = 0u64;
@@ -1363,44 +1536,51 @@ fn run_native_dsd_remaster(
             let snap = live_dsp.snapshot();
             if snap.direct || !snap.fx.dsd_remastering {
                 let _ = out.send_silence_ms(dsd_rate_hz, dop_rate_hz, 20, &mut marker_toggle);
+                preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
                 let cur_sec = meter.lock().map(|m| m.seconds).unwrap_or(track_start_sec);
-                return Ok(Some((
-                    NextTrack {
-                        id: opts.track_id,
-                        path,
-                        bits,
-                    },
-                    cur_sec,
-                )));
+                return Ok(Some((live_track.clone(), cur_sec)));
             }
         }
 
         let played = match &out {
             #[cfg(windows)]
-            NativeDsdOut::WasapiDop { out: w, .. } => w.played()?,
+            NativeDsdOut::WasapiDop { out: w, .. } => match w.played() {
+                Ok(v) => v,
+                Err(e) => {
+                    preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                    return Err(e);
+                }
+            },
             #[cfg(windows)]
-            NativeDsdOut::Asio { out: a, .. } => a.played()?,
+            NativeDsdOut::Asio { out: a, .. } => match a.played() {
+                Ok(v) => v,
+                Err(e) => {
+                    preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                    return Err(e);
+                }
+            },
             #[cfg(target_os = "android")]
             NativeDsdOut::AndroidBitPerfectDop { .. } => {
                 crate::android_bt::played_bitperfect_dop()
             }
         };
-        while let Some(&(boundary, next_id)) = pending_switches.front() {
+        while let Some(&(boundary, _)) = pending_switches.front() {
             if played >= boundary {
-                pending_switches.pop_front();
+                let (_, next_track) = pending_switches.pop_front().unwrap();
                 if is_tail.load(Ordering::Acquire) {
                     if let Ok(mut m) = meter.lock() {
                         m.ended = true;
                     }
                     return Ok(None);
                 }
+                *live_track = next_track;
                 track_play_base = boundary;
                 track_start_sec = 0.0;
                 if let Ok(mut m) = meter.lock() {
-                    m.track_id = Some(next_id);
+                    m.track_id = Some(live_track.id);
                 }
                 if let Some(cb) = &opts.on_track_live {
-                    cb(next_id);
+                    cb(live_track.id);
                 }
             } else {
                 break;
@@ -1481,7 +1661,10 @@ fn run_native_dsd_remaster(
                         &mut raw_buf,
                     );
                     if frames > 0 {
-                        w.push_raw(&raw_buf)?;
+                        if let Err(e) = w.push_raw(&raw_buf) {
+                            preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                            return Err(e);
+                        }
                     }
                     frames as u64
                 }
@@ -1526,6 +1709,7 @@ fn run_native_dsd_remaster(
                     if frames > 0 {
                         let written = crate::android_bt::write_bitperfect_dop(&raw_buf);
                         if written < 0 {
+                            preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
                             return Err("USB DAC disconnected".into());
                         }
                     }
@@ -1536,44 +1720,45 @@ fn run_native_dsd_remaster(
         }
         // Gapless chain to next PCM track on the exact same live DSD clock
         if eof && deferred_next.is_none() && !is_tail.load(Ordering::Acquire) {
-            if let Some(advance) = &opts.auto_advance {
-                if let Some(next) = advance() {
-                    if next.bits == 1 {
-                        deferred_next = Some(next);
-                    } else if let Ok(nf) = File::open(&next.path) {
-                        if let Ok((next_dec, next_info)) = Stream::new(nf, 0.0) {
-                            let next_rate =
-                                next_info["pcm"].as_u64().unwrap_or(src_rate as u64) as u32;
-                            let next_ch = next_info["channels"].as_u64().unwrap_or(2) as usize;
-                            let next_mod = pick_44k_rate(next_rate);
-                            decoder = next_dec;
-                            src_rate = next_rate;
-                            channels = next_ch;
-                            source_frames = 0;
-                            mod_sent_frames = 0;
-                            pending[0].clear();
-                            pending[1].clear();
-                            if next_mod != mod_rate {
-                                mod_rate = next_mod;
-                                enc = crate::dsd_mod::NativeDsdRemaster::new(mod_rate, target);
-                            }
-                            convert = if src_rate == mod_rate {
-                                None
-                            } else {
-                                FftFixedInOut::<f32>::new(
-                                    src_rate as usize,
-                                    mod_rate as usize,
-                                    2048,
-                                    2,
-                                )
-                                .ok()
-                            };
-                            delay = convert.as_ref().map_or(0, |r| r.output_delay());
-                            pending_switches.push_back((sent_units, next.id));
-                            eof = false;
-                        } else {
-                            deferred_next = Some(next);
+            let next_opt = prefetched
+                .take()
+                .or_else(|| opts.auto_advance.as_ref().and_then(|advance| advance()));
+            if let Some(next) = next_opt {
+                if next.bits == 1 {
+                    deferred_next = Some(next);
+                } else if let Ok(nf) = File::open(&next.path) {
+                    if let Ok((next_dec, next_info)) = Stream::new(nf, 0.0) {
+                        let next_rate =
+                            next_info["pcm"].as_u64().unwrap_or(src_rate as u64) as u32;
+                        let next_ch = next_info["channels"].as_u64().unwrap_or(2) as usize;
+                        let next_mod = pick_44k_rate(next_rate);
+                        decoder = next_dec;
+                        src_rate = next_rate;
+                        channels = next_ch;
+                        source_frames = 0;
+                        mod_sent_frames = 0;
+                        pending[0].clear();
+                        pending[1].clear();
+                        if next_mod != mod_rate {
+                            mod_rate = next_mod;
+                            enc = crate::dsd_mod::NativeDsdRemaster::new(mod_rate, target);
                         }
+                        convert = if src_rate == mod_rate {
+                            None
+                        } else {
+                            FftFixedInOut::<f32>::new(
+                                src_rate as usize,
+                                mod_rate as usize,
+                                2048,
+                                2,
+                            )
+                            .ok()
+                        };
+                        delay = convert.as_ref().map_or(0, |r| r.output_delay());
+                        pending_switches.push_back((sent_units, next));
+                        eof = false;
+                    } else {
+                        deferred_next = Some(next);
                     }
                 }
             }
@@ -1587,10 +1772,12 @@ pub fn has_native_dsd_dac(opts: &Options) -> bool {
     NativeDsdOut::try_open_remaster(opts).is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single(
-    path: PathBuf,
+    live_track: &mut NextTrack,
     at: f64,
-    bits: u16,
+    prefetched: &mut Option<NextTrack>,
+    start_paused: bool,
     opts: &Options,
     stop: &AtomicBool,
     is_tail: &AtomicBool,
@@ -1599,7 +1786,7 @@ fn run_single(
     live_dsp: &LiveDsp,
     cmd_rx: &Receiver<BgAction>,
 ) -> Result<Option<(NextTrack, f64)>, String> {
-    let mut file = File::open(&path).map_err(|e| e.to_string())?;
+    let mut file = File::open(&live_track.path).map_err(|e| e.to_string())?;
     let dsd_header = dsd::Header::parse(&mut file);
 
     // Automatic Tier 1 & Tier 2: True Native 1-bit DSD (ASIO Native DSD / WASAPI Exclusive DoP / Android 14+ Bit-Perfect USB DoP)
@@ -1608,9 +1795,12 @@ fn run_single(
             let br = BufReader::with_capacity(256 * 1024, file);
             if let Some(raw) = RawDsd::open(br, h, at) {
                 return run_native_dsd(
+                    live_track,
                     raw,
                     h,
                     at,
+                    prefetched,
+                    start_paused,
                     native_out,
                     opts,
                     stop,
@@ -1621,7 +1811,7 @@ fn run_single(
                 );
             }
             // Reopen file if RawDsd open failed unexpectedly
-            file = File::open(&path).map_err(|e| e.to_string())?;
+            file = File::open(&live_track.path).map_err(|e| e.to_string())?;
         }
     }
 
@@ -1633,9 +1823,10 @@ fn run_single(
                 let rate = inf["pcm"].as_u64().unwrap_or(44_100) as u32;
                 let ch = inf["channels"].as_u64().unwrap_or(2) as usize;
                 return run_native_dsd_remaster(
-                    path,
+                    live_track,
                     at,
-                    bits,
+                    prefetched,
+                    start_paused,
                     dec,
                     rate,
                     ch,
@@ -1650,7 +1841,7 @@ fn run_single(
                     cmd_rx,
                 );
             }
-            file = File::open(&path).map_err(|e| e.to_string())?;
+            file = File::open(&live_track.path).map_err(|e| e.to_string())?;
         }
     }
 
@@ -1683,7 +1874,7 @@ fn run_single(
 
     let mut rate = info["pcm"].as_u64().ok_or("Invalid sample rate")? as u32;
     let mut channels = info["channels"].as_u64().unwrap_or(2) as usize;
-    let mut cur_bits = bits;
+    let mut cur_bits = live_track.bits;
 
     // For non-DSD >24-bit PCM sources in strict/exclusive mode, preserve strict warning
     if (opts.strict || opts.exclusive) && cur_bits > 24 {
@@ -1791,12 +1982,18 @@ fn run_single(
     let mut track_sent_base = 0u64;
     let mut track_play_base = 0u64;
     let mut track_start_sec = at;
-    let mut pending_switches: VecDeque<(u64, usize)> = VecDeque::new();
+    let mut pending_switches: VecDeque<(u64, NextTrack)> = VecDeque::new();
     let mut deferred_next: Option<NextTrack> = None;
     let mut prepared = false;
-    let mut bg_paused = false;
+    let mut bg_paused = start_paused;
     let mut hw_paused = false;
-    let mut pause_started: Option<Instant> = None;
+    let mut pause_started: Option<Instant> = if start_paused {
+        Some(Instant::now())
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let mut last_route_check = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
         let act_opt = if bg_paused {
@@ -1894,28 +2091,65 @@ fn run_single(
         }
         if !prepared && (sent >= u64::from(output_rate) / 8 || eof) {
             match &output {
-                Output::Shared(x) => x._stream.play().map_err(|e| e.to_string())?,
+                Output::Shared(x) => {
+                    if let Err(e) = x._stream.play() {
+                        preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                        return Err(e.to_string());
+                    }
+                }
                 #[cfg(windows)]
                 Output::Exclusive(_) | Output::AsioPcm(_) => {}
             }
             prepared = true;
         }
-        let played = output.position()?;
-        while let Some(&(boundary, next_id)) = pending_switches.front() {
+        #[cfg(windows)]
+        if opts.device.is_empty()
+            && !is_exclusive_out
+            && !is_tail.load(Ordering::Acquire)
+            && last_route_check.elapsed() >= Duration::from_millis(500)
+        {
+            last_route_check = Instant::now();
+            if let Output::Shared(ref s) = output {
+                if let Some(ref opened) = s.device_name {
+                    if let Some(cur) = cpal::default_host()
+                        .default_output_device()
+                        .and_then(|d| d.name().ok())
+                    {
+                        if cur != *opened {
+                            preserve_prefetched(
+                                prefetched,
+                                &mut pending_switches,
+                                &mut deferred_next,
+                            );
+                            return Err("Output device disconnected".into());
+                        }
+                    }
+                }
+            }
+        }
+        let played = match output.position() {
+            Ok(v) => v,
+            Err(e) => {
+                preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                return Err(e);
+            }
+        };
+        while let Some(&(boundary, _)) = pending_switches.front() {
             if played >= boundary {
-                pending_switches.pop_front();
+                let (_, next_track) = pending_switches.pop_front().unwrap();
                 if is_tail.load(Ordering::Acquire) {
                     // Dying crossfade tail reached the end of its own track: stop cleanly!
                     meter.lock().unwrap().ended = true;
                     return Ok(None);
                 }
+                *live_track = next_track;
                 track_play_base = boundary;
                 track_start_sec = 0.0;
                 if let Ok(mut m) = meter.lock() {
-                    m.track_id = Some(next_id);
+                    m.track_id = Some(live_track.id);
                 }
                 if let Some(cb) = &opts.on_track_live {
-                    cb(next_id);
+                    cb(live_track.id);
                 }
             } else {
                 break;
@@ -1997,69 +2231,73 @@ fn run_single(
         }
         if !samples.is_empty() {
             sent += (samples.len() / stride) as u64;
-            output.send(samples)?;
+            if let Err(e) = output.send(samples) {
+                preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                return Err(e);
+            }
         }
         // Gapless same-stream next-track handoff (0 ms pause; never runs on a dying crossfade tail!)
         if eof && deferred_next.is_none() && !is_tail.load(Ordering::Acquire) {
-            if let Some(advance) = &opts.auto_advance {
-                if let Some(next) = advance() {
-                    if next.bits == 1 {
-                        // Always reopen for DSD so Native DSD / DoP / DXD negotiates automatically!
-                        deferred_next = Some(next);
-                    } else if let Ok(file) = File::open(&next.path) {
-                        if let Ok((next_dec, next_info)) = Stream::new(file, 0.0) {
-                            let next_rate =
-                                next_info["pcm"].as_u64().unwrap_or(rate as u64) as u32;
-                            let next_ch = next_info["channels"].as_u64().unwrap_or(2) as usize;
-                            let can_chain = (!is_exclusive_out
-                                && (cfg!(target_os = "android") || !opts.strict))
-                                || (next_rate == output_rate && next_ch == channels);
-                            if can_chain {
-                                let prev_rate = rate;
-                                decoder = next_dec;
-                                rate = next_rate;
-                                channels = next_ch;
-                                cur_bits = next.bits;
-                                cur_dsd_mult = 0;
-                                source_frames = 0;
-                                track_sent_base = sent;
-                                pending[0].clear();
-                                pending[1].clear();
-                                if rate == output_rate {
-                                    convert = None;
-                                    delay = 0;
-                                } else if convert.is_none() || rate != prev_rate {
-                                    convert = FftFixedInOut::<f32>::new(
-                                        rate as usize,
-                                        output_rate as usize,
-                                        2048,
-                                        2,
-                                    )
-                                    .ok();
-                                    delay = convert.as_ref().map_or(0, |r| r.output_delay());
-                                }
-                                resampled = convert.is_some();
-                                if !is_exclusive_out && rate != prev_rate {
-                                    let snap = live_dsp.snapshot();
-                                    fx = crate::dsp::Chain::new(rate, snap);
-                                }
-                                let snap = live_dsp.snapshot();
-                                if let Ok(mut m) = meter.lock() {
-                                    m.path = format_route_path(
-                                        route,
-                                        output_rate,
-                                        cur_bits,
-                                        cur_dsd_mult,
-                                        resampled,
-                                        is_exclusive_out,
-                                        snap,
-                                    );
-                                }
-                                pending_switches.push_back((sent, next.id));
-                                eof = false;
-                            } else {
-                                deferred_next = Some(next);
+            let next_opt = prefetched
+                .take()
+                .or_else(|| opts.auto_advance.as_ref().and_then(|advance| advance()));
+            if let Some(next) = next_opt {
+                if next.bits == 1 {
+                    // Always reopen for DSD so Native DSD / DoP / DXD negotiates automatically!
+                    deferred_next = Some(next);
+                } else if let Ok(file) = File::open(&next.path) {
+                    if let Ok((next_dec, next_info)) = Stream::new(file, 0.0) {
+                        let next_rate =
+                            next_info["pcm"].as_u64().unwrap_or(rate as u64) as u32;
+                        let next_ch = next_info["channels"].as_u64().unwrap_or(2) as usize;
+                        let can_chain = (!is_exclusive_out
+                            && (cfg!(target_os = "android") || !opts.strict))
+                            || (next_rate == output_rate && next_ch == channels);
+                        if can_chain {
+                            let prev_rate = rate;
+                            decoder = next_dec;
+                            rate = next_rate;
+                            channels = next_ch;
+                            cur_bits = next.bits;
+                            cur_dsd_mult = 0;
+                            source_frames = 0;
+                            track_sent_base = sent;
+                            pending[0].clear();
+                            pending[1].clear();
+                            if rate == output_rate {
+                                convert = None;
+                                delay = 0;
+                            } else if convert.is_none() || rate != prev_rate {
+                                convert = FftFixedInOut::<f32>::new(
+                                    rate as usize,
+                                    output_rate as usize,
+                                    2048,
+                                    2,
+                                )
+                                .ok();
+                                delay = convert.as_ref().map_or(0, |r| r.output_delay());
                             }
+                            resampled = convert.is_some();
+                            if !is_exclusive_out && rate != prev_rate {
+                                let snap = live_dsp.snapshot();
+                                fx = crate::dsp::Chain::new(rate, snap);
+                            }
+                            let snap = live_dsp.snapshot();
+                            if let Ok(mut m) = meter.lock() {
+                                m.path = format_route_path(
+                                    route,
+                                    output_rate,
+                                    cur_bits,
+                                    cur_dsd_mult,
+                                    resampled,
+                                    is_exclusive_out,
+                                    snap,
+                                );
+                            }
+                            pending_switches.push_back((sent, next));
+                            eof = false;
+                        } else {
+                            deferred_next = Some(next);
                         }
                     }
                 }
@@ -2110,4 +2348,50 @@ fn transparent_unity() {
     assert_eq!(level(120), 1.);
     assert_eq!(level(0), 0.);
     assert!(level(90) < level(91));
+}
+
+#[test]
+fn route_change_recovery_classifier() {
+    for err in [
+        "Output device disconnected",
+        "USB DAC disconnected",
+        "Audio output unavailable. Choose another device.",
+        "The requested device is no longer available",
+        "AAUDIO_ERROR_DISCONNECTED",
+        "Exclusive output unavailable at 44100 Hz / 16 bit (0x88890004)",
+    ] {
+        assert!(is_recoverable_route_change(err), "expected recoverable: {err}");
+    }
+    for err in [
+        "Output format mismatch. Choose another device or disable strict matching.",
+        "Exclusive output requires unity volume",
+        "No such file or directory",
+    ] {
+        assert!(!is_recoverable_route_change(err), "expected non-recoverable: {err}");
+    }
+}
+
+#[test]
+fn preserve_prefetched_keeps_earliest_queued_track_on_route_disconnect() {
+    let track_b = NextTrack {
+        id: 2,
+        path: PathBuf::from("b.flac"),
+        bits: 16,
+    };
+    let track_c = NextTrack {
+        id: 3,
+        path: PathBuf::from("c.flac"),
+        bits: 24,
+    };
+    let mut prefetched = None;
+    let mut pending = VecDeque::from([(44100, track_b.clone())]);
+    let mut deferred = Some(track_c.clone());
+    preserve_prefetched(&mut prefetched, &mut pending, &mut deferred);
+    assert_eq!(prefetched.as_ref().map(|t| t.id), Some(2));
+
+    let mut prefetched2 = None;
+    let mut empty_pending = VecDeque::new();
+    let mut deferred2 = Some(track_c);
+    preserve_prefetched(&mut prefetched2, &mut empty_pending, &mut deferred2);
+    assert_eq!(prefetched2.as_ref().map(|t| t.id), Some(3));
 }

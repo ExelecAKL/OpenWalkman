@@ -6,9 +6,9 @@
 
 # OpenWalkman
 
-**Native Rust High-Resolution Audio Player — Inspired by the Sony Walkman® Signature Series & NW-A300**
+**A Rebuilt Sony Walkman® Music Player — Native Rust High-Resolution Audio Player**
 
-*Zero WebView · Zero Electron · 64-bit Floating-Point DSP · Bit-Transparent WASAPI Exclusive · Gapless Playback*
+*Zero WebView · Zero Electron · 64-bit Floating-Point DSP · Bit-Transparent WASAPI Exclusive · Native DSD · Gapless Playback*
 
 <br />
 
@@ -28,7 +28,7 @@
 
 ## What is OpenWalkman?
 
-**OpenWalkman** (launched in-app simply as **Walkman**) is a ground-up native Rust high-resolution music player for **Windows** and **Android**, crafted as a loving tribute to Sony's Walkman® acoustic heritage and NW-A300 industrial design.
+**OpenWalkman** (launched in-app simply as **Walkman**) is a ground-up rebuilt Sony Walkman® Music Player in native Rust for **Windows** and **Android**, pairing authentic Walkman® visual craftsmanship with a bit-transparent high-resolution audio engine.
 
 Instead of wrapping a browser engine, every pixel and every audio sample runs directly on native GPU OpenGL shaders and a dedicated real-time Rust audio thread — delivering effortless **60–120 fps** responsiveness, **0 ms gapless track transitions**, and a pure, inspectable audio path from disk to DAC.
 
@@ -63,13 +63,15 @@ Instead of wrapping a browser engine, every pixel and every audio sample runs di
 
 ## Highlights for Everyday Listeners
 
-- **Instant Local Library** — Pick one or multiple music folders (with Android Storage Access Framework support and full Japanese/CJK/global metadata rendering). Your files stay untouched on disk.
-- **1:1 Remastered Metal Master 46 Cassette Deck** — Enjoy an authentic ceramic-composite cassette deck in-app *and* as a live spinning Android home-screen widget, paired with an album-adaptive obsidian glass player widget.
-- **Playlists, Drag-to-Reorder Queue & Quick Actions** — Long-press, right-click, or tap `⋮` on any track to Play Next, queue, favorite, create custom playlists, or inspect bit-depth and sample-rate details.
+- **Instant Local Library & Smart Filtering** — Pick one or multiple music folders (with Android Storage Access Framework support and full Japanese/CJK/global metadata rendering). Search multi-token across titles, artists, albums, genres, formats, and years, and open the **Sort & Filter** modal across Songs, Albums, Artists, Favorites, and Hi-Res (`Added`, `Title / A–Z`, `Artist`, `Album`, `Track #`, `Tracks`, `Year`, `Duration`, `Audio Quality` ↑/↓ + `Hi-Res / Lossless / DSD / Favorites` filters).
+- **Deep Song Information & Live Telemetry** — Inspect full wrapped render paths, bitrate, channels, file size, embedded cover specs, Track/Disc numbers, Release Date, Album Artist, Composer, Label/Publisher, ISRC, ReplayGain, Dynamic Range, and Encoder tags directly in-app.
+- **TPS-L2 Classic Cassette Player & Home-Screen Widgets** — On phones, flip into a 1:1 SVG **Sony TPS-L2** cassette deck with 8 switchable heritage Sony tapes (`CHF`, `BHF`, `AHF`, `UCX`, `UCX-S`, `Metal-ES`, `Metal Master`, `UX Master`), hardware **Volume Rocker Deck Controls** (`+`/`−` play/pause, skip, hold 7× FF/REW, chord HOT LINE, eject), and live Android home-screen widgets.
+- **Playlists, Drag-to-Reorder Queue & Quick Actions** — Long-press, right-click, or tap `⋮` on any track to Play Next, queue, favorite, create custom playlists, or inspect deep audio metadata.
 - **Timed Lyrics & Word Sync** — Drop `.lrc`, enhanced `.elrc`, or `.ttml` files alongside your tracks for gold word-by-word highlighting, tap-to-seek, and `±0.1 s` offset nudging.
-- **Sony Headphone Integration** — Displays transparent studio renders and live battery/codec/listening-mode controls for paired Sony WH/WF/LinkBuds/ULT peripherals.
-- **Persistent Background Playback & Full Lock-Screen Controls** — Native Windows SMTC & Android foreground playback service with lock-screen artwork, Play/Pause, Next/Previous, **Shuffle**, **Repeat (`Off / All / Once`)**, timeline scrubbing, and wake-lock persistence.
-- **Seamless Auto-Updates** — Quietly checks GitHub Releases on launch and presents an obsidian update prompt with a golden sound-pulse updater on both Windows (automatic handoff) and Android (native APK upgrade prompt).
+- **Sony Headphone Integration & HOT LINE** — Transparent studio renders, accurate universal battery reporting for both over-ear headsets (`WH-1000XM5/XM6`, `ULT WEAR`) and TWS earbuds (`WF-1000XM5`, `LinkBuds` L/R + Case), live codec/NC/Ambient controls, **Noise Canceling Optimizer** calibration, and **TPS-L2 HOT LINE** toggling Sony headphones directly into Ambient Sound and restoring your prior NC/Off state.
+- **Zero-Pause Output Switching & Session Resume** — Automatically recovers playback without pausing when switching Bluetooth, 3.5 mm, or USB DAC outputs; persists your last played song and exact playback position across restarts while keeping fresh launches cleanly idle.
+- **Persistent Background Playback, Taskbar & Lock-Screen Controls** — Native Windows SMTC + taskbar thumbnail controls and an Android foreground media service with lock-screen artwork, Play/Pause, Next/Previous, **Shuffle**, **Repeat (`Off / All / Once`)**, timeline scrubbing, and resilient MP3 bit-reservoir recovery.
+- **Seamless Auto-Updates** — Quietly checks GitHub Releases on launch and presents an obsidian scrollable update prompt with a golden sound-pulse updater on both Windows (automatic handoff) and Android (native APK upgrade prompt).
 
 ---
 
@@ -136,7 +138,8 @@ Grab the latest signed release from [**GitHub Releases**](https://github.com/Exe
 | `↑` / `↓` | Fine 120-step volume control |
 | `H` · `B` · `Q` · `F` | Home · Library · Play Queue · Favorites |
 | `S` · `D` · `L` · `I` · `V` | Sound & EQ · Connected Device · Lyrics · Song Info · Volume Dial |
-| `O` · `Esc` / `Backspace` | Import files · Navigate back |
+| `O` · `Esc` / `Backspace` | Import files · Navigate back / dismiss modal |
+| `Hold Esc` (PC) | Instant Walkman Sound Pulse exit (no confirmation prompt) |
 | `F11` / `Alt+Enter` | Toggle borderless PC fullscreen / windowed mode |
 | Swipe album art left / right | Fluid spring carousel track switching with next/prev peek |
 | Swipe up / down on Now Playing | Open Sound Adjustment / Open Library |

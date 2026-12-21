@@ -27,11 +27,176 @@ struct Intro {
     ready: bool,
     settled: u8,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SortMode {
+    #[default]
+    Added,
+    Title,
+    Artist,
+    Album,
+    TrackNo,
+    Tracks,
+    Year,
+    Duration,
+    Quality,
+}
+
+impl SortMode {
+    fn for_page(page: Page, group_kind: &str) -> &'static [Self] {
+        match page {
+            Albums => &[
+                Self::Added,
+                Self::Title,
+                Self::Artist,
+                Self::Year,
+                Self::Tracks,
+                Self::Quality,
+            ],
+            Artists | Genres => &[Self::Added, Self::Title, Self::Tracks],
+            Collection if group_kind == "album" => &[
+                Self::TrackNo,
+                Self::Title,
+                Self::Artist,
+                Self::Duration,
+                Self::Quality,
+                Self::Added,
+            ],
+            _ => &[
+                Self::Added,
+                Self::Title,
+                Self::Artist,
+                Self::Album,
+                Self::Year,
+                Self::Duration,
+                Self::Quality,
+            ],
+        }
+    }
+    fn effective(self, page: Page, group_kind: &str) -> Self {
+        let valid = Self::for_page(page, group_kind);
+        if valid.contains(&self) {
+            self
+        } else {
+            valid[0]
+        }
+    }
+    fn default_desc(self) -> bool {
+        matches!(
+            self,
+            Self::Added | Self::Tracks | Self::Year | Self::Duration | Self::Quality
+        )
+    }
+    fn label(self, page: Page) -> &'static str {
+        match self {
+            Self::Added => "Recently added",
+            Self::Title => match page {
+                Albums => "Album name",
+                Artists => "Artist name",
+                Genres => "Genre name",
+                _ => "Title",
+            },
+            Self::Artist => "Artist",
+            Self::Album => "Album",
+            Self::TrackNo => "Track number",
+            Self::Tracks => "Track count",
+            Self::Year => "Release year",
+            Self::Duration => "Duration",
+            Self::Quality => "Audio quality",
+        }
+    }
+    fn pill_label(self, page: Page, desc: bool) -> String {
+        let arrow = if desc { "↓" } else { "↑" };
+        match self {
+            Self::Added => if desc { "Added ↓".into() } else { "Added ↑".into() },
+            Self::Title => match page {
+                Albums | Artists | Genres => if desc { "Z–A".into() } else { "A–Z".into() },
+                _ => if desc { "Title ↓".into() } else { "Title ↑".into() },
+            },
+            Self::Artist => format!("Artist {arrow}"),
+            Self::Album => format!("Album {arrow}"),
+            Self::TrackNo => format!("Track {arrow}"),
+            Self::Tracks => format!("Tracks {arrow}"),
+            Self::Year => format!("Year {arrow}"),
+            Self::Duration => format!("Length {arrow}"),
+            Self::Quality => format!("Quality {arrow}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum AudioFilter {
+    #[default]
+    All,
+    HiRes,
+    Lossless,
+    Dsd,
+    Favorites,
+}
+
+impl AudioFilter {
+    fn for_page(page: Page) -> &'static [Self] {
+        match page {
+            Favorites => &[Self::All, Self::HiRes, Self::Lossless, Self::Dsd],
+            HiRes => &[Self::All, Self::Dsd, Self::Favorites],
+            _ => &[
+                Self::All,
+                Self::HiRes,
+                Self::Lossless,
+                Self::Dsd,
+                Self::Favorites,
+            ],
+        }
+    }
+    fn effective(self, page: Page) -> Self {
+        let valid = Self::for_page(page);
+        if valid.contains(&self) {
+            self
+        } else {
+            Self::All
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::HiRes => "Hi-Res",
+            Self::Lossless => "Lossless",
+            Self::Dsd => "DSD",
+            Self::Favorites => "Favorites",
+        }
+    }
+    fn matches(self, s: &Song) -> bool {
+        match self {
+            Self::All => true,
+            Self::HiRes => s.info["hires"] == true || s.bits() == 1,
+            Self::Lossless => s.bits() > 0,
+            Self::Dsd => s.bits() == 1 || s.info["format"].as_str() == Some("DSD"),
+            Self::Favorites => s.favorite,
+        }
+    }
+}
+
+fn song_quality_score(s: &Song) -> u64 {
+    let bits = s.bits() as u64;
+    let rate = s.info["rate"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+    let bitrate = s.info["bitrate"].as_u64().unwrap_or(0);
+    let tier: u64 = if bits == 1 || s.info["format"].as_str() == Some("DSD") {
+        4 // 1-bit Native DSD
+    } else if s.info["hires"] == true {
+        3 // Hi-Res PCM (>= 24-bit or > 48 kHz)
+    } else if bits >= 16 {
+        2 // CD-quality Lossless PCM
+    } else {
+        1 // Lossy
+    };
+    (tier << 48) | ((bits.min(64)) << 40) | (rate.min(20_000_000) << 12) | bitrate.min(4095)
+}
+
 #[derive(Default)]
 struct RowCache {
-    key: (u8, usize, usize, String, &'static str, String, u64),
+    key: (u8, usize, u8, bool, u8, String, &'static str, String, u64),
     items: Vec<usize>,
     people: Vec<String>,
+    counts: Vec<usize>,
 }
 #[derive(Default)]
 struct LyricCache {
@@ -550,7 +715,20 @@ struct Shell {
     playlist_menu: Option<usize>,
     playlist_dialog: Option<PlaylistDialog>,
     artist_picker: Option<Vec<String>>,
+    sort_modal: Option<Page>,
     update_modal: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    quit_modal: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    quit_outro: Option<f32>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    quit_ready: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    esc_hold_secs: f32,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    esc_hold_consumed: bool,
+    last_autosave_at: f64,
+    last_autosave_pos: f64,
     modal_t: f32,
     modal_closing: bool,
     update_info: Option<crate::updater::ReleaseInfo>,
@@ -562,6 +740,8 @@ struct Shell {
     update_prompted: bool,
     update_pulse_t: f32,
     info_song: Option<usize>,
+    info_deep: Option<(usize, Value)>,
+    info_end: f32,
     hold_row: Option<(usize, Option<usize>, f64, Pos2)>,
     hold_consumed: bool,
     queue_drag: Option<QueueDrag>,
@@ -578,7 +758,9 @@ struct Shell {
     group: (&'static str, String),
     lists: Vec<(String, Vec<PathBuf>)>,
     counts: Option<(usize, [usize; 8])>,
-    sort: usize,
+    sort: SortMode,
+    sort_desc: bool,
+    audio_filter: AudioFilter,
     search: String,
     searching: bool,
     analysis: Option<(usize, Receiver<Result<Analysis, String>>)>,
@@ -619,6 +801,11 @@ struct Shell {
     tape_vol_keys: bool,
     #[cfg(target_os = "android")]
     tape_vol_capture_synced: bool,
+    #[cfg(target_os = "android")]
+    tape_resume_gen: i32,
+    tape_rocker: TapeRocker,
+    tape_ff_rocker_held: bool,
+    tape_rew_rocker_held: bool,
     tape_door_open: bool,
     tape_door_t: f32,
     tape_carousel_x: f32,
@@ -859,7 +1046,20 @@ impl Shell {
             playlist_menu: None,
             playlist_dialog: None,
             artist_picker: None,
+            sort_modal: None,
             update_modal: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            quit_modal: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            quit_outro: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            quit_ready: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            esc_hold_secs: 0.0,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            esc_hold_consumed: false,
+            last_autosave_at: 0.0,
+            last_autosave_pos: 0.0,
             modal_t: 0.,
             modal_closing: false,
             update_info: None,
@@ -871,6 +1071,8 @@ impl Shell {
             update_prompted: false,
             update_pulse_t: 0.,
             info_song: None,
+            info_deep: None,
+            info_end: 720.,
             hold_row: None,
             hold_consumed: false,
             queue_drag: None,
@@ -891,7 +1093,9 @@ impl Shell {
             group: ("album", String::new()),
             lists: serde_json::from_value(saved["lists"].clone()).unwrap_or_default(),
             counts: None,
-            sort: 0,
+            sort: SortMode::Added,
+            sort_desc: true,
+            audio_filter: AudioFilter::All,
             search: String::new(),
             searching: false,
             analysis: None,
@@ -935,6 +1139,11 @@ impl Shell {
             tape_vol_keys: saved["tape_vol_keys"].as_bool().unwrap_or(true),
             #[cfg(target_os = "android")]
             tape_vol_capture_synced: false,
+            #[cfg(target_os = "android")]
+            tape_resume_gen: -1,
+            tape_rocker: TapeRocker::default(),
+            tape_ff_rocker_held: false,
+            tape_rew_rocker_held: false,
             tape_door_open: false,
             tape_door_t: 0.0,
             tape_carousel_x: 2.0,
@@ -1218,7 +1427,10 @@ impl App {
         }
         #[cfg(any(windows, target_os = "android"))]
         {
-            let keep_live = device_view || self.shell.nc_opt_modal || self.shell.nc_opt_running;
+            let keep_live = device_view
+                || self.page == Tape
+                || self.shell.nc_opt_modal
+                || self.shell.nc_opt_running;
             let preview = std::env::var("WM_PREVIEW").ok();
             if keep_live {
                 self.shell.headset_idle_since = None;
@@ -1279,16 +1491,53 @@ impl App {
                 Err(_) => {
                     if self.shell.scanned > 0 {
                         if !self.has_player() && !self.lib.songs.is_empty() {
+                            let cur_path = self
+                                .has_session
+                                .then(|| self.lib.songs.get(self.id).map(|s| s.path.clone()))
+                                .flatten();
                             let items: Vec<usize> = (0..self.lib.songs.len()).collect();
-                            let id = self.id.min(self.lib.songs.len() - 1);
-                            self.id = id;
-                            self.q = self.queue.update(&json!({
-                                "op": "load",
-                                "items": items,
-                                "id": id,
-                            }));
-                            self.lines = self.song().lyrics();
-                            self.sync_bg_deck();
+                            if !self.has_session {
+                                if let Some((rid, rpos, rshuf, rrep)) =
+                                    parse_last_played(&self.lib.settings, &self.lib.songs)
+                                {
+                                    self.id = rid;
+                                    self.position = rpos;
+                                    self.has_session = true;
+                                    self.q = self.queue.update(&json!({
+                                        "op": "restore",
+                                        "items": items,
+                                        "id": rid,
+                                        "repeat": rrep,
+                                        "shuffled": rshuf,
+                                    }));
+                                    self.lines = self.song().lyrics();
+                                    self.sync_bg_deck();
+                                } else {
+                                    self.q = self.queue.update(&json!({
+                                        "op": "load",
+                                        "items": items,
+                                        "id": 0,
+                                    }));
+                                }
+                            } else {
+                                let id = cur_path
+                                    .and_then(|p| self.lib.songs.iter().position(|s| s.path == p))
+                                    .unwrap_or_else(|| self.id.min(self.lib.songs.len() - 1));
+                                let saved_pos = self.position;
+                                let shuf = self.q["shuffled"] == true;
+                                let rep = self.q["repeat"].as_u64().unwrap_or(0);
+                                self.id = id;
+                                self.q = self.queue.update(&json!({
+                                    "op": "restore",
+                                    "items": items,
+                                    "id": id,
+                                    "repeat": rep,
+                                    "shuffled": shuf,
+                                }));
+                                self.position = saved_pos;
+                                self.lines = self.song().lyrics();
+                                self.sync_bg_deck();
+                            }
                         }
                         self.save();
                         self.notice(format!("Added {} tracks", self.shell.scanned));
@@ -1571,6 +1820,10 @@ impl App {
             }
             if close_app {
                 self.save();
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    self.shell.quit_ready = true;
+                }
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
@@ -1605,13 +1858,59 @@ impl App {
                 return;
             }
         }
-        let (escape_back, extra_back, backspace) = ctx.input(|i| {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.shell.quit_outro.is_some() {
+            return;
+        }
+        let (extra_back, backspace) = ctx.input(|i| {
             (
-                i.key_pressed(Key::Escape),
                 i.pointer.button_clicked(PointerButton::Extra1),
                 i.key_pressed(Key::Backspace),
             )
         });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let escape_back = ctx.input(|i| i.key_pressed(Key::Escape));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let escape_back = {
+            let (esc_down, esc_pressed, esc_released, esc_dt) = ctx.input(|i| {
+                (
+                    i.key_down(Key::Escape),
+                    i.key_pressed(Key::Escape),
+                    i.key_released(Key::Escape),
+                    i.stable_dt.clamp(0.001, 0.05),
+                )
+            });
+            let downloading = matches!(
+                self.shell.update_status,
+                crate::updater::UpdateState::Downloading { .. }
+            );
+            let mut tap = false;
+            if esc_pressed {
+                self.shell.esc_hold_secs = 0.0;
+                self.shell.esc_hold_consumed = false;
+            }
+            if esc_down && !self.shell.esc_hold_consumed && !downloading {
+                self.shell.esc_hold_secs += esc_dt;
+                ctx.request_repaint();
+                if self.shell.esc_hold_secs >= 0.72 {
+                    self.shell.esc_hold_consumed = true;
+                    self.shell.esc_hold_secs = 0.0;
+                    self.begin_quit_outro();
+                    return;
+                }
+            }
+            if esc_released {
+                if !self.shell.esc_hold_consumed && self.shell.esc_hold_secs < 0.30 {
+                    tap = true;
+                }
+                self.shell.esc_hold_secs = 0.0;
+                self.shell.esc_hold_consumed = false;
+            } else if !esc_down {
+                self.shell.esc_hold_secs = 0.0;
+                self.shell.esc_hold_consumed = false;
+            }
+            tap
+        };
         if escape_back || extra_back {
             if self.shell.searching {
                 self.shell.searching = false;
@@ -1742,109 +2041,145 @@ impl App {
         let nc_opt = self.shell.nc_opt_modal;
         #[cfg(not(any(windows, target_os = "android")))]
         let nc_opt = false;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let quit_m = self.shell.quit_modal;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let quit_m = false;
         self.shell.song_menu.is_some()
             || self.shell.playlist_picker_song.is_some()
             || self.shell.playlist_menu.is_some()
             || self.shell.playlist_dialog.is_some()
             || self.shell.artist_picker.is_some()
+            || self.shell.sort_modal.is_some()
             || self.shell.update_modal
+            || quit_m
             || nc_opt
     }
-    fn open_song_menu(&mut self, song_id: usize, row_ctx: Option<usize>) {
+    fn reset_modal_flags(&mut self) {
+        self.shell.song_menu = None;
         self.shell.playlist_picker_song = None;
         self.shell.playlist_menu = None;
         self.shell.playlist_dialog = None;
         self.shell.artist_picker = None;
+        self.shell.sort_modal = None;
         self.shell.update_modal = false;
         #[cfg(any(windows, target_os = "android"))]
         {
             self.shell.nc_opt_modal = false;
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.shell.quit_modal = false;
+        }
+    }
+    fn open_song_menu(&mut self, song_id: usize, row_ctx: Option<usize>) {
+        self.reset_modal_flags();
         self.shell.song_menu = Some((song_id, row_ctx));
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
     }
     fn open_artist_picker(&mut self, artists: Vec<String>) {
         let was_open = self.has_modal() && !self.shell.modal_closing;
-        self.shell.song_menu = None;
-        self.shell.playlist_picker_song = None;
-        self.shell.playlist_menu = None;
-        self.shell.playlist_dialog = None;
-        self.shell.update_modal = false;
-        #[cfg(any(windows, target_os = "android"))]
-        {
-            self.shell.nc_opt_modal = false;
-        }
+        self.reset_modal_flags();
         self.shell.artist_picker = Some(artists);
         self.shell.modal_closing = false;
         self.shell.modal_t = if was_open { 0.28 } else { 0.0 };
     }
+    fn open_sort_modal(&mut self, page: Page) {
+        self.reset_modal_flags();
+        self.shell.sort_modal = Some(page);
+        self.shell.modal_closing = false;
+        self.shell.modal_t = 0.0;
+    }
     fn open_playlist_picker(&mut self, song_id: usize) {
         let was_open = self.has_modal() && !self.shell.modal_closing;
-        self.shell.song_menu = None;
-        self.shell.playlist_menu = None;
-        self.shell.playlist_dialog = None;
-        self.shell.artist_picker = None;
-        self.shell.update_modal = false;
-        #[cfg(any(windows, target_os = "android"))]
-        {
-            self.shell.nc_opt_modal = false;
-        }
+        self.reset_modal_flags();
         self.shell.playlist_picker_song = Some(song_id);
         self.shell.modal_closing = false;
         self.shell.modal_t = if was_open { 0.28 } else { 0.0 };
     }
     fn open_playlist_dialog(&mut self, dlg: PlaylistDialog) {
         let was_open = self.has_modal() && !self.shell.modal_closing;
-        self.shell.song_menu = None;
-        self.shell.playlist_picker_song = None;
-        self.shell.playlist_menu = None;
-        self.shell.artist_picker = None;
-        self.shell.update_modal = false;
-        #[cfg(any(windows, target_os = "android"))]
-        {
-            self.shell.nc_opt_modal = false;
-        }
+        self.reset_modal_flags();
         self.shell.playlist_dialog = Some(dlg);
         self.shell.modal_closing = false;
         self.shell.modal_t = if was_open { 0.28 } else { 0.0 };
     }
     fn open_playlist_menu(&mut self, list_idx: usize) {
-        self.shell.song_menu = None;
-        self.shell.playlist_picker_song = None;
-        self.shell.playlist_dialog = None;
-        self.shell.artist_picker = None;
-        self.shell.update_modal = false;
-        #[cfg(any(windows, target_os = "android"))]
-        {
-            self.shell.nc_opt_modal = false;
-        }
+        self.reset_modal_flags();
         self.shell.playlist_menu = Some(list_idx);
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
     }
     fn open_update_modal(&mut self) {
-        self.shell.song_menu = None;
-        self.shell.playlist_picker_song = None;
-        self.shell.playlist_menu = None;
-        self.shell.playlist_dialog = None;
-        self.shell.artist_picker = None;
-        #[cfg(any(windows, target_os = "android"))]
-        {
-            self.shell.nc_opt_modal = false;
-        }
+        self.reset_modal_flags();
+        self.shell.scroll_dev.reset();
         self.shell.update_modal = true;
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn open_quit_modal(&mut self) {
+        if self.shell.quit_outro.is_some() || self.shell.quit_ready {
+            return;
+        }
+        if matches!(
+            self.shell.update_status,
+            crate::updater::UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.reset_modal_flags();
+        self.shell.quit_modal = true;
+        self.shell.modal_closing = false;
+        self.shell.modal_t = 0.0;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn begin_quit_outro(&mut self) {
+        if self.shell.quit_outro.is_some() || self.shell.quit_ready {
+            return;
+        }
+        self.clear_all_modals();
+        self.shell.intro = None;
+        self.shell.esc_hold_secs = 0.0;
+        self.save();
+        // Smooth 0.28s audio fade-out so playback melts away organically into the reverse pulse.
+        let mut faders = Vec::new();
+        if let Ok(guard) = self.player.lock() {
+            if let Some(p) = guard.as_ref() {
+                if !p.is_paused() {
+                    faders.push(p.fader());
+                }
+            }
+        }
+        if let Some((tail_p, _)) = &self.shell.tail {
+            faders.push(tail_p.fader());
+        }
+        if !faders.is_empty() {
+            std::thread::spawn(move || {
+                let starts: Vec<f32> = faders
+                    .iter()
+                    .map(|f| f32::from_bits(f.load(Ordering::Relaxed)))
+                    .collect();
+                const STEPS: u32 = 28;
+                for step in 1..=STEPS {
+                    let frac = 1.0 - (step as f32 / STEPS as f32);
+                    let gain = frac * frac;
+                    for (f, &s) in faders.iter().zip(starts.iter()) {
+                        f.store((s * gain).to_bits(), Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                for f in &faders {
+                    f.store(0.0f32.to_bits(), Ordering::Relaxed);
+                }
+            });
+        }
+        self.shell.quit_outro = Some(0.0);
+    }
     #[cfg(any(windows, target_os = "android"))]
     fn open_nc_opt_modal(&mut self) {
-        self.shell.song_menu = None;
-        self.shell.playlist_picker_song = None;
-        self.shell.playlist_menu = None;
-        self.shell.playlist_dialog = None;
-        self.shell.artist_picker = None;
-        self.shell.update_modal = false;
+        self.reset_modal_flags();
         self.shell.nc_opt_modal = true;
         self.shell.nc_opt_done = false;
         self.shell.nc_opt_err.clear();
@@ -1861,16 +2196,8 @@ impl App {
         }
     }
     fn clear_all_modals(&mut self) {
-        self.shell.song_menu = None;
-        self.shell.playlist_picker_song = None;
-        self.shell.playlist_menu = None;
-        self.shell.playlist_dialog = None;
-        self.shell.artist_picker = None;
-        self.shell.update_modal = false;
-        #[cfg(any(windows, target_os = "android"))]
-        {
-            self.shell.nc_opt_modal = false;
-        }
+        self.reset_modal_flags();
+        self.shell.scroll_dev.reset();
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
     }
@@ -2013,11 +2340,20 @@ impl App {
             }
         }
         let modal_open = self.has_modal();
-        screen.clicked = click && progress > 0.42 && !modal_open;
-        screen.held &= progress > 0.42 && !modal_open;
-        if modal_open {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let outro_active = self.shell.quit_outro.is_some();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let outro_active = false;
+        let overlay_pointer = root.pointer;
+        let block_bg = modal_open || outro_active;
+        screen.clicked = click && progress > 0.42 && !block_bg;
+        screen.held &= progress > 0.42 && !block_bg;
+        if block_bg {
+            // Isolate background elements completely so hover glows & scroll never bleed behind modals!
             root.clicked = false;
             root.held = false;
+            root.pointer = pos2(-9999., -9999.);
+            screen.pointer = pos2(-9999., -9999.);
         }
         let page = self.page;
         let focused = matches!(page, Now | Lyrics);
@@ -2236,6 +2572,7 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let mut overlay = root.shift((width - 360.) / 2., 0.);
+        overlay.pointer = overlay_pointer - vec2((width - 360.) / 2., 0.);
         overlay.p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("notice")));
         overlay.clicked = click && self.has_modal() && !self.shell.modal_closing;
         overlay.held = p_down && self.has_modal() && !self.shell.modal_closing;
@@ -2362,10 +2699,16 @@ impl App {
             }
         }
         if player {
-            let hr = self.song().info["hires"] == true;
+            let idle = self.idle_session();
+            let hr = !idle && self.song().info["hires"] == true;
             let w = if hr { 142. } else { 171. };
             let info_feel = c.feel(Id::new(("head-info", c.start.x as i32)), 52., 10., 167., 39., GOLD);
             let label_col = mix(rgba(229), GOLD, info_feel.glow * 0.65);
+            let spec_label = if idle {
+                "Walkman  ·  Ready".to_owned()
+            } else {
+                self.song().label().to_owned()
+            };
             c.weight("SST Medium").glow_label(
                 55.,
                 29.,
@@ -2374,10 +2717,10 @@ impl App {
                 label_col,
                 GOLD,
                 info_feel.glow,
-                &self.song().label(),
+                &spec_label,
                 false,
             );
-            if self.song().bits() == 1 {
+            if !idle && self.song().bits() == 1 {
                 self.glow_icon(
                     c,
                     "ic_se_setting_dsd_remastering",
@@ -2402,7 +2745,7 @@ impl App {
                     info_feel.glow,
                 )
             }
-            if info_feel.clicked {
+            if !idle && info_feel.clicked {
                 self.goto(Info)
             }
             let lyr_feel = c.glass(243., 29., 17., false);

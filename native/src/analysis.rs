@@ -26,7 +26,9 @@ pub fn analyze(path: &Path, duration: f64, bits: u16) -> Result<Analysis, String
         rate = info["pcm"].as_u64().ok_or("Missing rate")? as u32;
         let ch = info["channels"].as_u64().unwrap_or(2) as usize;
         let mut data = vec![];
-        stream.decode(&mut data)?;
+        if stream.decode(&mut data).is_err() || data.is_empty() {
+            continue;
+        }
         for block in data.chunks_exact(ch * N).take(16) {
             let mut peak = 0f32;
             for channel in 0..ch {

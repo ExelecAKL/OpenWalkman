@@ -33,6 +33,7 @@ public class WmActivity extends NativeActivity {
     private static final ConcurrentLinkedQueue<String> MEDIA_COMMANDS = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<String> TAPE_KEYS = new ConcurrentLinkedQueue<>();
     private static volatile boolean TAPE_VOLUME_TRANSPORT = false;
+    private static volatile int RESUME_GEN = 0;
     private static volatile boolean RUNNING = false;
     private static volatile boolean FOREGROUND = false;
     private static volatile boolean NATIVE_READY = false;
@@ -71,8 +72,29 @@ public class WmActivity extends NativeActivity {
         }
     }
 
+    public static int getResumeGen() {
+        return RESUME_GEN;
+    }
+
     public static String pollTapeKey() {
         return TAPE_KEYS.poll();
+    }
+
+    public void performTapeHaptic() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.view.Window win = getWindow();
+                    if (win != null && win.getDecorView() != null) {
+                        win.getDecorView().performHapticFeedback(
+                            android.view.HapticFeedbackConstants.KEYBOARD_TAP
+                        );
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
     }
 
     @Override
@@ -81,9 +103,12 @@ public class WmActivity extends NativeActivity {
             int code = event.getKeyCode();
             if (code == android.view.KeyEvent.KEYCODE_VOLUME_UP
                 || code == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
-                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN
-                    && event.getRepeatCount() == 0) {
-                    TAPE_KEYS.add(code == android.view.KeyEvent.KEYCODE_VOLUME_UP ? "play" : "stop");
+                int action = event.getAction();
+                boolean isUp = (code == android.view.KeyEvent.KEYCODE_VOLUME_UP);
+                if (action == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    TAPE_KEYS.add(isUp ? "up_down" : "down_down");
+                } else if (action == android.view.KeyEvent.ACTION_UP) {
+                    TAPE_KEYS.add(isUp ? "up_up" : "down_up");
                 }
                 return true;
             }
@@ -162,12 +187,15 @@ public class WmActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         FOREGROUND = true;
+        RESUME_GEN++;
     }
 
     @Override
     protected void onPause() {
         FOREGROUND = false;
-        TAPE_VOLUME_TRANSPORT = false;
+        // Preserve TAPE_VOLUME_TRANSPORT across background/lock so returning to Tape mode
+        // immediately re-enables cassette volume rocker controls (FOREGROUND == false already
+        // restores normal Android system volume outside Walkman!).
         TAPE_KEYS.clear();
         super.onPause();
     }

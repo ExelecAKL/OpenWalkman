@@ -24,7 +24,7 @@ pub struct Song {
     pub words: Option<PathBuf>,
     pub favorite: bool,
     pub offset: f64,
-    cached_label: String,
+    pub(crate) cached_label: String,
 }
 impl Song {
     fn format_label(info: &Value) -> String {

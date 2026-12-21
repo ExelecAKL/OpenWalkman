@@ -56,6 +56,7 @@ struct AndroidAudioHost {
     bg_deck: std::sync::Arc<std::sync::Mutex<BackgroundDeck>>,
     media_wake: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     ui_ctx: std::sync::Arc<std::sync::Mutex<Option<Context>>>,
+    tape_active: std::sync::atomic::AtomicBool,
     supervisor_started: std::sync::Once,
 }
 
@@ -73,6 +74,7 @@ fn android_audio_host() -> &'static AndroidAudioHost {
             bg_deck: std::sync::Arc::new(std::sync::Mutex::new(BackgroundDeck::default())),
             media_wake: wake,
             ui_ctx: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            tape_active: std::sync::atomic::AtomicBool::new(false),
             supervisor_started: std::sync::Once::new(),
         }
     })
@@ -90,6 +92,7 @@ pub struct App {
     queue: PlayOrder,
     q: Value,
     id: usize,
+    has_session: bool,
     opts: Options,
     allow_session: bool,
     player: std::sync::Arc<std::sync::Mutex<Option<Player>>>,
@@ -248,6 +251,89 @@ fn build_fonts(include_system_fallbacks: bool) -> FontDefinitions {
     fonts
 }
 
+/// Resolves persisted `last_played` progress from `settings.json` against the loaded library.
+/// Matches by canonical track `path` first (falling back to `id` only when `path` is absent),
+/// clamps `position` to `[0, duration]` (resetting to `0.0` within 0.5 s of track end),
+/// and returns `None` on fresh launches so nothing is falsely queued or playing.
+fn parse_last_played(settings: &Value, songs: &[Song]) -> Option<(usize, f64, bool, u8)> {
+    let lp = settings.get("last_played")?.as_object()?;
+    if songs.is_empty() {
+        return None;
+    }
+    let path_str = lp.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let saved_id = lp.get("id").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let idx = if !path_str.is_empty() {
+        let target = std::path::Path::new(path_str);
+        songs
+            .iter()
+            .position(|s| s.path == target)
+            .or_else(|| {
+                let fname = target.file_name()?;
+                saved_id.filter(|&i| {
+                    songs
+                        .get(i)
+                        .and_then(|s| s.path.file_name())
+                        == Some(fname)
+                })
+            })?
+    } else {
+        saved_id.filter(|&i| i < songs.len())?
+    };
+    let dur = songs[idx].duration();
+    let raw_pos = lp.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let pos = if !raw_pos.is_finite() || raw_pos < 0.0 {
+        0.0
+    } else if dur > 1.0 && raw_pos >= dur - 0.5 {
+        0.0
+    } else if dur > 0.0 {
+        raw_pos.min(dur)
+    } else {
+        raw_pos
+    };
+    let shuffled = lp.get("shuffled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let repeat = lp
+        .get("repeat")
+        .and_then(|v| v.as_u64())
+        .or_else(|| settings.get("repeat").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+        .min(2) as u8;
+    Some((idx, pos, shuffled, repeat))
+}
+
+/// Encodes the current playback session for `settings.json`, returning `Value::Null`
+/// whenever the user has not started a playback session yet.
+fn encode_last_played(
+    has_session: bool,
+    songs: &[Song],
+    id: usize,
+    position: f64,
+    shuffled: bool,
+    repeat: u8,
+) -> Value {
+    if !has_session || id >= songs.len() {
+        return Value::Null;
+    }
+    let song = &songs[id];
+    let dur = song.duration();
+    let pos = if !position.is_finite() || position < 0.0 {
+        0.0
+    } else if dur > 1.0 && position >= dur - 0.5 {
+        0.0
+    } else if dur > 0.0 {
+        position.min(dur)
+    } else {
+        position
+    };
+    let rounded = (pos * 100.0).round() / 100.0;
+    json!({
+        "path": song.path.to_string_lossy(),
+        "id": id,
+        "position": rounded,
+        "shuffled": shuffled,
+        "repeat": repeat.min(2),
+    })
+}
+
 impl App {
     pub fn new(
         ctx: &Context,
@@ -281,14 +367,44 @@ impl App {
                 *n = level.as_f64().unwrap_or_default() as f32;
             }
         }
-        let id = lib.settings["id"].as_u64().unwrap_or(0) as usize;
-        let id = if id < lib.songs.len() { id } else { 0 };
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos();
-        let q=queue.update(&json!({"op":"restore","items":(0..lib.songs.len()).collect::<Vec<_>>(),"id":id,"seed":seed,"repeat":lib.settings["repeat"],"shuffled":false}));
-        let lines = lib.songs.get(id).map(Song::lyrics).unwrap_or_default();
+        let restored = if preview_mode {
+            None
+        } else {
+            parse_last_played(&lib.settings, &lib.songs)
+        };
+        let (id, position, has_session, restored_shuffled, restored_repeat) =
+            if let Some((rid, rpos, rshuf, rrep)) = restored {
+                (rid, rpos, true, rshuf, Value::from(rrep))
+            } else if preview_mode {
+                let pid = lib.settings["id"].as_u64().unwrap_or(0) as usize;
+                let pid = if pid < lib.songs.len() { pid } else { 0 };
+                (
+                    pid,
+                    0.0,
+                    !lib.songs.is_empty(),
+                    false,
+                    lib.settings["repeat"].clone(),
+                )
+            } else {
+                (0, 0.0, false, false, lib.settings["repeat"].clone())
+            };
+        let q = queue.update(&json!({
+            "op": "restore",
+            "items": (0..lib.songs.len()).collect::<Vec<_>>(),
+            "id": id,
+            "seed": seed,
+            "repeat": restored_repeat,
+            "shuffled": restored_shuffled,
+        }));
+        let lines = if has_session {
+            lib.songs.get(id).map(Song::lyrics).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut shell = Shell::new(ctx, &lib, &mut opts);
         shell.font_rx = font_rx;
         let initial = if shell.ready { Home } else { Welcome };
@@ -310,8 +426,9 @@ impl App {
             allow_session: false,
             q,
             id,
+            has_session,
             player: player_slot,
-            position: 0.,
+            position,
             route: String::new(),
             codec: String::new(),
             lines,
@@ -412,8 +529,8 @@ impl App {
                 }
                 "update-modal" | "update-pulse" => {
                     let info = crate::updater::ReleaseInfo {
-                        tag: "v1.1.0".into(),
-                        notes: "Modern architectural SVG cassette deck, album-adaptive widgets, and faster gapless DSP handoff.".into(),
+                        tag: "v1.5.2".into(),
+                        notes: "What's New in Walkman v1.5.2\n\nAudio & Playback\n• Fixed Symphonia MP3 invalid main_data offset stream recovery with bit-reservoir seek preroll.\n• Saved last played track and exact playback position across restarts while keeping first launch cleanly idle.\n• Zero-pause Bluetooth, 3.5 mm, and USB DAC output hot-swap recovery.\n\nSony Headphones & Controls\n• Fixed Sony MDR Table 1/2 battery packet isolation across WH-1000XM5/XM6, WF-1000XM5, LinkBuds, and ULT WEAR.\n• Added TPS-L2 volume rocker control suite and Sony headphone HOT LINE ambient toggle.\n\nLibrary & Desktop Polish\n• Upgraded Sort & Filter modal across Songs, Albums, Artists, Favorites, and Hi-Res.\n• Deep multi-section Song Information metadata viewer with zero truncation.\n• PC Quit confirmation modal with reverse Walkman Sound Pulse exit and Hold Esc quick exit.".into(),
                         asset_name: if cfg!(target_os = "android") {
                             "Walkman-Android-arm64.apk".into()
                         } else {
@@ -434,6 +551,20 @@ impl App {
                     };
                     app.shell.update_modal = true;
                     app.shell.modal_t = 1.0;
+                }
+                "sort-modal" => {
+                    app.shell.sort_modal = Some(Library);
+                    app.shell.audio_filter = AudioFilter::HiRes;
+                    app.shell.modal_t = 1.0;
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                "quit-modal" => {
+                    app.shell.quit_modal = true;
+                    app.shell.modal_t = 1.0;
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                "quit-outro" => {
+                    app.shell.quit_outro = Some(0.46);
                 }
                 "tape" | "wide-tape" => {
                     app.position = 82.0;
@@ -475,6 +606,10 @@ impl App {
                         Some(crate::xm::OptimizerStatus::InProgressBarometric);
                     app.shell.modal_t = 1.0;
                 }
+                "details" => {
+                    app.route = "Shared PCM · 48000 Hz · DSD64 Remastering · Kaiser FIR".into();
+                    app.codec = "LDAC".into();
+                }
                 _ => {}
             }
             app.page = match target.as_str() {
@@ -486,9 +621,9 @@ impl App {
                 "sound" => Sound,
                 "queue" => Queue,
                 "tape" | "tape-open" | "wide-tape" => Tape,
-                "home" | "wide-home" | "tablet" | "update-modal" | "update-pulse" => Home,
+                "home" | "wide-home" | "tablet" | "update-modal" | "update-pulse" | "quit-modal" | "quit-outro" => Home,
                 "welcome" | "wide-welcome" | "wide-startup" => Welcome,
-                "wide-library" | "library" | "song-menu" => Library,
+                "wide-library" | "library" | "song-menu" | "sort-modal" => Library,
                 "wide-lyrics" => Lyrics,
                 "control" | "xm-demo" | "nc-opt" => Sound,
                 "genres" => Genres,
@@ -541,6 +676,7 @@ impl App {
                         && original.iter().all(|&i| i < app.lib.songs.len())
                     {
                         app.id = cur_id;
+                        app.has_session = true;
                         app.lines = app.lib.songs[cur_id].lyrics();
                         app.q = app.queue.update(&json!({
                             "op": "restore",
@@ -551,17 +687,31 @@ impl App {
                             "repeat": repeat,
                             "shuffled": shuffled
                         }));
+                        let was_in_tape = android_audio_host()
+                            .tape_active
+                            .load(std::sync::atomic::Ordering::Relaxed);
                         if let Some((playing_now, sec, route)) = live_player_info {
                             app.position = sec;
                             app.route = route;
                             app.shell.intro = None;
-                            if playing_now {
+                            if was_in_tape {
+                                app.page = Tape;
+                                app.from_page = Now;
+                            } else if playing_now {
                                 app.page = Now;
                                 app.from_page = Home;
                             }
                         } else {
                             app.position = saved_pos;
                             app.shell.intro = None;
+                            if was_in_tape {
+                                app.page = Tape;
+                                app.from_page = Now;
+                            }
+                        }
+                        if app.page == Tape && app.shell.tape_vol_keys {
+                            crate::android_bt::set_tape_volume_transport(true);
+                            app.shell.tape_vol_capture_synced = true;
                         }
                     } else {
                         app.sync_bg_deck();
@@ -604,7 +754,27 @@ impl App {
         if std::env::var_os("WM_PREVIEW").is_some() {
             return;
         }
-        self.lib.settings = json!({"id":self.id,"eq":self.opts.equalize,"strict":self.opts.strict || self.allow_session,"bands":self.opts.bands,"repeat":self.q["repeat"]});
+        // Always capture the live hardware playback position before writing settings.json.
+        if let Ok(guard) = self.player.lock() {
+            if let Some(p) = guard.as_ref() {
+                if let Ok(m) = p.meter.lock() {
+                    if !m.ended && m.error.is_none() && m.seconds.is_finite() {
+                        self.position = m.seconds;
+                    }
+                }
+            }
+        }
+        let shuffled = self.q["shuffled"] == true;
+        let repeat = self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8;
+        self.lib.settings = json!({"id":self.id,"eq":self.opts.equalize,"strict":self.opts.strict || self.allow_session,"bands":self.opts.bands,"repeat":repeat});
+        self.lib.settings["last_played"] = encode_last_played(
+            self.has_session,
+            &self.lib.songs,
+            self.id,
+            self.position,
+            shuffled,
+            repeat,
+        );
         self.lib.settings["lists"] = json!(self.shell.lists);
         self.lib.settings["crossfade"] = self.shell.fade_secs.into();
         self.lib.settings["setup"] = self.shell.ready.into();
@@ -666,6 +836,9 @@ impl App {
     fn empty_song() -> &'static Song {
         static EMPTY: std::sync::OnceLock<Song> = std::sync::OnceLock::new();
         EMPTY.get_or_init(Song::placeholder)
+    }
+    fn idle_session(&self) -> bool {
+        !self.has_session && !self.is_playing() && std::env::var_os("WM_PREVIEW").is_none()
     }
     fn song(&self) -> &Song {
         match self.lib.songs.get(self.id) {
@@ -804,6 +977,16 @@ impl App {
     }
     fn sync_bg_deck(&self) {
         if let Ok(mut deck) = self.shell.bg_deck.lock() {
+            if self.idle_session() {
+                deck.order.clear();
+                deck.original.clear();
+                deck.tracks.clear();
+                deck.saved_position = 0.0;
+                deck.live_id = None;
+                deck.live_index = None;
+                deck.queue_dirty = false;
+                return;
+            }
             let order: Vec<usize> = self.q["order"]
                 .as_array()
                 .into_iter()
@@ -1277,7 +1460,7 @@ impl App {
     }
 
     fn sync_os_media(&mut self, force: bool) {
-        if std::env::var_os("WM_PREVIEW").is_some() {
+        if std::env::var_os("WM_PREVIEW").is_some() || self.idle_session() {
             return;
         }
         let playing = self.is_playing();
@@ -1314,6 +1497,10 @@ impl App {
             self.notice("Exclusive mode requires unity volume and no IEM limit");
             return;
         }
+        self.has_session = true;
+        if self.lines.is_empty() {
+            self.lines = self.song().lyrics();
+        }
         self.sync_bg_deck();
         let mut play_opts = self.opts.clone();
         play_opts.iem_limited = self.shell.ceiling < 120;
@@ -1341,6 +1528,9 @@ impl App {
         );
         self.set_player(p);
         self.route.clear();
+        self.shell.last_autosave_at = self.time;
+        self.shell.last_autosave_pos = self.position;
+        self.save();
         self.sync_os_media(true);
     }
     fn toggle(&mut self) {
@@ -1368,9 +1558,11 @@ impl App {
                     d.saved_position = self.position;
                 }
             }
+            self.save();
             self.sync_os_media(true);
         } else if self.has_player() {
             // Instant (< 5 ms) resume directly from exact paused sample!
+            self.has_session = true;
             if let Ok(g) = self.player.lock() {
                 if let Some(p) = g.as_ref() {
                     p.set_paused(false);
@@ -1378,6 +1570,10 @@ impl App {
             }
             self.sync_os_media(true);
         } else {
+            if !self.has_session {
+                self.id = self.id.min(self.lib.songs.len() - 1);
+                self.position = 0.0;
+            }
             self.start();
         }
     }
@@ -1385,12 +1581,14 @@ impl App {
         if self.lib.songs.is_empty() {
             return;
         }
+        self.has_session = true;
         self.position = seconds.clamp(0., self.song().duration());
         if self.is_playing() {
             self.start();
         } else {
             self.stop_player();
             self.sync_bg_deck();
+            self.save();
             self.sync_os_media(true);
         }
         self.manual_until = 0.;
@@ -1399,6 +1597,7 @@ impl App {
         if self.lib.songs.is_empty() {
             return;
         }
+        self.has_session = true;
         self.shell.tail = None;
         self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
         self.q = self.queue.update(&msg);
@@ -1420,6 +1619,7 @@ impl App {
             self.start();
         } else {
             self.sync_bg_deck();
+            self.save();
             self.sync_os_media(true);
         }
     }
@@ -1566,6 +1766,7 @@ impl App {
             }
             if let Some(new_id) = new_id_opt {
                 if new_id < self.lib.songs.len() && new_id != self.id {
+                    self.has_session = true;
                     self.prev = self.id;
                     self.id = new_id;
                     if !dirty {
@@ -1580,6 +1781,7 @@ impl App {
                     self.manual_until = 0.;
                 }
             }
+            self.save();
             self.sync_os_media(false);
         }
         let mut ended = false;
@@ -1619,6 +1821,17 @@ impl App {
         if ended {
             self.step("end");
             return;
+        }
+        // Periodic background autosave (every 15s when playback has moved >= 5s)
+        // so unexpected Android/OS process termination still preserves exact progress.
+        if self.has_session
+            && self.is_playing()
+            && self.time - self.shell.last_autosave_at >= 15.0
+            && (self.position - self.shell.last_autosave_pos).abs() >= 5.0
+        {
+            self.shell.last_autosave_at = self.time;
+            self.shell.last_autosave_pos = self.position;
+            self.save();
         }
         if let Some((old, duration)) = &self.shell.tail {
             if self.position >= *duration || old.meter.lock().unwrap().ended {
@@ -1699,12 +1912,18 @@ impl App {
         (id < self.lib.songs.len()).then_some(id)
     }
     fn now(&mut self, c: &Canvas) {
+        let idle = self.idle_session();
         let (cover, base) = Self::cover_layout(c.h);
         let top = base + ((c.h - cover - 86.) * 0.5 - base) * ease(self.shell.idle);
         let meta = top + cover;
         let t = ((self.time - self.change) / 0.56).clamp(0., 1.) as f32;
         let slide = 1. - ease(t);
-        let (tex, colors) = self.lib.cover(c.p.ctx(), &self.song().cover.clone());
+        let cover_path = if idle {
+            PathBuf::new()
+        } else {
+            self.song().cover.clone()
+        };
+        let (tex, colors) = self.lib.cover(c.p.ctx(), &cover_path);
         let stride = cover * 0.96 + 18.;
 
         // Interactive horizontal swipe directly on the album cover with buttery continuous spring handoff.
@@ -1718,7 +1937,7 @@ impl App {
             )
         });
         let over_cover = c.inside(0., top - 12., 360., cover + 24.);
-        if !self.lib.songs.is_empty() && self.seek.is_none() && !self.moving_cover() && !self.has_modal() {
+        if !idle && !self.lib.songs.is_empty() && self.seek.is_none() && !self.moving_cover() && !self.has_modal() {
             if p_pressed && over_cover {
                 self.shell.album_drag_start = Some(c.pointer);
                 self.shell.album_swipe_lock = false;
@@ -1870,23 +2089,45 @@ impl App {
             art_c.art(&tex, pos, top + cover / 2., draw_sz, 10.);
             cover_focus.rim(&art_c, pos, top + cover / 2., draw_sz, 10.);
         }
-        if !self.shell.album_swipe_lock
+        if !idle
+            && !self.shell.album_swipe_lock
             && drag_x.abs() < 6.
             && (cover_clicked || c.hit(180. - cover / 2., top, cover, cover))
         {
             self.goto(Lyrics);
         }
         let mut a = c.shift(0., slide * 21.);
+        if idle {
+            a.face = FontFamily::Name("SST Bold".into());
+            a.label(53., meta + 26., 254., 22., WHITE, "Nothing playing", true);
+            a.face = FontFamily::Name("SST Medium".into());
+            a.label(
+                21.,
+                meta + 53.,
+                318.,
+                14.5,
+                DIM,
+                if self.lib.songs.is_empty() {
+                    "Choose a music folder to start"
+                } else {
+                    "Choose a song to start"
+                },
+                true,
+            );
+            return;
+        }
         let song = self.song();
         let star = song.favorite;
         let ticks = self.time - self.change - 2.;
-        let title_feel = c.feel(Id::new(("now-title", c.start.x as i32)), 41., meta + 7., 266., 34., GOLD);
+        // Symmetric [53..307] around canvas center x=180 (matching the 53 pt right star gutter)
+        // so short titles dead-center directly above Artist and Album.
+        let title_feel = c.feel(Id::new(("now-title", c.start.x as i32)), 53., meta + 7., 254., 34., GOLD);
         let album_feel = c.feel(Id::new(("now-album", c.start.x as i32)), 25., meta + 65., 310., 22., GOLD);
         a.face = FontFamily::Name("SST Bold".into());
         a.glow_marquee(
-            41.,
+            53.,
             meta + 26.,
-            266.,
+            254.,
             22.,
             mix(WHITE, GOLD, title_feel.glow * 0.55),
             GOLD,
@@ -2056,21 +2297,34 @@ impl App {
         }
     }
     fn transport(&mut self, c: &Canvas, playing: bool) {
+        let idle = self.idle_session();
         let h = c.h;
         let y = h - 49.;
         let bar = h - 108.;
-        let duration = self.song().duration();
+        let duration = if idle { 0.0 } else { self.song().duration() };
         let seek_feel = c.feel(Id::new(("seek-bar", c.start.x as i32)), 10., bar - 11., 340., 24., GOLD);
-        if c.held && (self.seek.is_some() || c.inside(10., bar - 11., 340., 24.)) {
+        if !idle && c.held && (self.seek.is_some() || c.inside(10., bar - 11., 340., 24.)) {
             self.seek = Some(((c.pointer.x - 21.) / 318.).clamp(0., 1.) as f64 * duration);
         } else if let Some(t) = self.seek.take() {
-            self.jump(t);
+            if !idle {
+                self.jump(t);
+            }
         }
-        let current = self.seek.unwrap_or(self.position);
-        let amount = (current / duration.max(0.01)).clamp(0., 1.) as f32;
+        let current = if idle { 0.0 } else { self.seek.unwrap_or(self.position) };
+        let amount = if idle {
+            0.0
+        } else {
+            (current / duration.max(0.01)).clamp(0., 1.) as f32
+        };
         c.text(39., bar - 20., 12., WHITE, &clock(current));
         c.text(320., bar - 20., 12., WHITE, &clock(duration));
         let q_feel = c.feel(Id::new(("queue-count", c.start.x as i32)), 132., bar - 32., 96., 20., GOLD);
+        let q_total = self.q["order"].as_array().map_or(0, Vec::len);
+        let q_label = if idle {
+            format!("—/{q_total}")
+        } else {
+            format!("{}/{q_total}", self.q["index"].as_u64().unwrap_or(0) + 1)
+        };
         c.glow_text(
             180.,
             bar - 20.,
@@ -2078,11 +2332,7 @@ impl App {
             mix(rgba(170), GOLD, q_feel.glow * 0.8),
             GOLD,
             q_feel.glow,
-            &format!(
-                "{}/{}",
-                self.q["index"].as_u64().unwrap_or(0) + 1,
-                self.q["order"].as_array().map_or(0, Vec::len)
-            ),
+            &q_label,
         );
         if q_feel.clicked {
             self.goto(Queue);
@@ -2227,11 +2477,31 @@ impl App {
         if self.shell.wide {
             return;
         }
+        let idle = self.idle_session();
         let y = c.h - 34.;
         let c = &self.entrance(c, 180., y);
         let bar_feel = c.lens(180., y - 1., 344., 29., false);
-        let tex = self.lib.cover(c.p.ctx(), &self.song().cover.clone()).0;
+        let cover_path = if idle {
+            PathBuf::new()
+        } else {
+            self.song().cover.clone()
+        };
+        let tex = self.lib.cover(c.p.ctx(), &cover_path).0;
         c.art(&tex, 40., y - 1., 42., 6.);
+        let title_str = if idle {
+            "Nothing playing"
+        } else {
+            self.song().text("title")
+        };
+        let sub_str = if idle {
+            if self.lib.songs.is_empty() {
+                "Choose a music folder"
+            } else {
+                "Choose a song to start"
+            }
+        } else {
+            self.song().text("artist")
+        };
         c.weight("SST Bold").glow_label(
             73.,
             y - 10.,
@@ -2240,7 +2510,7 @@ impl App {
             mix(WHITE, GOLD, bar_feel.glow * 0.55),
             GOLD,
             bar_feel.glow,
-            self.song().text("title"),
+            title_str,
             false,
         );
         c.weight("SST Medium").glow_label(
@@ -2251,7 +2521,7 @@ impl App {
             mix(DIM, mix(WHITE, GOLD, 0.4), bar_feel.glow * 0.55),
             GOLD,
             bar_feel.glow * 0.55,
-            self.song().text("artist"),
+            sub_str,
             false,
         );
         let play_feel = c.glass(318., y, 21., true);
@@ -2268,6 +2538,8 @@ impl App {
         } else if c.hit(8., y - 30., 274., 60.) {
             if self.lib.songs.is_empty() {
                 self.choose_folder();
+            } else if idle {
+                self.goto(Library);
             } else {
                 self.goto(Now);
             }
@@ -2457,5 +2729,51 @@ mod polish_tests {
         assert!(d.live_id.is_none());
         // Meanwhile active Track 11 (g_b) cleanly preloads Track 12 when IT reaches EOF
         assert_eq!(d.preload_next_for_gen(g_b).unwrap().id, 12);
+    }
+    #[test]
+    fn last_played_progress_persists_matches_path_and_stays_empty_on_first_launch() {
+        let make_song = |path: &str, dur: f64| Song {
+            path: PathBuf::from(path),
+            info: json!({ "title": path, "artist": "Artist", "album": "Album", "duration": dur, "bits": 24 }),
+            cover: PathBuf::new(),
+            words: None,
+            favorite: false,
+            offset: 0.0,
+            cached_label: "FLAC".into(),
+        };
+        let songs = vec![
+            make_song("/music/a.flac", 210.0),
+            make_song("/music/b.mp3", 185.0),
+            make_song("/music/c.dsf", 300.0),
+        ];
+
+        // 1) Fresh launch (no last_played / null) returns None -> nothing playing!
+        assert!(parse_last_played(&json!({}), &songs).is_none());
+        assert!(parse_last_played(&json!({"last_played": null}), &songs).is_none());
+        assert_eq!(encode_last_played(false, &songs, 1, 42.5, false, 0), Value::Null);
+
+        // 2) Active session encodes exact path, id, position, shuffled, repeat and restores paused
+        let encoded = encode_last_played(true, &songs, 1, 94.376, true, 2);
+        let settings = json!({ "last_played": encoded });
+        let (idx, pos, shuf, rep) = parse_last_played(&settings, &songs).unwrap();
+        assert_eq!(idx, 1);
+        assert!((pos - 94.38).abs() < 0.02);
+        assert!(shuf);
+        assert_eq!(rep, 2);
+
+        // 3) Path-first match survives library reordering (b.mp3 moved from index 1 -> index 2)
+        let reordered = vec![
+            make_song("/music/z.flac", 180.0),
+            make_song("/music/a.flac", 210.0),
+            make_song("/music/b.mp3", 185.0),
+        ];
+        let (idx2, pos2, _, _) = parse_last_played(&settings, &reordered).unwrap();
+        assert_eq!(idx2, 2);
+        assert!((pos2 - 94.38).abs() < 0.02);
+
+        // 4) Position within 0.5s of track end clamps cleanly to 0.0 so reopening starts fresh
+        let near_end = encode_last_played(true, &songs, 1, 184.7, false, 0);
+        let (_, pos_end, _, _) = parse_last_played(&json!({"last_played": near_end}), &songs).unwrap();
+        assert_eq!(pos_end, 0.0);
     }
 }

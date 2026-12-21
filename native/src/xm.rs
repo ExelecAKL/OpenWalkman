@@ -99,6 +99,7 @@ pub struct Headset {
     #[allow(dead_code)]
     address: u64,
     pub battery: String,
+    pub single_battery_only: bool,
     pub dsee: Option<bool>,
     pub quality: Option<bool>,
     pub touch: Option<bool>,
@@ -120,13 +121,33 @@ pub struct Headset {
     pub auto_off_kind: u8,
 }
 
+fn model_is_tws(model: &str) -> bool {
+    let u = model.to_ascii_uppercase();
+    u.starts_with("WF-")
+        || u.starts_with("WF ")
+        || u.contains("LINKBUDS")
+        || u.contains("INZONE BUDS")
+}
+
+fn model_is_single_battery_headset(model: &str) -> bool {
+    let u = model.to_ascii_uppercase();
+    !model_is_tws(model)
+        && (u.starts_with("WH-")
+            || u.starts_with("MDR-")
+            || u.starts_with("WI-")
+            || u.contains("ULT WEAR")
+            || u.starts_with("INZONE"))
+}
+
 impl Headset {
     fn blank(model: String, address: u64) -> Self {
+        let single_battery_only = model_is_single_battery_headset(&model);
         Self {
             model,
             color: 0,
             address,
             battery: String::new(),
+            single_battery_only,
             dsee: None,
             quality: None,
             touch: None,
@@ -491,6 +512,7 @@ impl RfcommStream for crate::android_bt::Link {
 }
 
 const DATA: u8 = 0x0c;
+const DATA_NO2: u8 = 0x0e;
 const ACK: u8 = 1;
 
 fn packet(kind: u8, seq: u8, body: &[u8]) -> Vec<u8> {
@@ -603,15 +625,22 @@ impl<S: Read + Write> PacketLink<S> {
         while Instant::now() < deadline {
             match self.read_packet() {
                 Ok((kind, n, v)) => {
-                    if kind != DATA && kind != 0x0e {
+                    // Always ACK MDR Table 2 (DATA_NO2 = 0x0e) so RFCOMM never stalls,
+                    // but NEVER parse Table 2 payloads as Table 1 commands (e.g. Table 2
+                    // POWER_NTFY_STATUS 0x25/0x01 is CARING_CHARGE, not L/R battery!).
+                    if kind == DATA_NO2 {
+                        let _ = self.send_ack(n);
+                        continue;
+                    }
+                    if kind != DATA {
                         continue;
                     }
                     let _ = self.send_ack(n);
                     if v.starts_with(&[body[0].wrapping_add(1), body[1]]) {
                         return Ok(v);
                     }
-                    // Also harvest any unsolicited NTFY packet arriving mid-query!
-                    h.accept(&v);
+                    // Also harvest any unsolicited Table 1 NTFY packet arriving mid-query!
+                    h.accept_frame(kind, &v);
                 }
                 Err(e) if is_timeout(&e) => continue,
                 Err(e) => return Err(e),
@@ -640,9 +669,16 @@ impl<S: Read + Write> PacketLink<S> {
                         }
                         continue;
                     }
-                    if kind == DATA || kind == 0x0e {
+                    if kind == DATA_NO2 {
                         let _ = self.send_ack(n);
-                        h.accept(&v);
+                        if acked && self.buf.is_empty() {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                    if kind == DATA {
+                        let _ = self.send_ack(n);
+                        h.accept_frame(kind, &v);
                         if acked && self.buf.is_empty() {
                             return Ok(true);
                         }
@@ -700,22 +736,68 @@ fn decode_barometric(b: u8) -> Option<f32> {
 }
 
 impl Headset {
+    /// Parses only MDR Table 1 (`DATA = 0x0c`) frames; ignores MDR Table 2 (`DATA_NO2 = 0x0e`)
+    /// so colliding command IDs (e.g. Table 2 `0x25/0x01` Caring Charge) never corrupt Table 1 state.
+    pub fn accept_frame(&mut self, kind: u8, msg: &[u8]) -> bool {
+        if kind != DATA {
+            return false;
+        }
+        self.accept(msg)
+    }
+
     pub fn accept(&mut self, msg: &[u8]) -> bool {
         match *msg {
             [0x05, 3, _series, color] => {
                 self.color = color;
                 true
             }
-            [0x23 | 0x25, 0, p, ..] if p <= 100 => {
-                self.battery = format!("{p}%");
-                true
+            // Table 1 Single Battery: legacy BATTERY (0x00, 4B) & BATTERY_WITH_THRESHOLD (0x08, 5B)
+            [0x23 | 0x25, 0x00, p, chg] | [0x23 | 0x25, 0x08, p, chg, _]
+                if p <= 100 && chg <= 3 =>
+            {
+                if (1..=100).contains(&p) || (p == 0 && chg == 1) {
+                    self.battery = format!("{p}%");
+                    true
+                } else {
+                    false
+                }
             }
-            [0x23 | 0x25, 1, l, _, r, ..] if l <= 100 && r <= 100 => {
-                self.battery = format!("L {l}%    R {r}%");
-                true
+            // Table 1 TWS Left/Right Battery: legacy (0x01, 6B) & WITH_THRESHOLD (0x09, 8B)
+            [0x23 | 0x25, 0x01, l, l_chg, r, r_chg]
+            | [0x23 | 0x25, 0x09, l, l_chg, r, r_chg, _, _]
+                if !self.single_battery_only
+                    && l <= 100
+                    && r <= 100
+                    && l_chg <= 3
+                    && r_chg <= 3 =>
+            {
+                let l_ok = (1..=100).contains(&l) || (l == 0 && l_chg == 1);
+                let r_ok = (1..=100).contains(&r) || (r == 0 && r_chg == 1);
+                match (l_ok, r_ok) {
+                    (true, true) => {
+                        self.battery = format!("L {l}%    R {r}%");
+                        true
+                    }
+                    (true, false) => {
+                        self.battery = format!("L {l}%");
+                        true
+                    }
+                    (false, true) => {
+                        self.battery = format!("R {r}%");
+                        true
+                    }
+                    (false, false) => false,
+                }
             }
-            [0x23 | 0x25, 2, v, ..] if v <= 100 => {
-                self.cradle = Some(v);
+            // Table 1 TWS Cradle/Case Battery: legacy (0x02, 4B) & WITH_THRESHOLD (0x0a, 5B)
+            [0x23 | 0x25, 0x02, v, chg] | [0x23 | 0x25, 0x0a, v, chg, _]
+                if !self.single_battery_only && v <= 100 && chg <= 3 =>
+            {
+                if (1..=100).contains(&v) || (v == 0 && chg == 1) {
+                    self.cradle = Some(v);
+                } else {
+                    self.cradle = None;
+                }
                 true
             }
             [0x13 | 0x15, 2, v] => {
@@ -927,6 +1009,23 @@ impl Headset {
     }
 }
 
+/// Returns `Some(true)` if the support-function table declares single-battery over-ear/neckband
+/// reporting (`0x20` / `0x28`), `Some(false)` if it declares TWS L/R reporting (`0x21` / `0x29`).
+fn support_single_battery(resp: &[u8]) -> Option<bool> {
+    if resp.len() < 4 || resp[0] != 0x07 || resp[1] != 0x00 {
+        return None;
+    }
+    let count = resp[2] as usize;
+    let funcs = &resp[3..resp.len().min(3 + count)];
+    if funcs.contains(&0x29) || funcs.contains(&0x21) {
+        Some(false)
+    } else if funcs.contains(&0x28) || funcs.contains(&0x20) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Builds the exact query plan from a `CONNECT_RET_SUPPORT_FUNCTION` (`[0x07, 0x00, n, funcs...]`)
 /// bitmap so we NEVER waste timeout waiting on unsupported features on any Sony headset!
 fn queries_from_support_functions(resp: &[u8], is_tws: bool) -> Option<Vec<[u8; 2]>> {
@@ -938,12 +1037,29 @@ fn queries_from_support_functions(resp: &[u8], is_tws: bool) -> Option<Vec<[u8; 
     let has = |code: u8| funcs.contains(&code);
 
     let mut q = vec![[0x04, 0x03]]; // Model color
-    if has(0x21) || is_tws {
+    // Table 1 Battery capability: prefer *_WITH_THRESHOLD (0x28/0x29/0x2a -> 0x08/0x09/0x0a)
+    // used by WH-1000XM5/XM6, WF-1000XM5, LinkBuds, ULT WEAR; fall back to legacy (0x20/0x21/0x22).
+    if has(0x29) {
+        q.push([0x22, 0x09]);
+    } else if has(0x21) {
         q.push([0x22, 0x01]);
+    } else if has(0x28) {
+        q.push([0x22, 0x08]);
     } else if has(0x20) {
         q.push([0x22, 0x00]);
+    } else if is_tws {
+        q.push([0x22, 0x09]);
+        q.push([0x22, 0x01]);
+    } else {
+        q.push([0x22, 0x08]);
+        q.push([0x22, 0x00]);
     }
-    if has(0x22) || is_tws {
+    if has(0x2a) {
+        q.push([0x22, 0x0a]);
+    } else if has(0x22) {
+        q.push([0x22, 0x02]);
+    } else if is_tws {
+        q.push([0x22, 0x0a]);
         q.push([0x22, 0x02]);
     }
     if has(0x12) {
@@ -1013,15 +1129,32 @@ fn queries_from_support_functions(resp: &[u8], is_tws: bool) -> Option<Vec<[u8; 
 
 fn sync_initial<S: RfcommStream>(link: &mut PacketLink<S>, h: &mut Headset) -> io::Result<()> {
     link.stream.set_timeout(Duration::from_millis(380));
-    let is_tws = h.model.to_ascii_uppercase().starts_with("WF")
-        || h.model.to_ascii_uppercase().contains("LINKBUDS");
+    let is_tws = model_is_tws(&h.model);
 
     // Step 1: Fast capability discovery (1 single 15ms packet on all MDR v2 Sony headsets!)
     if let Ok(support_resp) = link.exchange_query(&[0x06, 0x00], h, Duration::from_millis(420)) {
+        if let Some(single) = support_single_battery(&support_resp) {
+            h.single_battery_only = single;
+        }
         if let Some(queries) = queries_from_support_functions(&support_resp, is_tws) {
             for q in queries {
                 if let Ok(v) = link.exchange_query(&q, h, Duration::from_millis(450)) {
                     h.accept(&v);
+                }
+            }
+            // Fallback battery probe if the advertised battery command timed out or used the alternate variant
+            if h.battery.is_empty() {
+                let probes: &[[u8; 2]] = if h.single_battery_only {
+                    &[[0x22, 0x08], [0x22, 0x00]]
+                } else {
+                    &[[0x22, 0x09], [0x22, 0x01]]
+                };
+                for q in probes {
+                    if let Ok(v) = link.exchange_query(q, h, Duration::from_millis(300)) {
+                        if h.accept(&v) && !h.battery.is_empty() {
+                            break;
+                        }
+                    }
                 }
             }
             // Fallback probe for 0x66/0x17 if support table used a newer NC variant byte
@@ -1039,10 +1172,8 @@ fn sync_initial<S: RfcommStream>(link: &mut PacketLink<S>, h: &mut Headset) -> i
     }
 
     // Step 2: MDR v1 / fallback fast probe list (e.g., WH-1000XM3 / WH-1000XM2 / WI-1000X)
-    let battery = if is_tws { 1 } else { 0 };
     let mut base = vec![
         [0x04, 0x03],
-        [0x22, battery],
         [0x12, 0x02],
         [0x12, 0x03],
         [0xe6, 0x01],
@@ -1053,12 +1184,30 @@ fn sync_initial<S: RfcommStream>(link: &mut PacketLink<S>, h: &mut Headset) -> i
         [0xd6, 0xd2],
         [0x26, 0x05],
     ];
-    if is_tws {
-        base.push([0x22, 0x02]);
-    }
-    for q in base {
+    for q in base.drain(..) {
         if let Ok(v) = link.exchange_query(&q, h, Duration::from_millis(320)) {
             h.accept(&v);
+        }
+    }
+    let bat_probes: &[[u8; 2]] = if is_tws {
+        &[[0x22, 0x09], [0x22, 0x01]]
+    } else {
+        &[[0x22, 0x08], [0x22, 0x00]]
+    };
+    for q in bat_probes {
+        if let Ok(v) = link.exchange_query(q, h, Duration::from_millis(320)) {
+            if h.accept(&v) && !h.battery.is_empty() {
+                break;
+            }
+        }
+    }
+    if is_tws {
+        for q in [[0x22, 0x0a], [0x22, 0x02]] {
+            if let Ok(v) = link.exchange_query(&q, h, Duration::from_millis(320)) {
+                if h.accept(&v) && h.cradle.is_some() {
+                    break;
+                }
+            }
         }
     }
     // Probe NC/ASM (v2 0x17, 0x19, then v1 0x02 — short-circuit on first hit)
@@ -1359,10 +1508,15 @@ fn run_session_worker(
             //    battery %, codec, Speak-to-Chat, Multipoint, Touch, NC Optimizer phases!)
             match link.read_packet() {
                 Ok((kind, n, payload)) => {
-                    if kind == DATA || kind == 0x0e {
+                    if kind == DATA_NO2 {
+                        // ACK Table 2 packets to keep RFCOMM healthy, but isolate from Table 1 state.
+                        let _ = link.send_ack(n);
+                        continue;
+                    }
+                    if kind == DATA {
                         let _ = link.send_ack(n);
                         let cmd_byte = payload.first().copied().unwrap_or(0);
-                        let changed = h.accept(&payload);
+                        let changed = h.accept_frame(kind, &payload);
 
                         if opt_active {
                             if matches!(cmd_byte, 0x83 | 0x85) {
@@ -1443,6 +1597,7 @@ pub fn demo() -> Headset {
         address: 0,
         color: 0,
         battery: "82%".into(),
+        single_battery_only: true,
         dsee: Some(true),
         quality: Some(true),
         noise: Some(Noise::Cancel),
@@ -1512,8 +1667,12 @@ mod tests {
         assert_eq!(h.touch, Some(false));
         assert!(h.accept(&[0xd9, 0xd2, 0, 0]));
         assert_eq!(h.multipoint, Some(true));
-        assert!(h.accept(&[0x25, 1, 77, 0, 81, 0]));
-        assert_eq!(h.battery, "L 77%    R 81%");
+        // Over-ear WH-1000XM5 reports single battery via BATTERY_WITH_THRESHOLD (0x08)
+        assert!(h.accept(&[0x25, 0x08, 84, 0, 20]));
+        assert_eq!(h.battery, "84%");
+        // Over-ear WH-1000XM5 must reject L/R payloads and never render "L 0% R 64%"
+        assert!(!h.accept(&[0x25, 0x01, 0, 0, 64, 0]));
+        assert_eq!(h.battery, "84%");
         // Live NTFY physical NC/AMB button push (0x69) preserves ambient level 16 & voice 1
         assert!(h.accept(&[0x69, 0x17, 1, 1, 1, 1, 16]));
         assert_eq!(h.noise, Some(Noise::Ambient));
@@ -1604,5 +1763,65 @@ mod tests {
         assert!(!q.contains(&[0xd6, 0xd2])); // Not supported -> zero wasted timeout!
         assert!(q.contains(&[0x82, 0x00]));
         assert!(q.contains(&[0x86, 0x00]));
+    }
+
+    #[test]
+    fn table2_isolation_and_universal_battery_decoding() {
+        // 1) WH-1000XM5 (over-ear single battery with threshold 0x28 -> [0x22, 0x08]):
+        let xm5_support = [0x07, 0x00, 3, 0x28, 0x12, 0x6b];
+        assert_eq!(support_single_battery(&xm5_support), Some(true));
+        let xm5_q = queries_from_support_functions(&xm5_support, false).unwrap();
+        assert!(xm5_q.contains(&[0x22, 0x08]));
+        assert!(!xm5_q.contains(&[0x22, 0x01]));
+        assert!(!xm5_q.contains(&[0x22, 0x09]));
+
+        let mut xm5 = Headset::blank("WH-1000XM5".into(), 0);
+        // Exact real-world bug: Table 2 (0x0e) CARING_CHARGE_WITH_THRESHOLD [0x25, 0x01, 0x00, 0x00, 0x40, 0x00]
+        // MUST be ignored and NEVER produce "L 0%    R 64%"!
+        assert!(!xm5.accept_frame(DATA_NO2, &[0x25, 0x01, 0x00, 0x00, 0x40, 0x00]));
+        assert!(xm5.battery.is_empty());
+        // Valid Table 1 BATTERY_WITH_THRESHOLD (5 bytes)
+        assert!(xm5.accept_frame(DATA, &[0x23, 0x08, 72, 0, 20]));
+        assert_eq!(xm5.battery, "72%");
+        // Valid Table 1 legacy BATTERY (4 bytes)
+        assert!(xm5.accept_frame(DATA, &[0x25, 0x00, 68, 1]));
+        assert_eq!(xm5.battery, "68%");
+        // Malformed charging status byte (> 3) or L/R on headset rejected
+        assert!(!xm5.accept_frame(DATA, &[0x25, 0x00, 50, 9]));
+        assert!(!xm5.accept_frame(DATA, &[0x25, 0x09, 77, 0, 81, 0, 20, 20]));
+        assert!(!xm5.accept_frame(DATA, &[0x25, 0x0a, 95, 0, 20]));
+        assert_eq!(xm5.battery, "68%");
+        assert_eq!(xm5.cradle, None);
+
+        // 2) WF-1000XM5 (TWS L/R + cradle with threshold 0x29/0x2a -> [0x22, 0x09], [0x22, 0x0a]):
+        let wf_support = [0x07, 0x00, 3, 0x29, 0x2a, 0x6b];
+        assert_eq!(support_single_battery(&wf_support), Some(false));
+        let wf_q = queries_from_support_functions(&wf_support, true).unwrap();
+        assert!(wf_q.contains(&[0x22, 0x09]));
+        assert!(wf_q.contains(&[0x22, 0x0a]));
+
+        let mut wf = Headset::blank("WF-1000XM5".into(), 0);
+        assert!(!wf.single_battery_only);
+        // Table 2 frame ignored even on TWS!
+        assert!(!wf.accept_frame(DATA_NO2, &[0x25, 0x01, 0x00, 0x00, 0x40, 0x00]));
+        assert!(wf.battery.is_empty());
+        // Both buds connected
+        assert!(wf.accept_frame(DATA, &[0x23, 0x09, 88, 0, 91, 0, 20, 20]));
+        assert_eq!(wf.battery, "L 88%    R 91%");
+        // Cradle with threshold
+        assert!(wf.accept_frame(DATA, &[0x23, 0x0a, 65, 1, 20]));
+        assert_eq!(wf.cradle, Some(65));
+        // Single-earbud-in-case: Left bud absent (level=0, not charging=0), Right bud active (91%)
+        assert!(wf.accept_frame(DATA, &[0x25, 0x09, 0, 0, 91, 0, 20, 20]));
+        assert_eq!(wf.battery, "R 91%");
+        // Single-earbud-in-case: Right bud absent, Left bud active (82%)
+        assert!(wf.accept_frame(DATA, &[0x25, 0x01, 82, 0, 0, 0]));
+        assert_eq!(wf.battery, "L 82%");
+        // Charging at 0% is still valid on TWS
+        assert!(wf.accept_frame(DATA, &[0x25, 0x09, 0, 1, 45, 0, 20, 20]));
+        assert_eq!(wf.battery, "L 0%    R 45%");
+        // Both buds reporting 0% not charging must NOT blank out a valid reading
+        assert!(!wf.accept_frame(DATA, &[0x25, 0x09, 0, 0, 0, 0, 20, 20]));
+        assert_eq!(wf.battery, "L 0%    R 45%");
     }
 }

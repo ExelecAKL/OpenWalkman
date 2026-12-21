@@ -5,11 +5,9 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -104,7 +102,6 @@ public class WmMediaService extends Service {
     private boolean posted;
     private boolean haveFocus;
     private boolean resumeOnGain;
-    private boolean noisyRegistered;
     private State displayed;
     private Bitmap displayedCover;
 
@@ -305,16 +302,6 @@ public class WmMediaService extends Service {
         notify(ctx, notice);
     }
 
-    private final BroadcastReceiver noisy = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) {
-            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                resumeOnGain = false;
-                if (latest != null && latest.playing) WmActivity.enqueueMediaCommand("pause");
-                else releaseFocus();
-            }
-        }
-    };
-
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
         if (instance != this) return;
         if (change == AudioManager.AUDIOFOCUS_GAIN) {
@@ -324,8 +311,10 @@ public class WmMediaService extends Service {
                 WmActivity.enqueueMediaCommand("play");
             }
         } else if (change == AudioManager.AUDIOFOCUS_LOSS
-                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            // Ignore AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK and output route changes
+            // (Bluetooth connect/disconnect, 3.5mm plug/unplug, USB DAC switch)
+            // so playback continues seamlessly without unwanted pauses.
             if (!haveFocus && !resumeOnGain) return;
             boolean active = latest != null && latest.playing;
             resumeOnGain = change != AudioManager.AUDIOFOCUS_LOSS && (active || resumeOnGain);
@@ -378,10 +367,6 @@ public class WmMediaService extends Service {
                 if (CUSTOM_REPEAT.equals(action)) send("repeat");
             }
         }, MAIN);
-        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(noisy, filter);
-        noisyRegistered = true;
         instance = this;
     }
 
@@ -578,7 +563,6 @@ public class WmMediaService extends Service {
         startPending = false;
         releaseFocus();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        if (noisyRegistered) unregisterReceiver(noisy);
         if (session != null) {
             session.setActive(false);
             session.release();
