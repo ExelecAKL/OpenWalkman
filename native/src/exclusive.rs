@@ -12,11 +12,14 @@ use std::{
     time::Duration,
 };
 use windows::{
-    core::GUID,
+    core::{GUID, PCWSTR},
     Win32::{
-        Foundation::PROPERTYKEY,
+        Foundation::{CloseHandle, HANDLE, PROPERTYKEY, WAIT_OBJECT_0},
         Media::Audio::*,
-        System::Com::*,
+        System::{
+            Com::*,
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
     },
 };
 
@@ -122,10 +125,14 @@ impl Output {
     }
 
     fn spawn(rate: u32, bits: u16, channels: u16, device_name: String) -> Result<Self, String> {
-        let pipe = Arc::new(Mutex::new(Pipe::default()));
+        let pipe = Arc::new(Mutex::new(Pipe {
+            data: VecDeque::with_capacity((rate as usize) * (channels as usize) * 4),
+            ..Default::default()
+        }));
         let worker = Arc::clone(&pipe);
         let (tx, rx) = mpsc::channel();
         let thread = thread::spawn(move || unsafe {
+            let _rt_guard = crate::win_rt::promote_realtime_audio_thread();
             let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             if !initialized {
                 let _ = tx.send(Err("Could not initialize Windows COM audio".into()));
@@ -299,15 +306,92 @@ unsafe fn render(
     }
     let (width, f) =
         chosen.ok_or_else(|| windows::core::Error::from_hresult(AUDCLNT_E_UNSUPPORTED_FORMAT))?;
-    let init = client.Initialize(mode, 0, 1_000_000, 0, &f.Format, None);
-    if let Err(e) = init {
-        if e.code() != AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
-            return Err(e);
+
+    // Try event-driven WASAPI Exclusive first so audio wakeups are hardware-interrupt driven
+    // instead of relying on Windows sleep timers (which coalesce when minimized).
+    // Fall back cleanly to pull-mode + 1 ms multimedia timer if the DAC driver declines events.
+    let mut event_handle: Option<HANDLE> = None;
+    let mut event_initialized = false;
+    let mut def_period: i64 = 0;
+    let mut min_period: i64 = 0;
+    let _ = client.GetDevicePeriod(Some(&mut def_period), Some(&mut min_period));
+    if def_period > 0 {
+        let period = def_period.clamp(100_000, 400_000);
+        let ev_init = client.Initialize(
+            mode,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            period,
+            period,
+            &f.Format,
+            None,
+        );
+        let ev_ok = match ev_init {
+            Ok(()) => true,
+            Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+                if let Ok(frames) = client.GetBufferSize() {
+                    let aligned =
+                        ((frames as f64 * 10_000_000.0 / rate as f64) + 0.5) as i64;
+                    if let Ok(fresh) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                        client = fresh;
+                        client
+                            .Initialize(
+                                mode,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                aligned,
+                                aligned,
+                                &f.Format,
+                                None,
+                            )
+                            .is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if ev_ok {
+            if let Ok(ev) = CreateEventW(None, false, false, PCWSTR::null()) {
+                if client.SetEventHandle(ev).is_ok() {
+                    event_handle = Some(ev);
+                    event_initialized = true;
+                } else {
+                    let _ = CloseHandle(ev);
+                }
+            }
         }
-        let aligned = client.GetBufferSize()? as i64 * 10_000_000 / rate as i64;
-        client = device.Activate(CLSCTX_ALL, None)?;
-        client.Initialize(mode, 0, aligned, 0, &f.Format, None)?;
     }
+
+    let _timer_guard = if !event_initialized {
+        client = device.Activate(CLSCTX_ALL, None)?;
+        let init = client.Initialize(mode, 0, 1_000_000, 0, &f.Format, None);
+        if let Err(e) = init {
+            if e.code() != AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                return Err(e);
+            }
+            let aligned = client.GetBufferSize()? as i64 * 10_000_000 / rate as i64;
+            client = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(mode, 0, aligned, 0, &f.Format, None)?;
+        }
+        Some(crate::win_rt::TimerResolutionGuard::request(1))
+    } else {
+        None
+    };
+
+    struct EventDrop(Option<HANDLE>);
+    impl Drop for EventDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+    let _event_drop = EventDrop(event_handle);
+
     let capacity = client.GetBufferSize()?;
     let output: IAudioRenderClient = client.GetService()?;
     let bytes_per_frame = (channels * width / 8) as usize;
@@ -317,13 +401,108 @@ unsafe fn render(
     let mut sent = 0u64;
     let mut running = false;
     loop {
+        if let Some(ev) = event_handle {
+            // Event-driven WASAPI Exclusive: every GetBuffer() call must request exactly `capacity`
+            // frames (Microsoft WASAPI spec), woken directly by hardware DMA interrupts.
+            if running {
+                let wait = WaitForSingleObject(ev, 20);
+                let (want_close, want_pause, want_flush) = {
+                    let mut state = pipe.lock().unwrap();
+                    state.played = sent.saturating_sub(capacity as u64);
+                    let f = state.flush;
+                    state.flush = false;
+                    (state.close, state.paused, f)
+                };
+                if want_close {
+                    break;
+                }
+                if want_flush {
+                    let _ = client.Stop();
+                    running = false;
+                    let _ = client.Reset();
+                    sent = 0;
+                    if let Ok(mut state) = pipe.lock() {
+                        state.played = 0;
+                    }
+                    continue;
+                }
+                if want_pause {
+                    let _ = client.Stop();
+                    running = false;
+                    thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+                if wait != WAIT_OBJECT_0 {
+                    continue;
+                }
+            } else {
+                let (want_close, want_pause, want_flush, ready_bytes) = {
+                    let mut state = pipe.lock().unwrap();
+                    let f = state.flush;
+                    state.flush = false;
+                    (state.close, state.paused, f, state.data.len())
+                };
+                if want_close {
+                    break;
+                }
+                if want_flush {
+                    let _ = client.Reset();
+                    sent = 0;
+                    if let Ok(mut state) = pipe.lock() {
+                        state.played = 0;
+                    }
+                    continue;
+                }
+                if want_pause {
+                    thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+                if ready_bytes < bytes_per_frame {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+            }
+            let cap_frames = capacity as usize;
+            let buffer = output.GetBuffer(capacity)?;
+            let dst = std::slice::from_raw_parts_mut(buffer, cap_frames * bytes_per_frame);
+            {
+                let mut state = pipe.lock().unwrap();
+                let copy_bytes = dst.len().min(state.data.len());
+                let (a, b) = state.data.as_slices();
+                let split = copy_bytes.min(a.len());
+                dst[..split].copy_from_slice(&a[..split]);
+                let rest = copy_bytes - split;
+                if rest > 0 {
+                    dst[split..copy_bytes].copy_from_slice(&b[..rest]);
+                }
+                if copy_bytes < dst.len() {
+                    dst[copy_bytes..].fill(0);
+                }
+                state.data.drain(..copy_bytes);
+            }
+            output.ReleaseBuffer(capacity, 0)?;
+            sent += capacity as u64;
+            if !running {
+                client.Start()?;
+                running = true;
+            }
+            continue;
+        }
+
+        // Pull-mode Exclusive fallback (protected by MMCSS "Pro Audio" + 1 ms multimedia timer).
         let padding = client.GetCurrentPadding()?;
-        let (want_close, want_pause, want_flush) = {
+        let (want_close, want_pause, want_flush, frames_to_write) = {
             let mut state = pipe.lock().unwrap();
             state.played = sent.saturating_sub(padding as u64);
             let f = state.flush;
             state.flush = false;
-            (state.close, state.paused, f)
+            let avail = if state.close || state.paused || f {
+                0
+            } else {
+                (state.data.len() / bytes_per_frame)
+                    .min(capacity.saturating_sub(padding) as usize)
+            };
+            (state.close, state.paused, f, avail)
         };
         if want_close {
             break;
@@ -349,20 +528,26 @@ unsafe fn render(
             thread::sleep(Duration::from_millis(12));
             continue;
         }
-        let mut state = pipe.lock().unwrap();
-        let frames =
-            (state.data.len() / bytes_per_frame).min(capacity.saturating_sub(padding) as usize);
-        if frames > 0 {
-            let buffer = output.GetBuffer(frames as u32)?;
-            let dst = std::slice::from_raw_parts_mut(buffer, frames * bytes_per_frame);
-            let (a, b) = state.data.as_slices();
-            let split = dst.len().min(a.len());
-            dst[..split].copy_from_slice(&a[..split]);
-            let rest = dst.len() - split;
-            dst[split..].copy_from_slice(&b[..rest]);
-            state.data.drain(..dst.len());
-            output.ReleaseBuffer(frames as u32, 0)?;
-            sent += frames as u64;
+        if frames_to_write > 0 {
+            let buffer = output.GetBuffer(frames_to_write as u32)?;
+            let dst = std::slice::from_raw_parts_mut(buffer, frames_to_write * bytes_per_frame);
+            {
+                let mut state = pipe.lock().unwrap();
+                let copy_bytes = dst.len().min(state.data.len());
+                let (a, b) = state.data.as_slices();
+                let split = copy_bytes.min(a.len());
+                dst[..split].copy_from_slice(&a[..split]);
+                let rest = copy_bytes - split;
+                if rest > 0 {
+                    dst[split..copy_bytes].copy_from_slice(&b[..rest]);
+                }
+                if copy_bytes < dst.len() {
+                    dst[copy_bytes..].fill(0);
+                }
+                state.data.drain(..copy_bytes);
+            }
+            output.ReleaseBuffer(frames_to_write as u32, 0)?;
+            sent += frames_to_write as u64;
             if !running {
                 client.Start()?;
                 running = true;
@@ -371,7 +556,6 @@ unsafe fn render(
             client.Start()?;
             running = true;
         }
-        drop(state);
         thread::sleep(Duration::from_millis(4));
     }
     if running {

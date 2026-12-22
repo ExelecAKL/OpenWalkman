@@ -529,8 +529,8 @@ impl App {
                 }
                 "update-modal" | "update-pulse" => {
                     let info = crate::updater::ReleaseInfo {
-                        tag: "v1.5.2b".into(),
-                        notes: "What's New in Walkman v1.5.2b\n\nSony Headphones & Battery\n• Fixed Sony MDR v2 CONNECT_RET_SUPPORT_FUNCTION 2-byte stride parsing (verified against Sony Sound Connect v13.4) so WH-1000XM5/XM6 and other over-ear headsets never misread priority bytes as TWS L/R battery.\n• Added MDR v1 support-table handling (WH-1000XM3/XM2) and strict threshold byte validation across all Sony headphones and earbuds.\n\nDesktop & Modal Polish\n• Fixed Hold Esc exit on Windows (immune to OS key auto-repeat) and removed the Hold Esc toast HUD.\n• Minimal Quit Walkman? dialog (removed logo & subtext) and upgraded all modals to a smooth Gaussian-feathered drop shadow.\n• Added hotfix letter suffix support (e.g. v1.5.2b) to the in-app auto-updater.".into(),
+                        tag: "v1.5.2c".into(),
+                        notes: "What's New in Walkman v1.5.2c\n\nReal-Time Audio Engine (PC & Android)\n• Replaced the mutex/allocating audio queue with a 100% lock-free, zero-allocation SPSC PCM ring buffer with adaptive 0.6 s foreground / 1.5 s background headroom.\n• Fixed upstream cpal WASAPI priority bug on Windows with MMCSS Pro Audio + THREAD_PRIORITY_TIME_CRITICAL, Windows 11 EcoQoS opt-out, 100 ms Shared hardware buffer, event-driven WASAPI Exclusive mode, and off-thread route change monitoring.\n• Added a direct deep-buffer Android AAudio PowerSaving backend (~250 ms active FIFO), ANDROID_PRIORITY_AUDIO decoder priority, and 250 ms Android USB DAC DoP buffering.\n• Eliminated per-packet decode allocations and idled minimized Windows UI rendering so opening tabs or switching apps never chops playback.".into(),
                         asset_name: if cfg!(target_os = "android") {
                             "Walkman-Android-arm64.apk".into()
                         } else {

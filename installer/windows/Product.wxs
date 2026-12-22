@@ -2,7 +2,7 @@
   <Package
       Name="Walkman"
       Manufacturer="OpenWalkman"
-      Version="1.5.2.1"
+      Version="1.5.2.2"
       UpgradeCode="7B2E9E60-4E3A-4C7A-9B14-6E8A90F3B210"
       Scope="perUser"
       Compressed="yes">

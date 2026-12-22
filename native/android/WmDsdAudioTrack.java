@@ -104,7 +104,7 @@ public class WmDsdAudioTrack {
                 .build();
 
             int minBuf = AudioTrack.getMinBufferSize(dopRate, chMask, encoding);
-            int bufBytes = Math.max(minBuf * 4, dopRate * channels * containerBytes / 10);
+            int bufBytes = Math.max(minBuf * 4, dopRate * channels * containerBytes / 4);
 
             AudioTrack track = new AudioTrack.Builder()
                 .setAudioAttributes(attrs)

@@ -1,9 +1,12 @@
 mod analysis;
 #[cfg(target_os = "android")]
+mod android_audio;
+#[cfg(target_os = "android")]
 mod android_bt;
 mod app;
 mod artist_art;
 mod artwork;
+mod audio_ring;
 #[cfg(any(windows, target_os = "linux"))]
 mod disc;
 mod draw;
@@ -15,6 +18,8 @@ mod asio;
 mod exclusive;
 #[cfg(windows)]
 mod win_media;
+#[cfg(windows)]
+mod win_rt;
 #[cfg(windows)]
 mod win_taskbar;
 mod folders;
@@ -55,6 +60,8 @@ fn output_codec() -> Option<String> {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    win_rt::disable_process_eco_qos();
     #[cfg(not(target_os = "ios"))]
     let folder = {
         let dir = directories::ProjectDirs::from("app", "OpenWalkman", "Walkman")

@@ -1255,6 +1255,20 @@ impl eframe::App for App {
                 self.open_quit_modal();
             }
         }
+        // Desktop minimized fast-path: keep playback tick (auto-advance, SMTC, taskbar thumbnails,
+        // autosave) active while skipping all egui/OpenGL rendering so minimized UI stays ~0% CPU
+        // and expands the audio ring cushion to 1.5 s.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let minimized = std::env::var_os("WM_PREVIEW").is_none()
+                && ctx.input(|i| i.viewport().minimized == Some(true));
+            crate::playback::set_app_backgrounded(minimized);
+            if minimized && !self.shell.quit_ready && self.shell.quit_outro.is_none() {
+                self.tick();
+                ctx.request_repaint_after(Duration::from_millis(250));
+                return;
+            }
+        }
         self.lib.pump_covers(ctx);
         self.pump_fonts(ctx);
         self.ensure_initial_fullscreen(ctx);

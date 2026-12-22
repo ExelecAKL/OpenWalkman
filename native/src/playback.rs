@@ -1,6 +1,7 @@
+use crate::audio_ring::{PcmRing, RenderKernel};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
-    FromSample, SampleFormat, SampleRate, SizedSample, StreamConfig,
+    BufferSize, FromSample, SampleFormat, SampleRate, SizedSample, StreamConfig,
 };
 use rubato::{FftFixedInOut, Resampler};
 use std::{
@@ -22,6 +23,23 @@ use wm_player::{
 };
 
 pub use crate::dsp::HZ;
+
+static APP_BACKGROUNDED: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether the desktop window is minimized/hidden so the playback engine automatically
+/// expands its lock-free PCM ring cushion from 0.60 s (foreground) to 1.50 s (background/minimized).
+#[allow(dead_code)]
+pub fn set_app_backgrounded(backgrounded: bool) {
+    APP_BACKGROUNDED.store(backgrounded, Ordering::Relaxed);
+}
+
+fn is_app_backgrounded() -> bool {
+    #[cfg(target_os = "android")]
+    if crate::android_bt::ui_is_backgrounded() {
+        return true;
+    }
+    APP_BACKGROUNDED.load(Ordering::Relaxed)
+}
 
 pub struct LiveDsp {
     rev: AtomicU64,
@@ -209,11 +227,18 @@ impl Player {
             meter.clone(),
             dsp.clone(),
         );
-        let job = thread::spawn(move || {
-            if let Err(msg) = run(path, at, bits, opts, &s, &tl, &pf, &m, &d, &cmd_rx) {
-                m.lock().unwrap().error = Some(msg);
-            }
-        });
+        let job = thread::Builder::new()
+            .name("wm-audio-decode".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                crate::win_rt::promote_decoder_thread();
+                #[cfg(target_os = "android")]
+                crate::android_audio::boost_audio_thread();
+                if let Err(msg) = run(path, at, bits, opts, &s, &tl, &pf, &m, &d, &cmd_rx) {
+                    m.lock().unwrap().error = Some(msg);
+                }
+            })
+            .expect("spawn audio decoder thread");
         Self {
             stop,
             is_tail,
@@ -228,6 +253,7 @@ impl Player {
 }
 
 // Time the envelope from delivered samples, independent of UI refresh.
+#[cfg(test)]
 fn fade_in(elapsed: u64, total: u64) -> f32 {
     let t = elapsed.min(total) as f64 / total.max(1) as f64;
     (t * t * (3. - 2. * t)) as f32
@@ -252,14 +278,39 @@ fn fade_starts_silent_and_finishes_at_unity() {
     }
 }
 
+enum SharedBackend {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "android")]
+    Android(crate::android_audio::AndroidAudioStream),
+}
+
+impl SharedBackend {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(s) => s.play().map_err(|e| e.to_string()),
+            #[cfg(target_os = "android")]
+            Self::Android(s) => s.play(),
+        }
+    }
+    fn pause(&self) {
+        match self {
+            Self::Cpal(s) => {
+                let _ = s.pause();
+            }
+            #[cfg(target_os = "android")]
+            Self::Android(s) => s.pause(),
+        }
+    }
+}
+
 struct Shared {
-    _stream: cpal::Stream,
-    queue: Arc<Mutex<VecDeque<Vec<f32>>>>,
+    backend: SharedBackend,
+    ring: Arc<PcmRing>,
     count: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
     rate: u32,
     #[cfg(windows)]
-    device_name: Option<String>,
+    endpoint_epoch: u64,
 }
 
 impl Shared {
@@ -304,13 +355,40 @@ impl Shared {
         opts: &Options,
         paused: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let dev = Self::resolve_device(&opts.device)?;
-        #[cfg(windows)]
-        let opened_name = dev.name().ok();
         let volume = opts
             .volume
             .clone()
             .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU8::new(120)));
+
+        // On Android, prefer our direct deep-buffer AAudio PowerSaving backend (AudioFlinger
+        // deep-buffer media path + expanded active FIFO + lock-free PcmRing) when using default routing.
+        #[cfg(target_os = "android")]
+        if opts.device.is_empty() {
+            if let Ok(stream) = crate::android_audio::AndroidAudioStream::open(
+                rate,
+                strict,
+                volume.clone(),
+                opts.mix.clone(),
+                opts.fade_from.clone(),
+                paused.clone(),
+            ) {
+                let ring = stream.ring.clone();
+                let count = stream.count.clone();
+                let failed = stream.failed.clone();
+                let actual_rate = stream.rate;
+                return Ok(Self {
+                    backend: SharedBackend::Android(stream),
+                    ring,
+                    count,
+                    failed,
+                    rate: actual_rate,
+                });
+            }
+        }
+
+        #[cfg(windows)]
+        let endpoint_epoch = crate::win_rt::default_endpoint_epoch();
+        let dev = Self::resolve_device(&opts.device)?;
         let default = dev.default_output_config().map_err(|e| e.to_string())?;
         let exact = dev
             .supported_output_configs()
@@ -337,38 +415,47 @@ impl Shared {
                 "Output format mismatch. Choose another device or disable strict matching.".into(),
             );
         }
-        let conf = config.config();
-        #[allow(unused_mut)]
-        let mut shared = match config.sample_format() {
+        let base_conf = config.config();
+        // Request a generous ~100 ms OS hardware buffer in audiodg.exe / CoreAudio / PipeWire
+        // instead of `BufferSize::Default` (~10 ms on Windows WASAPI Shared), falling back
+        // gracefully to `Default` if a quirky driver rejects `Fixed`.
+        let mut buffered_conf = base_conf.clone();
+        buffered_conf.buffer_size =
+            BufferSize::Fixed((base_conf.sample_rate.0 / 10).clamp(2_048, 38_400));
+
+        let try_open = |c: &StreamConfig| match config.sample_format() {
             SampleFormat::F32 => Self::build::<f32>(
                 &dev,
-                &conf,
-                volume,
+                c,
+                volume.clone(),
                 opts.mix.clone(),
                 opts.fade_from.clone(),
-                paused,
+                paused.clone(),
             ),
             SampleFormat::I32 => Self::build::<i32>(
                 &dev,
-                &conf,
-                volume,
+                c,
+                volume.clone(),
                 opts.mix.clone(),
                 opts.fade_from.clone(),
-                paused,
+                paused.clone(),
             ),
             SampleFormat::I16 => Self::build::<i16>(
                 &dev,
-                &conf,
-                volume,
+                c,
+                volume.clone(),
                 opts.mix.clone(),
                 opts.fade_from.clone(),
-                paused,
+                paused.clone(),
             ),
             _ => Err("Unsupported output sample format".into()),
-        }?;
+        };
+
+        #[allow(unused_mut)]
+        let mut shared = try_open(&buffered_conf).or_else(|_| try_open(&base_conf))?;
         #[cfg(windows)]
         {
-            shared.device_name = opened_name;
+            shared.endpoint_epoch = endpoint_epoch;
         }
         Ok(shared)
     }
@@ -381,80 +468,35 @@ impl Shared {
         fade_from: Option<(Arc<std::sync::atomic::AtomicU32>, f64)>,
         paused: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let queue = Arc::new(Mutex::new(VecDeque::<Vec<f32>>::new()));
+        let ring = Arc::new(PcmRing::for_stereo_rate(cfg.sample_rate.0));
         let count = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(AtomicBool::new(false));
-        let (q, c, error) = (queue.clone(), count.clone(), failed.clone());
-        let mut current = Vec::<f32>::new();
-        let mut pos = 0;
-        let stride = cfg.channels as usize;
-        let target_level = move || {
-            level(volume.load(Ordering::Relaxed))
-                * mix
-                    .as_ref()
-                    .map_or(1., |g| f32::from_bits(g.load(Ordering::Relaxed)))
-        };
-        let mut gain = target_level();
-        // Always start from 0.0 for a pop-free 6 ms anti-click ramp on stream open / route hot-swap.
-        let mut pause_env = 0.0f32;
-        let pause_slew = (1. / (0.006 * cfg.sample_rate.0 as f32)).min(1.);
-        let mut fade = fade_from
-            .map(|(out, seconds)| (out, (seconds * cfg.sample_rate.0 as f64).max(1.) as u64));
-        let mut elapsed = 0u64;
-        let slew = (1. / (0.008 * cfg.sample_rate.0 as f32)).min(1.);
+        let error = failed.clone();
+        let mut kernel = RenderKernel::new(
+            ring.clone(),
+            count.clone(),
+            cfg.sample_rate.0,
+            cfg.channels as usize,
+            volume,
+            mix,
+            fade_from,
+            paused,
+        );
+        #[cfg(windows)]
+        let mut rt_guard: Option<crate::win_rt::ProAudioGuard> = None;
+
         let stream = device
             .build_output_stream(
                 cfg,
                 move |buf: &mut [T], _| {
-                    buf.fill(T::from_sample(0.0));
-                    let want_paused = paused.load(Ordering::Acquire);
-                    if want_paused && pause_env <= 0.0001 {
-                        pause_env = 0.0;
-                        return;
+                    // Promote `cpal_wasapi_out` on its first callback to MMCSS "Pro Audio" +
+                    // THREAD_PRIORITY_TIME_CRITICAL + EcoQoS opt-out, bypassing upstream
+                    // `cpal 0.16.0`'s broken `GetCurrentThreadId()` priority call.
+                    #[cfg(windows)]
+                    if rt_guard.is_none() {
+                        rt_guard = Some(crate::win_rt::promote_realtime_audio_thread());
                     }
-                    let target = target_level();
-                    let p_target = if want_paused { 0.0f32 } else { 1.0f32 };
-                    let mut frames = 0;
-                    for frame in buf.chunks_exact_mut(stride) {
-                        pause_env += (p_target - pause_env).clamp(-pause_slew, pause_slew);
-                        if want_paused && pause_env <= 0.0001 {
-                            pause_env = 0.0;
-                            break;
-                        }
-                        if pos >= current.len() {
-                            let Some(next) =
-                                q.try_lock().ok().and_then(|mut blocks| blocks.pop_front())
-                            else {
-                                break;
-                            };
-                            current = next;
-                            pos = 0;
-                        }
-                        gain += (target - gain).clamp(-slew, slew);
-                        let eff_gain = if let Some((_, total)) = &fade {
-                            let factor = fade_in(elapsed, *total);
-                            elapsed += 1;
-                            gain * factor * pause_env
-                        } else {
-                            gain * pause_env
-                        };
-                        if stride == 1 {
-                            frame[0] =
-                                T::from_sample((current[pos] + current[pos + 1]) * 0.5 * eff_gain);
-                        } else {
-                            frame[0] = T::from_sample(current[pos] * eff_gain);
-                            frame[1] = T::from_sample(current[pos + 1] * eff_gain);
-                        }
-                        pos += 2;
-                        frames += 1;
-                    }
-                    if let Some((old, total)) = &fade {
-                        old.store((1. - fade_in(elapsed, *total)).to_bits(), Ordering::Relaxed);
-                        if elapsed >= *total {
-                            fade = None;
-                        }
-                    }
-                    c.fetch_add(frames, Ordering::Relaxed);
+                    kernel.render_into(buf, T::from_sample(0.0), T::from_sample);
                 },
                 move |_| error.store(true, Ordering::Relaxed),
                 None,
@@ -462,13 +504,13 @@ impl Shared {
             .map_err(|e| e.to_string())?;
 
         Ok(Self {
-            _stream: stream,
-            queue,
+            backend: SharedBackend::Cpal(stream),
+            ring,
             count,
             failed,
             rate: cfg.sample_rate.0,
             #[cfg(windows)]
-            device_name: None,
+            endpoint_epoch: 0,
         })
     }
 }
@@ -494,26 +536,43 @@ impl Output {
             Self::AsioPcm(x) => x.played(),
         }
     }
-    fn send(&self, data: Vec<f32>) -> Result<(), String> {
+    fn send(&self, data: &[f32], stop: &AtomicBool, paused: &AtomicBool) -> Result<usize, String> {
         match self {
             Self::Shared(x) => {
-                x.queue.lock().unwrap().push_back(data);
-                Ok(())
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    if x.failed.load(Ordering::Relaxed) {
+                        return Err("Output device disconnected".into());
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let wrote = x.ring.push_slice(&data[offset..]);
+                    offset += wrote;
+                    if wrote == 0 {
+                        if paused.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Ok(offset)
             }
             #[cfg(windows)]
-            Self::Exclusive(x) => x.push(&data),
+            Self::Exclusive(x) => {
+                x.push(data)?;
+                Ok(data.len())
+            }
             #[cfg(windows)]
             Self::AsioPcm(x) => {
-                x.push_pcm_f32(&data);
-                Ok(())
+                x.push_pcm_f32(data);
+                Ok(data.len())
             }
         }
     }
     fn pause(&self) {
         match self {
-            Self::Shared(x) => {
-                let _ = x._stream.pause();
-            }
+            Self::Shared(x) => x.backend.pause(),
             #[cfg(windows)]
             Self::Exclusive(x) => x.pause(),
             #[cfg(windows)]
@@ -523,7 +582,7 @@ impl Output {
     fn resume(&self) {
         match self {
             Self::Shared(x) => {
-                let _ = x._stream.play();
+                let _ = x.backend.play();
             }
             #[cfg(windows)]
             Self::Exclusive(x) => x.resume(),
@@ -531,13 +590,16 @@ impl Output {
             Self::AsioPcm(x) => x.resume(),
         }
     }
+    fn free_frames(&self) -> usize {
+        match self {
+            Self::Shared(x) => x.ring.available_write() / 2,
+            #[cfg(windows)]
+            Self::Exclusive(_) | Self::AsioPcm(_) => usize::MAX,
+        }
+    }
     fn flush(&self) {
         match self {
-            Self::Shared(x) => {
-                if let Ok(mut q) = x.queue.lock() {
-                    q.clear();
-                }
-            }
+            Self::Shared(x) => x.ring.request_flush(),
             #[cfg(windows)]
             Self::Exclusive(x) => x.flush(),
             #[cfg(windows)]
@@ -1992,18 +2054,21 @@ fn run_single(
     } else {
         None
     };
-    #[cfg(windows)]
-    let mut last_route_check = Instant::now();
+    // Persistent scratch buffers eliminate per-iteration heap allocations on the hot decode path.
+    let mut samples_buf: Vec<f32> = Vec::with_capacity((rate as usize * 2 / 8).max(8192));
+    let mut mono_buf: Vec<f32> = Vec::new();
+    let mut converted_buf: Vec<f32> = Vec::new();
+    let mut resamp_in: Vec<Vec<f32>> = vec![Vec::with_capacity(4096), Vec::with_capacity(4096)];
+    let mut pending_cmd: Option<BgAction> = None;
 
     while !stop.load(Ordering::Acquire) {
-        let act_opt = if bg_paused {
-            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(a) => Some(a),
-                Err(_) => None,
+        let act_opt = pending_cmd.take().or_else(|| {
+            if bg_paused {
+                cmd_rx.recv_timeout(Duration::from_millis(250)).ok()
+            } else {
+                cmd_rx.try_recv().ok()
             }
-        } else {
-            cmd_rx.try_recv().ok()
-        };
+        });
         if let Some(act) = act_opt {
             let cur_sec = meter.lock().map(|m| m.seconds).unwrap_or(track_start_sec);
             match act {
@@ -2092,9 +2157,9 @@ fn run_single(
         if !prepared && (sent >= u64::from(output_rate) / 8 || eof) {
             match &output {
                 Output::Shared(x) => {
-                    if let Err(e) = x._stream.play() {
+                    if let Err(e) = x.backend.play() {
                         preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
-                        return Err(e.to_string());
+                        return Err(e);
                     }
                 }
                 #[cfg(windows)]
@@ -2106,24 +2171,13 @@ fn run_single(
         if opts.device.is_empty()
             && !is_exclusive_out
             && !is_tail.load(Ordering::Acquire)
-            && last_route_check.elapsed() >= Duration::from_millis(500)
         {
-            last_route_check = Instant::now();
             if let Output::Shared(ref s) = output {
-                if let Some(ref opened) = s.device_name {
-                    if let Some(cur) = cpal::default_host()
-                        .default_output_device()
-                        .and_then(|d| d.name().ok())
-                    {
-                        if cur != *opened {
-                            preserve_prefetched(
-                                prefetched,
-                                &mut pending_switches,
-                                &mut deferred_next,
-                            );
-                            return Err("Output device disconnected".into());
-                        }
-                    }
+                if s.endpoint_epoch != 0
+                    && crate::win_rt::default_endpoint_epoch() != s.endpoint_epoch
+                {
+                    preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                    return Err("Output device disconnected".into());
                 }
             }
         }
@@ -2166,16 +2220,43 @@ fn run_single(
             meter.lock().unwrap().ended = true;
             break;
         }
-        if eof || sent.saturating_sub(played) > output_rate as u64 {
-            thread::sleep(Duration::from_millis(10));
+        // Adaptive software cushion: 0.60 s foreground (snappy live EQ/DSP response) expanding
+        // automatically to 1.50 s when minimized (Windows) or backgrounded (Android), layered on
+        // top of the 100–250 ms OS hardware buffer for ~1.6–1.75 s total stutter immunity.
+        let min_slice_frames = ((output_rate as usize) / 6).max(8_192);
+        let max_cushion = match &output {
+            Output::Shared(x) => (x.ring.capacity() / 2).saturating_sub(min_slice_frames) as u64,
+            #[cfg(windows)]
+            Output::Exclusive(_) | Output::AsioPcm(_) => output_rate as u64 * 2,
+        };
+        let target_cushion = if is_app_backgrounded() {
+            (output_rate as u64 * 3) / 2
+        } else {
+            (output_rate as u64 * 3) / 5
+        }
+        .min(max_cushion.max(u64::from(output_rate) / 2));
+
+        if eof
+            || sent.saturating_sub(played) > target_cushion
+            || output.free_frames() < min_slice_frames
+        {
+            if let Ok(act) = cmd_rx.recv_timeout(Duration::from_millis(6)) {
+                pending_cmd = Some(act);
+            }
             continue;
         }
-        let mut samples = vec![];
-        decoder.decode(&mut samples)?;
-        eof = samples.is_empty();
-        source_frames += (samples.len() / channels) as u64;
+        samples_buf.clear();
+        decoder.decode(&mut samples_buf)?;
+        eof = samples_buf.is_empty();
+        source_frames += (samples_buf.len() / channels) as u64;
         if channels == 1 && stride == 2 {
-            samples = samples.into_iter().flat_map(|v| [v, v]).collect();
+            mono_buf.clear();
+            mono_buf.reserve(samples_buf.len() * 2);
+            for &v in &samples_buf {
+                mono_buf.push(v);
+                mono_buf.push(v);
+            }
+            std::mem::swap(&mut samples_buf, &mut mono_buf);
         }
         if !is_exclusive_out {
             let rev = live_dsp.rev();
@@ -2193,47 +2274,52 @@ fn run_single(
                     snap,
                 );
             }
-            fx.process(&mut samples);
+            fx.process(&mut samples_buf);
         }
         if let Some(resampler) = &mut convert {
-            for frame in samples.chunks_exact(2) {
+            for frame in samples_buf.chunks_exact(2) {
                 pending[0].push_back(frame[0]);
                 pending[1].push_back(frame[1]);
             }
             let total = (source_frames * output_rate as u64 / rate as u64) as usize;
             let track_sent = (sent - track_sent_base) as usize;
-            let mut converted = vec![];
+            converted_buf.clear();
             while pending[0].len() >= resampler.input_frames_next()
-                || (eof && (track_sent + converted.len() / 2) < total)
+                || (eof && (track_sent + converted_buf.len() / 2) < total)
             {
                 let n = resampler.input_frames_next();
-                let data: Vec<Vec<f32>> = pending
-                    .iter_mut()
-                    .map(|p| {
-                        let mut input: Vec<_> = p.drain(..n.min(p.len())).collect();
-                        input.resize(n, 0.);
-                        input
-                    })
-                    .collect();
-                let out = resampler.process(&data, None).map_err(|e| e.to_string())?;
+                for ch in 0..2 {
+                    resamp_in[ch].clear();
+                    let take = n.min(pending[ch].len());
+                    resamp_in[ch].extend(pending[ch].drain(..take));
+                    resamp_in[ch].resize(n, 0.);
+                }
+                let out = resampler
+                    .process(&resamp_in, None)
+                    .map_err(|e| e.to_string())?;
                 for (&l, &r) in out[0].iter().zip(&out[1]) {
                     if delay > 0 {
                         delay -= 1;
                         continue;
                     }
-                    if eof && track_sent + converted.len() / 2 >= total {
+                    if eof && track_sent + converted_buf.len() / 2 >= total {
                         break;
                     }
-                    converted.extend([l, r]);
+                    converted_buf.push(l);
+                    converted_buf.push(r);
                 }
             }
-            samples = converted;
+            std::mem::swap(&mut samples_buf, &mut converted_buf);
         }
-        if !samples.is_empty() {
-            sent += (samples.len() / stride) as u64;
-            if let Err(e) = output.send(samples) {
-                preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
-                return Err(e);
+        if !samples_buf.is_empty() {
+            match output.send(&samples_buf, stop, paused_flag) {
+                Ok(written) => {
+                    sent += (written / stride) as u64;
+                }
+                Err(e) => {
+                    preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                    return Err(e);
+                }
             }
         }
         // Gapless same-stream next-track handoff (0 ms pause; never runs on a dying crossfade tail!)
@@ -2307,6 +2393,7 @@ fn run_single(
     Ok(None)
 }
 
+#[allow(dead_code)]
 pub fn level(n: u8) -> f32 {
     if n == 0 {
         0.

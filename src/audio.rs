@@ -29,6 +29,7 @@ pub enum Stream {
         time_base: Option<TimeBase>,
         skip: usize,
         decoded_any: bool,
+        scratch: Option<SampleBuffer<f32>>,
     },
 }
 
@@ -139,6 +140,7 @@ impl Stream {
                 time_base,
                 skip,
                 decoded_any: false,
+                scratch: None,
             },
             json!({"pcm": rate, "channels": channels}),
         ))
@@ -156,8 +158,11 @@ impl Stream {
                 time_base,
                 skip,
                 decoded_any,
+                scratch,
             } => {
-                let target_samples = *rate as usize * *channels / 4;
+                // Smooth ~62 ms decode slice (min 2048 samples) keeps the lock-free audio ring
+                // topped up steadily without bursty decode stalls or large allocations.
+                let target_samples = (*rate as usize * *channels / 16).max(2048);
                 let mut consecutive_errors = 0usize;
                 while out.len() < target_samples {
                     let packet = match reader.next_packet() {
@@ -229,7 +234,18 @@ impl Stream {
                     }
                     consecutive_errors = 0;
                     *decoded_any = true;
-                    let mut buf = SampleBuffer::<f32>::new(audio.capacity() as u64, *audio.spec());
+                    let needed_frames = audio.capacity();
+                    let needed_samples = needed_frames.saturating_mul(*channels);
+                    let reuse = scratch
+                        .as_ref()
+                        .is_some_and(|b| b.capacity() >= needed_samples);
+                    if !reuse {
+                        *scratch = Some(SampleBuffer::<f32>::new(
+                            needed_frames as u64,
+                            *audio.spec(),
+                        ));
+                    }
+                    let buf = scratch.as_mut().unwrap();
                     buf.copy_interleaved_ref(audio);
                     let drop = (*skip).min(buf.samples().len() / *channels);
                     *skip -= drop;
@@ -301,9 +317,21 @@ mod tests {
         let (mut stream, info) = Stream::new(Cursor::new(bytes), 0.0).unwrap();
         assert_eq!(info["pcm"], 44100);
         assert_eq!(info["channels"], 2);
-        let mut out = Vec::new();
-        stream.decode(&mut out).unwrap();
-        assert!(out.len() >= 1152 * 2 * 10, "Expected decoded MP3 PCM frames, got {}", out.len());
+        let mut total = Vec::new();
+        let mut chunk = Vec::new();
+        loop {
+            chunk.clear();
+            stream.decode(&mut chunk).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            total.extend_from_slice(&chunk);
+        }
+        assert!(
+            total.len() >= 1152 * 2 * 15,
+            "Expected decoded MP3 PCM frames across reusable decode slices, got {}",
+            total.len()
+        );
     }
 
     #[test]
