@@ -94,10 +94,25 @@ impl Song {
         &self.cached_label
     }
     pub fn lyrics(&self) -> Vec<lyrics::Line> {
-        let raw = self
-            .words
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
+        // Dynamically re-probe sidecars so newly dropped `.elrc` / `.ttml` files (or upgraded
+        // `.elrc` replacing an older `.lrc`) are picked up immediately without clearing library.json.
+        let cached = self.words.as_ref().filter(|p| p.is_file());
+        let cached_prio = cached.map(|p| lyrics::format_priority(p)).unwrap_or(0);
+        let live_sidecar = if cached_prio < 3 {
+            lyrics::sidecar_for_song(&self.path, self.text("title"), self.text("artist"))
+        } else {
+            None
+        };
+        let chosen = match (cached, live_sidecar.as_ref()) {
+            (Some(c), Some(l)) if lyrics::format_priority(l) > lyrics::format_priority(c) => {
+                Some(l.as_path())
+            }
+            (Some(c), _) => Some(c.as_path()),
+            (None, Some(l)) => Some(l.as_path()),
+            (None, None) => None,
+        };
+        let raw = chosen
+            .and_then(lyrics::read_text_file)
             .unwrap_or_else(|| self.info["lyrics"].as_str().unwrap_or("").to_owned());
         lyrics::parse(&raw, self.duration())
     }
@@ -207,7 +222,7 @@ impl Library {
                         "Instrumental",
                     ][i]
                         .into();
-                    let words = lyrics::sidecar(&path);
+                    let words = lyrics::sidecar_for_song(&path, title, artist);
                     songs.push(Song::new(path, info, root.join(format!("art/{i}.webp")), words));
                 }
             }
@@ -256,11 +271,24 @@ impl Library {
                 }
                 song.favorite = item["favorite"] == true;
                 song.offset = item["offset"].as_f64().unwrap_or_default();
-                song.words = item["words"]
+                let existing_words = item["words"]
                     .as_str()
                     .map(PathBuf::from)
-                    .filter(|p| p.exists())
-                    .or_else(|| lyrics::sidecar(&song.path));
+                    .filter(|p| p.exists());
+                let discovered = lyrics::sidecar_for_song(
+                    &song.path,
+                    song.text("title"),
+                    song.text("artist"),
+                );
+                song.words = match (existing_words, discovered) {
+                    (Some(cur), Some(found))
+                        if lyrics::format_priority(&found) > lyrics::format_priority(&cur) =>
+                    {
+                        Some(found)
+                    }
+                    (Some(cur), _) => Some(cur),
+                    (None, found) => found,
+                };
             }
         }
         // Single background cover-art worker keeps disk I/O + image decoding completely off the UI thread.
@@ -347,7 +375,9 @@ impl Library {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64);
-        let words = lyrics::sidecar(path);
+        let title_str = info["title"].as_str().unwrap_or("");
+        let artist_str = info["artist"].as_str().unwrap_or("");
+        let words = lyrics::sidecar_for_song(path, title_str, artist_str);
         self.songs.push(Song::new(path.to_owned(), info, cover, words));
         Ok(self.songs.len() - 1)
     }
@@ -446,7 +476,7 @@ pub fn pick() -> Vec<PathBuf> {
             "Music and lyrics",
             &[
                 "flac", "mp3", "wav", "dsf", "dff", "m4a", "aac", "aif", "aiff", "ogg", "ttml",
-                "elrc", "lrc",
+                "elrc", "lrcx", "lrc",
             ],
         )
         .pick_files()

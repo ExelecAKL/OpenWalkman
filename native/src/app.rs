@@ -529,8 +529,8 @@ impl App {
                 }
                 "update-modal" | "update-pulse" => {
                     let info = crate::updater::ReleaseInfo {
-                        tag: "v1.5.2c".into(),
-                        notes: "What's New in Walkman v1.5.2c\n\nReal-Time Audio Engine (PC & Android)\n• Replaced the mutex/allocating audio queue with a 100% lock-free, zero-allocation SPSC PCM ring buffer with adaptive 0.6 s foreground / 1.5 s background headroom.\n• Fixed upstream cpal WASAPI priority bug on Windows with MMCSS Pro Audio + THREAD_PRIORITY_TIME_CRITICAL, Windows 11 EcoQoS opt-out, 100 ms Shared hardware buffer, event-driven WASAPI Exclusive mode, and off-thread route change monitoring.\n• Added a direct deep-buffer Android AAudio PowerSaving backend (~250 ms active FIFO), ANDROID_PRIORITY_AUDIO decoder priority, and 250 ms Android USB DAC DoP buffering.\n• Eliminated per-packet decode allocations and idled minimized Windows UI rendering so opening tabs or switching apps never chops playback.".into(),
+                        tag: "v1.5.2d".into(),
+                        notes: "What's New in Walkman v1.5.2d\n\nTPS-L2 Cassette Player\n• Real-world analog Cue & Review FF/REW scrubbing: holding FF or REW now plays live pitched forward/reverse tape audio through a magnetic head filter when playing, or authentic DC transport motor whirr when stopped, complete with mechanical latch/release/end-stop clicks, progressive 3.5x–18x motor torque acceleration, and tactile Android reel haptics.\n\nEnhanced Lyrics (.elrc)\n• Smart case-insensitive sidecar discovery across track folders, sibling Lyrics/ subfolders, double extensions (.flac.elrc), and track-number-stripped fuzzy title/artist matching, with live automatic re-detection.\n• Added UTF-16 LE/BE & BOM decoding, embedded synced lyric tag extraction, colon centisecond timestamps (<00:12:34>), inline [mm:ss.xx] word sync, [bg:...] backing vocals, and non-timestamp <...> tag resilience.\n\nWindows PC Fixes\n• Fixed pitch-black fullscreen screen blink when Windows Volume or Brightness overlays appear/disappear (eliminates OpenGL WGL DirectFlip mode switching while keeping edge-to-edge borderless fullscreen).\n• Added graceful auto-retry and readable notice for Windows WASAPI 0x8889000A (device in exclusive use by another app).".into(),
                         asset_name: if cfg!(target_os = "android") {
                             "Walkman-Android-arm64.apk".into()
                         } else {
@@ -1641,12 +1641,7 @@ impl App {
         let mut added = vec![];
         let mut lyrics = vec![];
         for path in paths {
-            let ext = path
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            if matches!(ext.as_str(), "lrc" | "elrc" | "ttml") {
+            if crate::lyrics::is_lyric_file(&path) {
                 lyrics.push(path);
                 continue;
             }
@@ -1666,11 +1661,25 @@ impl App {
             self.goto(Now);
         }
         for path in lyrics {
+            let lyric_key = path
+                .file_stem()
+                .map(|s| crate::lyrics::normalize_match_key(&s.to_string_lossy()))
+                .unwrap_or_default();
             let index = self
                 .lib
                 .songs
                 .iter()
                 .position(|s| s.path.file_stem() == path.file_stem())
+                .or_else(|| {
+                    (!lyric_key.is_empty()).then(|| {
+                        self.lib.songs.iter().position(|s| {
+                            s.path.file_stem().is_some_and(|st| {
+                                crate::lyrics::normalize_match_key(&st.to_string_lossy())
+                                    == lyric_key
+                            }) || crate::lyrics::normalize_match_key(s.text("title")) == lyric_key
+                        })
+                    })?
+                })
                 .unwrap_or(self.id);
             if let Some(song) = self.lib.songs.get_mut(index) {
                 song.words = Some(path);
@@ -1689,6 +1698,29 @@ impl App {
         let files = crate::library::pick();
         #[cfg(target_os = "android")]
         {
+            if self.page == Lyrics && !self.lib.songs.is_empty() {
+                let (path, title, artist) = {
+                    let s = self.song();
+                    (
+                        s.path.clone(),
+                        s.text("title").to_owned(),
+                        s.text("artist").to_owned(),
+                    )
+                };
+                if let Some(found) = crate::lyrics::sidecar_for_song(&path, &title, &artist) {
+                    self.lib.songs[self.id].words = Some(found.clone());
+                    self.lines = self.song().lyrics();
+                    self.save();
+                    let name = found
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "lyrics".into());
+                    self.notice(format!("Loaded {name}"));
+                } else {
+                    self.notice("Place matching .elrc, .lrc, or .ttml beside track or in Lyrics/");
+                }
+                return;
+            }
             self.choose_folder();
             return;
         }

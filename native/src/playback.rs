@@ -10,7 +10,7 @@ use std::{
     io::BufReader,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
@@ -150,10 +150,20 @@ pub struct Meter {
     pub track_id: Option<usize>,
 }
 
+/// Lock-free bridge driving real-time TPS-L2 cassette Cue/Review FF & REW inside the open stream.
+#[derive(Default)]
+struct TapeScrubControl {
+    dir: AtomicI8,          // 0 = normal playback, +1 = FF Cue, -1 = REW Review
+    speed_x100: AtomicU32,  // live wind multiplier * 100 (e.g. 450 = 4.5x .. 1800 = 18.0x)
+    duration_ms: AtomicU64, // current track duration in milliseconds
+    hit_boundary: AtomicI8, // -1 = hit 0:00 tape start, +1 = hit tape end, 0 = none
+}
+
 pub struct Player {
     stop: Arc<AtomicBool>,
     is_tail: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    tape_scrub: Arc<TapeScrubControl>,
     pub meter: Arc<Mutex<Meter>>,
     mix: Arc<std::sync::atomic::AtomicU32>,
     dsp: Arc<LiveDsp>,
@@ -203,6 +213,26 @@ impl Player {
         self.paused_flag.load(Ordering::Acquire)
             || self.meter.lock().map(|m| m.paused).unwrap_or(false)
     }
+    /// Engages or updates real-time in-stream TPS-L2 cassette Cue/Review scrubbing (`dir`: -1/0/+1)
+    /// without tearing down or reopening the audio output stream.
+    pub fn set_tape_scrub(&self, dir: i8, speed_x: f32, duration_sec: f64) {
+        let clamped_dir = dir.clamp(-1, 1);
+        self.tape_scrub
+            .duration_ms
+            .store((duration_sec.max(0.0) * 1000.0).round() as u64, Ordering::Relaxed);
+        self.tape_scrub.speed_x100.store(
+            (speed_x.clamp(2.0, 22.0) * 100.0).round() as u32,
+            Ordering::Relaxed,
+        );
+        let prev = self.tape_scrub.dir.swap(clamped_dir, Ordering::AcqRel);
+        if prev != clamped_dir {
+            let _ = self.cmd_tx.send(BgAction::Wake);
+        }
+    }
+    /// Returns `-1` if REW hit `0:00` tape leader, `+1` if FF hit end of tape, or `0` otherwise.
+    pub fn take_tape_boundary(&self) -> i8 {
+        self.tape_scrub.hit_boundary.swap(0, Ordering::AcqRel)
+    }
     pub fn play(path: PathBuf, at: f64, bits: u16, mut opts: Options) -> Self {
         let mix = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
         opts.mix = Some(mix.clone());
@@ -214,16 +244,18 @@ impl Player {
         let stop = Arc::new(AtomicBool::new(false));
         let is_tail = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
+        let tape_scrub = Arc::new(TapeScrubControl::default());
         let meter = Arc::new(Mutex::new(Meter {
             seconds: at,
             track_id: Some(opts.track_id),
             ..Default::default()
         }));
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (s, tl, pf, m, d) = (
+        let (s, tl, pf, ts, m, d) = (
             stop.clone(),
             is_tail.clone(),
             paused_flag.clone(),
+            tape_scrub.clone(),
             meter.clone(),
             dsp.clone(),
         );
@@ -234,8 +266,8 @@ impl Player {
                 crate::win_rt::promote_decoder_thread();
                 #[cfg(target_os = "android")]
                 crate::android_audio::boost_audio_thread();
-                if let Err(msg) = run(path, at, bits, opts, &s, &tl, &pf, &m, &d, &cmd_rx) {
-                    m.lock().unwrap().error = Some(msg);
+                if let Err(msg) = run(path, at, bits, opts, &s, &tl, &pf, &ts, &m, &d, &cmd_rx) {
+                    m.lock().unwrap().error = Some(friendly_audio_error(msg));
                 }
             })
             .expect("spawn audio decoder thread");
@@ -243,6 +275,7 @@ impl Player {
             stop,
             is_tail,
             paused_flag,
+            tape_scrub,
             meter,
             job: Some(job),
             mix,
@@ -658,9 +691,27 @@ fn is_recoverable_route_change(err: &str) -> bool {
         || lower.contains("device invalidated")
         || lower.contains("stream was disconnected")
         || lower.contains("aaudio_error_disconnected")
+        || lower.contains("device in use")
         || lower.contains("0x88890004") // AUDCLNT_E_DEVICE_INVALIDATED
+        || lower.contains("0x8889000a") // AUDCLNT_E_DEVICE_IN_USE (transient exclusive / Discord / BT HFP lock)
         || lower.contains("0x8889000f") // AUDCLNT_E_ENDPOINT_CREATE_FAILED
         || lower.contains("0x88890010") // AUDCLNT_E_SERVICE_NOT_RUNNING
+        || lower.contains("0x88890019") // AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
+}
+
+fn friendly_audio_error(err: String) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("0x8889000a") || lower.contains("device in use") {
+        return "Audio output is in exclusive use by another app (e.g., Discord or another player)."
+            .into();
+    }
+    if lower.contains("0x88890004") || lower.contains("device invalidated") {
+        return "Audio output device was disconnected.".into();
+    }
+    if lower.contains("0x88890008") {
+        return "Selected audio format is not supported by this device.".into();
+    }
+    err
 }
 
 fn preserve_prefetched(
@@ -698,6 +749,7 @@ fn sleep_interruptible(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     path: PathBuf,
     mut at: f64,
@@ -706,6 +758,7 @@ fn run(
     stop: &AtomicBool,
     is_tail: &AtomicBool,
     paused_flag: &Arc<AtomicBool>,
+    tape_scrub: &TapeScrubControl,
     meter: &Mutex<Meter>,
     live_dsp: &LiveDsp,
     cmd_rx: &Receiver<BgAction>,
@@ -750,6 +803,7 @@ fn run(
             stop,
             is_tail,
             paused_flag,
+            tape_scrub,
             meter,
             live_dsp,
             cmd_rx,
@@ -1844,6 +1898,7 @@ fn run_single(
     stop: &AtomicBool,
     is_tail: &AtomicBool,
     paused_flag: &Arc<AtomicBool>,
+    tape_scrub: &TapeScrubControl,
     meter: &Mutex<Meter>,
     live_dsp: &LiveDsp,
     cmd_rx: &Receiver<BgAction>,
@@ -2060,10 +2115,17 @@ fn run_single(
     let mut converted_buf: Vec<f32> = Vec::new();
     let mut resamp_in: Vec<Vec<f32>> = vec![Vec::with_capacity(4096), Vec::with_capacity(4096)];
     let mut pending_cmd: Option<BgAction> = None;
+    let mut tape_dsp = crate::tape_sfx::TapeTransportDsp::default();
+    let mut tape_scrub_active = false;
+    let mut tape_scrub_sec = at;
+    let mut tape_scrub_was_paused = false;
+    let mut tape_scrub_hit_end = false;
+    let mut tape_sfx_buf: Vec<f32> = Vec::new();
+    let mut tape_raw_buf: Vec<f32> = Vec::new();
 
     while !stop.load(Ordering::Acquire) {
         let act_opt = pending_cmd.take().or_else(|| {
-            if bg_paused {
+            if bg_paused && !tape_scrub_active {
                 cmd_rx.recv_timeout(Duration::from_millis(250)).ok()
             } else {
                 cmd_rx.try_recv().ok()
@@ -2140,6 +2202,165 @@ fn run_single(
                     return Ok(Some((next, seek_sec)));
                 }
                 BgAction::Wake | BgAction::Pause | BgAction::Play => {}
+            }
+        }
+        // Real-world Sony TPS-L2 Cue/Review FF & REW engine (runs directly inside the open stream
+        // with zero WASAPI/AAudio teardown: pitched forward/reverse tape audio when playing, pure
+        // DC transport motor whirr when stopped, plus mechanical latch/release/end-stop clicks).
+        let want_scrub = if !is_exclusive_out && !is_tail.load(Ordering::Acquire) {
+            tape_scrub.dir.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        if want_scrub != 0 {
+            if !tape_scrub_active {
+                tape_scrub_active = true;
+                tape_scrub_was_paused = bg_paused;
+                tape_scrub_hit_end = false;
+                tape_scrub.hit_boundary.store(0, Ordering::Release);
+                tape_scrub_sec = meter.lock().map(|m| m.seconds).unwrap_or(track_start_sec);
+                pending_switches.clear();
+                deferred_next = None;
+                output.flush();
+                let played_now = output.position().unwrap_or(sent);
+                sent = played_now;
+                if hw_paused {
+                    output.resume();
+                    hw_paused = false;
+                }
+                if !prepared {
+                    output.resume();
+                    prepared = true;
+                }
+                paused_flag.store(false, Ordering::Release);
+                tape_dsp.reset_filters();
+                tape_sfx_buf.clear();
+                tape_dsp.emit_clack(
+                    output_rate,
+                    crate::tape_sfx::ClackKind::Press,
+                    &mut tape_sfx_buf,
+                );
+                if let Ok(w) = output.send(&tape_sfx_buf, stop, paused_flag) {
+                    sent += (w / stride) as u64;
+                }
+            }
+            let played = match output.position() {
+                Ok(v) => v,
+                Err(e) => {
+                    preserve_prefetched(prefetched, &mut pending_switches, &mut deferred_next);
+                    return Err(e);
+                }
+            };
+            // Keep scrub latency crisp (~65 ms ahead of speaker) so finger release feels instant.
+            if sent.saturating_sub(played) > (output_rate as u64 / 15).max(1024) {
+                if let Ok(act) = cmd_rx.recv_timeout(Duration::from_millis(6)) {
+                    pending_cmd = Some(act);
+                }
+                continue;
+            }
+            let speed_x = (tape_scrub.speed_x100.load(Ordering::Relaxed) as f32 / 100.0)
+                .clamp(2.5, 22.0);
+            let dur = (tape_scrub.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0).max(0.1);
+            let grain_frames = ((output_rate as usize) / 22).clamp(1024, 8192);
+            let step_sec = (want_scrub as f64)
+                * (speed_x as f64)
+                * (grain_frames as f64 / output_rate as f64);
+            let next_sec = (tape_scrub_sec + step_sec).clamp(0.0, dur);
+            let at_start = want_scrub < 0 && next_sec <= 0.005;
+            let at_end = want_scrub > 0 && next_sec >= (dur - 0.06).max(0.0);
+            if at_start || at_end {
+                tape_scrub_sec = if at_start { 0.0 } else { dur };
+                if let Ok(mut m) = meter.lock() {
+                    m.seconds = tape_scrub_sec;
+                }
+                if !tape_scrub_hit_end {
+                    tape_scrub_hit_end = true;
+                    tape_scrub.hit_boundary.store(want_scrub, Ordering::Release);
+                    tape_sfx_buf.clear();
+                    tape_dsp.emit_clack(
+                        output_rate,
+                        crate::tape_sfx::ClackKind::TapeEnd,
+                        &mut tape_sfx_buf,
+                    );
+                    if let Ok(w) = output.send(&tape_sfx_buf, stop, paused_flag) {
+                        sent += (w / stride) as u64;
+                    }
+                } else if let Ok(act) = cmd_rx.recv_timeout(Duration::from_millis(12)) {
+                    pending_cmd = Some(act);
+                }
+                continue;
+            }
+            tape_scrub_hit_end = false;
+            tape_scrub_sec = next_sec;
+            if let Ok(mut m) = meter.lock() {
+                m.seconds = tape_scrub_sec;
+            }
+            if !tape_scrub_was_paused {
+                let read_at = if want_scrub < 0 {
+                    (tape_scrub_sec - 0.12).max(0.0)
+                } else {
+                    tape_scrub_sec
+                };
+                tape_raw_buf.clear();
+                if decoder.seek(read_at).is_ok() {
+                    let snippet_frames = ((rate as usize) / 8).clamp(2048, 24_000);
+                    let _ = decoder.decode_frames(&mut tape_raw_buf, snippet_frames);
+                }
+                tape_dsp.build_cue_chunk(
+                    &tape_raw_buf,
+                    channels,
+                    rate,
+                    output_rate,
+                    want_scrub,
+                    speed_x,
+                    grain_frames,
+                    &mut tape_sfx_buf,
+                );
+            } else {
+                tape_dsp.emit_motor_wind(output_rate, speed_x, grain_frames, &mut tape_sfx_buf);
+            }
+            if let Ok(w) = output.send(&tape_sfx_buf, stop, paused_flag) {
+                sent += (w / stride) as u64;
+            }
+            continue;
+        } else if tape_scrub_active {
+            // Released FF/REW: crisp mechanical release clack, seek seamlessly in-place, restore state!
+            tape_scrub_active = false;
+            output.flush();
+            let played_now = output.position().unwrap_or(sent);
+            sent = played_now;
+            tape_sfx_buf.clear();
+            tape_dsp.emit_clack(
+                output_rate,
+                crate::tape_sfx::ClackKind::Release,
+                &mut tape_sfx_buf,
+            );
+            let mut clack_frames = 0u64;
+            if let Ok(w) = output.send(&tape_sfx_buf, stop, paused_flag) {
+                clack_frames = (w / stride) as u64;
+                sent += clack_frames;
+            }
+            pending[0].clear();
+            pending[1].clear();
+            source_frames = 0;
+            track_sent_base = sent;
+            track_play_base = played_now + clack_frames;
+            track_start_sec = tape_scrub_sec;
+            eof = false;
+            let _ = decoder.seek(tape_scrub_sec);
+            if let Ok(mut m) = meter.lock() {
+                m.seconds = tape_scrub_sec;
+            }
+            if tape_scrub_was_paused {
+                // Allow the 8 ms release click to sound cleanly before re-engaging silent pause.
+                thread::sleep(Duration::from_millis(16));
+                paused_flag.store(true, Ordering::Release);
+                bg_paused = true;
+                pause_started = Some(Instant::now());
+            } else {
+                paused_flag.store(false, Ordering::Release);
+                bg_paused = false;
+                pause_started = None;
             }
         }
         if bg_paused {
@@ -2446,6 +2667,8 @@ fn route_change_recovery_classifier() {
         "The requested device is no longer available",
         "AAUDIO_ERROR_DISCONNECTED",
         "Exclusive output unavailable at 44100 Hz / 16 bit (0x88890004)",
+        "A backend-specific error has occurred: 0x8889000A",
+        "A backend-specific error has occurred: 0x88890019",
     ] {
         assert!(is_recoverable_route_change(err), "expected recoverable: {err}");
     }
@@ -2456,6 +2679,10 @@ fn route_change_recovery_classifier() {
     ] {
         assert!(!is_recoverable_route_change(err), "expected non-recoverable: {err}");
     }
+    assert!(friendly_audio_error("A backend-specific error has occurred: 0x8889000A".into())
+        .contains("exclusive use by another app"));
+    assert!(friendly_audio_error("A backend-specific error has occurred: 0x88890004".into())
+        .contains("disconnected"));
 }
 
 #[test]

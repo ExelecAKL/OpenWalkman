@@ -17,8 +17,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, ClientToScreen, CreateRectRgn, DeleteObject, InvalidateRgn,
-    RedrawWindow, CDS_FULLSCREEN, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM,
-    DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL, RDW_INTERNALPAINT,
+    MonitorFromPoint, RedrawWindow, CDS_FULLSCREEN, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE,
+    DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL, MONITOR_DEFAULTTONULL,
+    RDW_INTERNALPAINT,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
@@ -818,14 +819,55 @@ impl Window {
                     let position: (i32, i32) = monitor.position().into();
                     let size: (u32, u32) = monitor.size().into();
 
+                    // Prevent NVIDIA/AMD/Intel OpenGL (WGL) drivers from promoting a borderless
+                    // fullscreen window into legacy Exclusive DirectFlip scanout (which causes a
+                    // pitch-black blink whenever Windows Volume/Brightness OSD appears & hides).
+                    // Expanding by 1 invisible off-screen pixel on an outer edge with no adjacent
+                    // monitor keeps WGL permanently in DWM Desktop Composition while preserving
+                    // edge-to-edge fullscreen and taskbar hiding.
+                    let (fx, fy, fw, fh) = if matches!(fullscreen, Fullscreen::Borderless(_)) {
+                        let (x, y, w, h) = (position.0, position.1, size.0 as i32, size.1 as i32);
+                        unsafe {
+                            if MonitorFromPoint(
+                                POINT { x: x + w / 2, y: y + h + 1 },
+                                MONITOR_DEFAULTTONULL,
+                            ) == 0
+                            {
+                                (x, y, w, h + 1)
+                            } else if MonitorFromPoint(
+                                POINT { x: x + w / 2, y: y - 2 },
+                                MONITOR_DEFAULTTONULL,
+                            ) == 0
+                            {
+                                (x, y - 1, w, h + 1)
+                            } else if MonitorFromPoint(
+                                POINT { x: x + w + 1, y: y + h / 2 },
+                                MONITOR_DEFAULTTONULL,
+                            ) == 0
+                            {
+                                (x, y, w + 1, h)
+                            } else if MonitorFromPoint(
+                                POINT { x: x - 2, y: y + h / 2 },
+                                MONITOR_DEFAULTTONULL,
+                            ) == 0
+                            {
+                                (x - 1, y, w + 1, h)
+                            } else {
+                                (x, y, w, h + 1)
+                            }
+                        }
+                    } else {
+                        (position.0, position.1, size.0 as i32, size.1 as i32)
+                    };
+
                     unsafe {
                         SetWindowPos(
                             window,
                             0,
-                            position.0,
-                            position.1,
-                            size.0 as i32,
-                            size.1 as i32,
+                            fx,
+                            fy,
+                            fw,
+                            fh,
                             SWP_ASYNCWINDOWPOS | SWP_NOZORDER,
                         );
                         InvalidateRgn(window, 0, false.into());

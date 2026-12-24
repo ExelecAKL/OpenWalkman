@@ -396,6 +396,24 @@ impl TapeRocker {
     }
 }
 
+/// Realistic Sony TPS-L2 progressive DC motor acceleration curve for hold-to-FF / hold-to-REW:
+/// - 0.00s..0.55s: controllable 3.5x -> 6.0x cue/review speed so you can nail intros & choruses
+/// - 0.55s..1.50s: brisk torque climb 6.0x -> 11.5x
+/// - 1.50s..2.80s: full high-speed cassette wind cruise 11.5x -> 18.0x
+fn tape_scrub_speed(held_secs: f32) -> f32 {
+    let t = held_secs.max(0.0);
+    if t <= 0.55 {
+        let u = t / 0.55;
+        3.5 + 2.5 * (u * u * (3.0 - 2.0 * u))
+    } else if t <= 1.50 {
+        let u = (t - 0.55) / 0.95;
+        6.0 + 5.5 * (u * u * (3.0 - 2.0 * u))
+    } else {
+        let u = ((t - 1.50) / 1.30).clamp(0.0, 1.0);
+        11.5 + 6.5 * (1.0 - (1.0 - u) * (1.0 - u))
+    }
+}
+
 /// Smooth overshoot ease-out curve for crisp tactile mechanical clicks & cassette seating.
 fn ease_out_back(v: f32) -> f32 {
     let t = v.clamp(0.0, 1.0) - 1.0;
@@ -630,20 +648,11 @@ impl App {
                 if self.shell.tape_door_open {
                     self.tape_step_cassette(if dir > 0 { 1 } else { -1 });
                 } else {
-                    self.shell.tape_scrub_dir = dir;
-                    self.shell.tape_ff_rocker_held = dir > 0;
-                    self.shell.tape_rew_rocker_held = dir < 0;
+                    self.tape_begin_scrub(dir, true);
                 }
             }
             TapeRockerAction::ScrubEnd => {
-                let was_scrub = self.shell.tape_scrub_dir != 0;
-                self.shell.tape_ff_rocker_held = false;
-                self.shell.tape_rew_rocker_held = false;
-                self.shell.tape_scrub_dir = 0;
-                if was_scrub {
-                    let target = self.position;
-                    self.jump(target);
-                }
+                self.tape_end_scrub();
             }
             TapeRockerAction::HotLine => {
                 if self.shell.tape_door_open {
@@ -664,6 +673,68 @@ impl App {
             }
         }
         ctx.request_repaint();
+    }
+
+    fn tape_begin_scrub(&mut self, dir: i8, via_rocker: bool) {
+        let dir = dir.clamp(-1, 1);
+        if dir == 0 {
+            return;
+        }
+        let fresh = self.shell.tape_scrub_dir != dir;
+        self.shell.tape_scrub_dir = dir;
+        if via_rocker {
+            self.shell.tape_ff_rocker_held = dir > 0;
+            self.shell.tape_rew_rocker_held = dir < 0;
+        }
+        if fresh {
+            self.shell.tape_scrub_held_secs = 0.0;
+            self.shell.tape_scrub_haptic_accum = 0.0;
+            #[cfg(target_os = "android")]
+            crate::android_bt::tape_haptic_click();
+            let dur = self.song().duration().max(0.001);
+            let speed = tape_scrub_speed(0.0);
+            let engaged = self
+                .player
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref().map(|p| {
+                        p.set_tape_scrub(dir, speed, dur);
+                        true
+                    })
+                })
+                .unwrap_or(false);
+            self.shell.tape_scrub_streaming = engaged;
+        }
+    }
+
+    fn tape_end_scrub(&mut self) {
+        let was_scrub = self.shell.tape_scrub_dir != 0 || self.shell.tape_scrub_streaming;
+        self.shell.tape_ff_rocker_held = false;
+        self.shell.tape_rew_rocker_held = false;
+        self.shell.tape_scrub_dir = 0;
+        self.shell.tape_scrub_held_secs = 0.0;
+        self.shell.tape_scrub_haptic_accum = 0.0;
+        let streamed = self.shell.tape_scrub_streaming;
+        self.shell.tape_scrub_streaming = false;
+        if streamed {
+            let dur = self.song().duration().max(0.001);
+            if let Ok(g) = self.player.lock() {
+                if let Some(p) = g.as_ref() {
+                    p.set_tape_scrub(0, 4.0, dur);
+                }
+            }
+            #[cfg(target_os = "android")]
+            crate::android_bt::tape_haptic_click();
+            self.sync_bg_deck();
+            self.save();
+            self.sync_os_media(true);
+        } else if was_scrub {
+            #[cfg(target_os = "android")]
+            crate::android_bt::tape_haptic_click();
+            let target = self.position;
+            self.jump(target);
+        }
     }
 
     /// Polls Tape-mode hardware Volume `+` / `−` patterns (Android) and PC keyboard shortcuts strictly on `Page::Tape`.
@@ -734,6 +805,9 @@ impl App {
         }
 
         if self.page != Tape || self.has_modal() || self.shell.searching || ctx.wants_keyboard_input() {
+            if self.shell.tape_scrub_dir != 0 || self.shell.tape_scrub_streaming {
+                self.tape_end_scrub();
+            }
             return;
         }
         let (k_plus_p, k_plus_r, k_minus_p, k_minus_r, k_eject, k_left, k_right, k_enter) =
@@ -791,18 +865,26 @@ impl App {
         let dur = self.song().duration().max(0.001);
         let frac = (self.position / dur).clamp(0.0, 1.0) as f32;
 
-        // 1. Target reel speed (rad/s): motor torque ramp-up on PLAY, 7x FF/REW whirl, smooth coast to stop!
+        // 1. Target reel speed (rad/s): motor torque ramp-up on PLAY, progressive real-world
+        //    FF/REW motor whirl (3.5x -> 18x), and authentic flywheel coast-down on release!
+        let live_scrub_speed = if self.shell.tape_scrub_dir != 0 {
+            self.shell.tape_scrub_held_secs += dt;
+            tape_scrub_speed(self.shell.tape_scrub_held_secs)
+        } else {
+            0.0
+        };
         let target_vel = if self.shell.tape_scrub_dir != 0 {
-            (self.shell.tape_scrub_dir as f32) * 16.5
+            let flutter = 1.0 + 0.045 * ((self.time * 42.0).sin() as f32);
+            (self.shell.tape_scrub_dir as f32) * (5.2 + live_scrub_speed * 1.15) * flutter
         } else if playing {
             2.45
         } else {
             0.0
         };
         let vel_rate = if target_vel.abs() > self.shell.tape_reel_vel.abs() {
-            9.5
+            if self.shell.tape_scrub_dir != 0 { 6.5 } else { 9.5 }
         } else {
-            6.8
+            5.4
         };
         self.shell.tape_reel_vel +=
             (target_vel - self.shell.tape_reel_vel) * (1.0 - (-vel_rate * dt).exp());
@@ -821,11 +903,51 @@ impl App {
         self.shell.tape_ribbon_phase =
             (self.shell.tape_ribbon_phase + self.shell.tape_reel_vel * 0.45 * dt).rem_euclid(1.0);
 
-        // Live FF / REW scrub position advance while button held >= 0.28s
+        // Live FF / REW scrub position & real-time Cue/Review audio sync while held!
         if self.shell.tape_scrub_dir != 0 {
-            let delta = (self.shell.tape_scrub_dir as f64) * 12.0 * (dt as f64);
-            let next_pos = (self.position + delta).clamp(0.0, dur);
-            self.position = next_pos;
+            let dir = self.shell.tape_scrub_dir;
+            let mut hit_boundary = false;
+            if self.shell.tape_scrub_streaming {
+                let mut still_streaming = false;
+                if let Ok(g) = self.player.lock() {
+                    if let Some(p) = g.as_ref() {
+                        p.set_tape_scrub(dir, live_scrub_speed, dur);
+                        still_streaming = true;
+                        if p.take_tape_boundary() != 0 {
+                            hit_boundary = true;
+                        }
+                    }
+                }
+                if !still_streaming {
+                    self.shell.tape_scrub_streaming = false;
+                }
+            }
+            if !self.shell.tape_scrub_streaming {
+                let delta = (dir as f64) * (live_scrub_speed as f64) * (dt as f64);
+                let next_pos = (self.position + delta).clamp(0.0, dur);
+                if (dir < 0 && next_pos <= 0.001 && self.position > 0.001)
+                    || (dir > 0 && next_pos >= dur - 0.01 && self.position < dur - 0.01)
+                {
+                    hit_boundary = true;
+                }
+                self.position = next_pos;
+            }
+            // Tactile rhythmic Android haptic reel-ticks that accelerate naturally with tape RPM!
+            #[cfg(target_os = "android")]
+            {
+                if hit_boundary {
+                    crate::android_bt::tape_haptic_click();
+                } else {
+                    let tick_period = (0.155 - (live_scrub_speed / 18.0) * 0.070).clamp(0.080, 0.155);
+                    self.shell.tape_scrub_haptic_accum += dt;
+                    if self.shell.tape_scrub_haptic_accum >= tick_period {
+                        self.shell.tape_scrub_haptic_accum -= tick_period;
+                        crate::android_bt::tape_haptic_click();
+                    }
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = hit_boundary;
         }
 
         // 2. Mechanical spring button depressions, tap kicks, volume slider glide, & hinged door animation
@@ -1336,7 +1458,7 @@ impl App {
             }
         }
 
-        // FF / REW tap-skip vs press-and-hold high-speed whirl scrub!
+        // FF / REW tap-skip vs press-and-hold real-world Cue/Review whirl scrub!
         if p_pressed {
             if let Some(pos) = p_pos {
                 if ff_hit.contains(pos) {
@@ -1348,35 +1470,35 @@ impl App {
         }
         if p_down {
             if let Some(t0) = self.shell.tape_ff_held_since {
-                if self.time - t0 >= 0.28 {
-                    self.shell.tape_scrub_dir = 1;
+                if self.time - t0 >= 0.22 {
+                    self.tape_begin_scrub(1, false);
                 }
             } else if let Some(t0) = self.shell.tape_rew_held_since {
-                if self.time - t0 >= 0.28 {
-                    self.shell.tape_scrub_dir = -1;
+                if self.time - t0 >= 0.22 {
+                    self.tape_begin_scrub(-1, false);
                 }
             }
         }
         if p_released || !p_down {
             if let Some(t0) = self.shell.tape_ff_held_since.take() {
-                if self.time - t0 < 0.28 && self.shell.tape_scrub_dir == 0 {
+                if self.time - t0 < 0.22 && self.shell.tape_scrub_dir == 0 {
+                    #[cfg(target_os = "android")]
+                    crate::android_bt::tape_haptic_click();
                     self.shell.tape_ff_kick = 1.0;
                     self.step("next");
                 } else {
-                    let target = self.position;
-                    self.jump(target);
+                    self.tape_end_scrub();
                 }
-                self.shell.tape_scrub_dir = 0;
             }
             if let Some(t0) = self.shell.tape_rew_held_since.take() {
-                if self.time - t0 < 0.28 && self.shell.tape_scrub_dir == 0 {
+                if self.time - t0 < 0.22 && self.shell.tape_scrub_dir == 0 {
+                    #[cfg(target_os = "android")]
+                    crate::android_bt::tape_haptic_click();
                     self.shell.tape_rew_kick = 1.0;
                     self.step("prev");
                 } else {
-                    let target = self.position;
-                    self.jump(target);
+                    self.tape_end_scrub();
                 }
-                self.shell.tape_scrub_dir = 0;
             }
         }
 
@@ -1796,5 +1918,23 @@ mod tape_tests {
         assert_eq!(t4, Noise::Off);
         assert_eq!(saved4, None);
         assert_eq!(l4, "HOT LINE · Ambient Off");
+    }
+
+    #[test]
+    fn tape_scrub_speed_ramps_progressively_and_caps_cleanly() {
+        let s0 = tape_scrub_speed(0.0);
+        let s1 = tape_scrub_speed(0.55);
+        let s2 = tape_scrub_speed(1.50);
+        let s3 = tape_scrub_speed(3.50);
+        assert!((s0 - 3.5).abs() < 0.05);
+        assert!((s1 - 6.0).abs() < 0.05);
+        assert!((s2 - 11.5).abs() < 0.05);
+        assert!((s3 - 18.0).abs() < 0.05);
+        let mut prev = s0;
+        for i in 1..=60 {
+            let cur = tape_scrub_speed(i as f32 * 0.06);
+            assert!(cur >= prev - 1e-5 && cur <= 18.01);
+            prev = cur;
+        }
     }
 }

@@ -833,6 +833,9 @@ struct Shell {
     tape_ff_held_since: Option<f64>,
     tape_rew_held_since: Option<f64>,
     tape_scrub_dir: i8,
+    tape_scrub_held_secs: f32,
+    tape_scrub_haptic_accum: f32,
+    tape_scrub_streaming: bool,
     tape_vol_dragging: bool,
 }
 impl Shell {
@@ -1173,6 +1176,9 @@ impl Shell {
             tape_ff_held_since: None,
             tape_rew_held_since: None,
             tape_scrub_dir: 0,
+            tape_scrub_held_secs: 0.0,
+            tape_scrub_haptic_accum: 0.0,
+            tape_scrub_streaming: false,
             tape_vol_dragging: false,
         }
     }

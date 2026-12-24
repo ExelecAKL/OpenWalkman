@@ -27,6 +27,7 @@ mod library;
 mod lyrics;
 mod peripheral;
 mod playback;
+mod tape_sfx;
 mod updater;
 #[cfg(any(windows, target_os = "android"))]
 mod xm;

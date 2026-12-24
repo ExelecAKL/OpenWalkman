@@ -420,9 +420,41 @@ impl<R: Read + Seek> Dsd<R> {
         self.pcm_rate
     }
 
+    pub fn channels(&self) -> usize {
+        self.h.channels
+    }
+
+    /// Fast in-place seek without rebuilding the DSD decimation table.
+    pub fn seek(&mut self, start: f64) -> std::io::Result<()> {
+        let stride = self.h.rate as u64 / self.pcm_rate as u64;
+        let frame = ((start.max(0.0) * self.pcm_rate as f64) as u64).min(self.h.samples / stride);
+        let byte = frame * stride / 8;
+        let block = self.h.block as u64;
+        self.file.seek(SeekFrom::Start(
+            self.h.data + byte / block * block * self.h.channels as u64,
+        ))?;
+        self.offset = if byte % block != 0 {
+            self.file.read_exact(&mut self.buf)?;
+            (byte % block) as usize
+        } else {
+            self.h.block
+        };
+        for hist in &mut self.history {
+            hist.fill(0x69);
+        }
+        self.head = 0;
+        self.remaining = (self.h.samples / stride).saturating_sub(frame);
+        Ok(())
+    }
+
     pub fn decode(&mut self, out: &mut Vec<f32>) -> std::io::Result<()> {
-        let n = self.table.len();
         let chunk = (self.pcm_rate as u64 / 4).max(4096);
+        self.decode_frames(out, chunk as usize)
+    }
+
+    pub fn decode_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> std::io::Result<()> {
+        let n = self.table.len();
+        let chunk = max_frames.max(1) as u64;
         let bytes_per_pcm = self.h.rate / self.pcm_rate / 8;
         for _ in 0..self.remaining.min(chunk) {
             for _ in 0..bytes_per_pcm {

@@ -36,6 +36,22 @@ fn push_unique_joined(tag: &lofty::tag::Tag, key: &ItemKey) -> Option<String> {
     (!vals.is_empty()).then(|| vals.join(", "))
 }
 
+/// Ranks embedded lyrics by synchronization richness so enhanced/synced tags always win
+/// over plain unsynced lyrics when both exist in the same audio file.
+fn lyrics_richness(s: &str) -> u8 {
+    let has_word = s.contains('<') && s.contains('>') && s.contains(':');
+    let has_line = s.contains('[') && s.contains(']') && s.contains(':');
+    if has_word && has_line {
+        3
+    } else if has_word {
+        3
+    } else if has_line {
+        2
+    } else {
+        1
+    }
+}
+
 fn first_non_empty(tag: &lofty::tag::Tag, keys: &[ItemKey]) -> Option<String> {
     for k in keys {
         if let Some(s) = tag.get_string(k).map(str::trim).filter(|s| !s.is_empty()) {
@@ -174,8 +190,40 @@ fn extract_tag_fields(tag: &lofty::tag::Tag, info: &mut Value, art: &mut Vec<u8>
     if let Some(rg_ap) = first_non_empty(tag, &[ItemKey::ReplayGainAlbumPeak]) {
         info["rg_album_peak"] = json!(rg_ap);
     }
-    // Check custom/unknown keys (e.g. Vorbis/ID3 TXXX DYNAMIC RANGE / DR / VENDOR)
+    // Check custom/unknown keys (e.g. Vorbis/ID3 TXXX DYNAMIC RANGE / DR / VENDOR / SYNCEDLYRICS / ELRC)
+    let mut best_lyrics: Option<(u8, String)> = tag
+        .get_string(&ItemKey::Lyrics)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| (lyrics_richness(s), s.to_owned()));
     for item in tag.items() {
+        if let Some(val) = item.value().text().map(str::trim).filter(|s| !s.is_empty()) {
+            let is_lyric_key = matches!(item.key(), ItemKey::Lyrics)
+                || matches!(item.key(), ItemKey::Unknown(k) if {
+                    let ku = k.to_ascii_uppercase();
+                    matches!(
+                        ku.as_str(),
+                        "LYRICS"
+                            | "SYNCEDLYRICS"
+                            | "SYNCED_LYRICS"
+                            | "SYNCED LYRICS"
+                            | "ELRC"
+                            | "LRC"
+                            | "LYRICS_ENHANCED"
+                            | "UNSYNCEDLYRICS"
+                            | "UNSYNCED LYRICS"
+                            | "UNSYNCED_LYRICS"
+                            | "LYRICS:SYNCED"
+                    ) || ku.starts_with("LYRICS:")
+                        || ku.ends_with("LYRICS")
+                });
+            if is_lyric_key {
+                let rank = lyrics_richness(val);
+                if best_lyrics.as_ref().is_none_or(|(r, _)| rank > *r) {
+                    best_lyrics = Some((rank, val.to_owned()));
+                }
+            }
+        }
         if let ItemKey::Unknown(k) = item.key() {
             let ku = k.to_ascii_uppercase();
             if let Some(val) = item.value().text().map(str::trim).filter(|s| !s.is_empty()) {
@@ -195,7 +243,7 @@ fn extract_tag_fields(tag: &lofty::tag::Tag, info: &mut Value, art: &mut Vec<u8>
             }
         }
     }
-    if let Some(l) = tag.get_string(&ItemKey::Lyrics) {
+    if let Some((_, l)) = best_lyrics {
         info["lyrics"] = json!(l);
     }
     if let Some(pic) = tag
