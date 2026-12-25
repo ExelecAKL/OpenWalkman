@@ -179,38 +179,213 @@ impl AudioFilter {
             Self::Favorites => s.favorite,
         }
     }
+    fn matches_remote(self, item: &crate::connect::RemoteLibraryItem) -> bool {
+        let fmt = item.format.to_ascii_uppercase();
+        let is_dsd = item.bits == 1 || fmt.contains("DSD");
+        match self {
+            Self::All => true,
+            Self::HiRes => item.hires || is_dsd,
+            Self::Lossless => {
+                item.bits > 0
+                    || is_dsd
+                    || fmt.contains("FLAC")
+                    || fmt.contains("WAV")
+                    || fmt.contains("ALAC")
+                    || fmt.contains("AIFF")
+            }
+            Self::Dsd => is_dsd,
+            Self::Favorites => false,
+        }
+    }
 }
 
-fn song_quality_score(s: &Song) -> u64 {
-    let bits = s.bits() as u64;
-    let rate = s.info["rate"].as_f64().unwrap_or(0.0).max(0.0) as u64;
-    let bitrate = s.info["bitrate"].as_u64().unwrap_or(0);
-    let tier: u64 = if bits == 1 || s.info["format"].as_str() == Some("DSD") {
-        4 // 1-bit Native DSD
-    } else if s.info["hires"] == true {
-        3 // Hi-Res PCM (>= 24-bit or > 48 kHz)
-    } else if bits >= 16 {
-        2 // CD-quality Lossless PCM
-    } else {
-        1 // Lossy
-    };
-    (tier << 48) | ((bits.min(64)) << 40) | (rate.min(20_000_000) << 12) | bitrate.min(4095)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BrowseEntry {
+    Local(usize),
+    Remote(usize),
+}
+
+impl BrowseEntry {
+    fn local_id(self) -> Option<usize> {
+        match self {
+            Self::Local(id) => Some(id),
+            Self::Remote(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
 struct RowCache {
-    key: (u8, usize, u8, bool, u8, String, &'static str, String, u64),
-    items: Vec<usize>,
+    key: (u8, usize, u8, bool, u8, String, &'static str, String, u64, u64),
+    items: Vec<BrowseEntry>,
     people: Vec<String>,
     counts: Vec<usize>,
+    group_labels: Vec<String>,
 }
+
+#[derive(Clone)]
+struct LyricRowSpan {
+    char_start: usize,
+    char_end: usize,
+    y_min: f32,
+    y_max: f32,
+    x_min: f32,
+    x_max: f32,
+}
+
+#[derive(Clone)]
+struct LyricLineCache {
+    offset: f32,
+    galley: std::sync::Arc<text::Galley>,
+    height: f32,
+    total_chars: usize,
+    word_char_counts: Vec<usize>,
+    rows: Vec<LyricRowSpan>,
+}
+
 #[derive(Default)]
 struct LyricCache {
     song_id: usize,
     line_count: usize,
     scale_bits: u32,
-    layouts: Vec<(f32, std::sync::Arc<text::Galley>, f32)>,
+    layouts: Vec<LyricLineCache>,
     total: f32,
+}
+
+/// Single-authority unified shared queue owned by whichever Walkman is actively outputting audio.
+/// Eliminates queue conflicts across local + partner songs, Next/Prev, auto-advance, and handovers.
+#[derive(Clone, Debug, Default)]
+struct SharedPlayQueue {
+    items: Vec<crate::connect::RemoteQueueItem>,
+    order: Vec<usize>,
+    index: usize,
+    shuffled: bool,
+    repeat: u8,
+    seed: u32,
+    rev: u64,
+}
+
+impl SharedPlayQueue {
+    fn from_items(
+        items: Vec<crate::connect::RemoteQueueItem>,
+        current_index: usize,
+        shuffled: bool,
+        repeat: u8,
+    ) -> Self {
+        let len = items.len();
+        let order: Vec<usize> = (0..len).collect();
+        let index = if len == 0 { 0 } else { current_index.min(len - 1) };
+        Self {
+            items,
+            order,
+            index,
+            shuffled,
+            repeat: repeat.min(2),
+            seed: 4711,
+            rev: 1,
+        }
+    }
+
+    fn current(&self) -> Option<&crate::connect::RemoteQueueItem> {
+        let slot = *self.order.get(self.index)?;
+        self.items.get(slot)
+    }
+
+    fn ordered_items(&self) -> Vec<crate::connect::RemoteQueueItem> {
+        self.order
+            .iter()
+            .enumerate()
+            .filter_map(|(qi, &slot)| {
+                let mut it = self.items.get(slot)?.clone();
+                it.queue_index = qi;
+                it.is_current = qi == self.index;
+                Some(it)
+            })
+            .collect()
+    }
+
+    fn shuffle_order(&mut self) {
+        if self.order.len() < 2 {
+            return;
+        }
+        let idx = self.index.min(self.order.len() - 1);
+        self.order.swap(0, idx);
+        self.index = 0;
+        let mut r = self.seed.max(1);
+        for i in (2..self.order.len()).rev() {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            self.order.swap(i, 1 + (r as usize % i));
+        }
+        self.seed = r.max(1);
+    }
+
+    fn toggle_shuffle(&mut self) {
+        let cur_slot = self.order.get(self.index).copied();
+        self.shuffled = !self.shuffled;
+        if self.shuffled {
+            self.shuffle_order();
+        } else {
+            self.order = (0..self.items.len()).collect();
+            if let Some(cs) = cur_slot {
+                self.index = cs.min(self.order.len().saturating_sub(1));
+            }
+        }
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    fn cycle_repeat(&mut self) {
+        self.repeat = (self.repeat + 1) % 3;
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    fn step_next(&mut self, from_end: bool) -> Option<crate::connect::RemoteQueueItem> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let next_idx = if from_end && self.repeat == 2 {
+            self.index
+        } else if self.index + 1 < self.order.len() {
+            self.index + 1
+        } else if !from_end || self.repeat == 1 {
+            if self.shuffled && self.order.len() > 2 {
+                self.shuffle_order();
+                self.order.rotate_left(1);
+            }
+            0
+        } else {
+            return None;
+        };
+        self.index = next_idx;
+        self.rev = self.rev.wrapping_add(1);
+        self.current().cloned()
+    }
+
+    fn step_prev(&mut self, cur_sec: f64) -> Option<(crate::connect::RemoteQueueItem, bool)> {
+        if self.order.is_empty() {
+            return None;
+        }
+        if cur_sec > 3.0 {
+            return self.current().cloned().map(|it| (it, true));
+        }
+        self.index = if self.index > 0 {
+            self.index - 1
+        } else {
+            self.order.len() - 1
+        };
+        self.rev = self.rev.wrapping_add(1);
+        self.current().cloned().map(|it| (it, false))
+    }
+
+    fn select_queue_index(&mut self, qi: usize) -> Option<crate::connect::RemoteQueueItem> {
+        if qi >= self.order.len() {
+            return None;
+        }
+        self.index = qi;
+        self.rev = self.rev.wrapping_add(1);
+        self.current().cloned()
+    }
 }
 #[derive(Clone, Copy, Debug)]
 struct QueueDrag {
@@ -489,6 +664,7 @@ struct BackgroundDeck {
     live_id: Option<usize>,
     live_index: Option<usize>,
     queue_dirty: bool,
+    bg_volume_dirty: Option<u8>,
 }
 
 impl Default for BackgroundDeck {
@@ -508,6 +684,7 @@ impl Default for BackgroundDeck {
             live_id: None,
             live_index: None,
             queue_dirty: false,
+            bg_volume_dirty: None,
         }
     }
 }
@@ -656,6 +833,29 @@ impl BackgroundDeck {
         self.live_index = Some(target_idx);
         self.queue_dirty = true;
         Some((self.tracks.get(&target_id)?.clone(), 0.0))
+    }
+    fn select_queue_index(&mut self, qi: usize) -> Option<BgTrackInfo> {
+        let id = *self.order.get(qi)?;
+        let info = self.tracks.get(&id)?.clone();
+        self.index = qi;
+        self.preload_index = qi;
+        self.saved_position = 0.0;
+        self.live_id = Some(id);
+        self.live_index = Some(qi);
+        self.queue_dirty = true;
+        Some(info)
+    }
+    fn select_track_id(&mut self, id: usize) -> Option<BgTrackInfo> {
+        let info = self.tracks.get(&id)?.clone();
+        if let Some(qi) = self.order.iter().position(|&x| x == id) {
+            self.index = qi;
+            self.preload_index = qi;
+            self.live_index = Some(qi);
+        }
+        self.saved_position = 0.0;
+        self.live_id = Some(id);
+        self.queue_dirty = true;
+        Some(info)
     }
 }
 
@@ -871,7 +1071,7 @@ struct Shell {
     gamepad_confirm_pending: bool,
     #[cfg(windows)]
     gamepad_clear_focus_next: bool,
-    connect: crate::connect::ConnectHost,
+    connect: Arc<crate::connect::ConnectHost>,
     connect_enabled: bool,
     connect_device_id: String,
     connect_device_name: String,
@@ -879,7 +1079,9 @@ struct Shell {
     connect_selected_peer: Option<String>,
     connect_peer_states: HashMap<String, (crate::connect::RemotePlaybackState, std::time::Instant)>,
     connect_peer_covers: HashMap<String, (String, TextureHandle)>,
+    connect_peer_library: (String, String, u64, Vec<crate::connect::RemoteLibraryItem>),
     connect_remote_queue: (String, Vec<crate::connect::RemoteQueueItem>, usize),
+    connect_shared_queue: Option<SharedPlayQueue>,
     connect_manual_ip: String,
     connect_manual_open: bool,
     connect_consent_queue: std::collections::VecDeque<crate::connect::IncomingConsent>,
@@ -894,6 +1096,8 @@ struct Shell {
     connect_swap_gen: u64,
     connect_swap_grace: Option<(String, std::time::Instant, String, bool)>,
     connect_end: f32,
+    lyric_smooth_pos: f64,
+    lyric_smooth_at: f64,
 }
 impl Shell {
     fn new(ctx: &Context, lib: &Library, opts: &mut Options) -> Self {
@@ -1066,24 +1270,41 @@ impl Shell {
             .join("Walkman Connect");
         let connect_fallback_save_dir = lib.folder.join("Music").join("Walkman Connect");
         let connect_wake_ctx = ctx.clone();
-        let connect = crate::connect::ConnectHost::start(
-            crate::connect::ConnectConfig {
-                device_id: connect_device_id.clone(),
-                device_name: connect_device_name.clone(),
-                enabled: connect_enabled && !preview_mode,
-                trusted_peers: connect_trusted.clone(),
-                save_dir: connect_save_dir,
-                fallback_save_dir: connect_fallback_save_dir,
-                cast_cache_dir: lib.folder.join("cast_cache"),
-                tcp_port: if preview_mode {
-                    0
-                } else {
-                    crate::connect::DEFAULT_TCP_PORT
-                },
-                enable_udp_discovery: !preview_mode,
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || connect_wake_ctx.request_repaint());
+        let connect_cfg = crate::connect::ConnectConfig {
+            device_id: connect_device_id.clone(),
+            device_name: connect_device_name.clone(),
+            app_version: crate::updater::APP_VERSION.to_owned(),
+            enabled: connect_enabled && !preview_mode,
+            trusted_peers: connect_trusted.clone(),
+            save_dir: connect_save_dir,
+            fallback_save_dir: connect_fallback_save_dir,
+            cast_cache_dir: lib.folder.join("cast_cache"),
+            remote_cover_path: lib.folder.join("connect_remote_cover.img"),
+            tcp_port: if preview_mode {
+                0
+            } else {
+                crate::connect::DEFAULT_TCP_PORT
             },
-            Arc::new(move || connect_wake_ctx.request_repaint()),
-        );
+            enable_udp_discovery: !preview_mode,
+            media_wake: (!preview_mode).then(|| media_wake.clone()),
+        };
+        #[cfg(target_os = "android")]
+        let connect = {
+            let host = android_audio_host();
+            let mut slot = host.connect.lock().unwrap();
+            if let Some(existing) = slot.as_ref() {
+                existing.set_on_wake(wake_cb);
+                existing.set_enabled(connect_enabled && !preview_mode);
+                existing.clone()
+            } else {
+                let created = Arc::new(crate::connect::ConnectHost::start(connect_cfg, wake_cb));
+                *slot = Some(created.clone());
+                created
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        let connect = Arc::new(crate::connect::ConnectHost::start(connect_cfg, wake_cb));
         Self {
             ready: saved["setup"].as_bool().unwrap_or(false),
             wide: false,
@@ -1335,7 +1556,9 @@ impl Shell {
             connect_selected_peer: None,
             connect_peer_states: HashMap::new(),
             connect_peer_covers: HashMap::new(),
+            connect_peer_library: (String::new(), String::new(), 0, Vec::new()),
             connect_remote_queue: (String::new(), Vec::new(), 0),
+            connect_shared_queue: None,
             connect_manual_ip: String::new(),
             connect_manual_open: false,
             connect_consent_queue: Default::default(),
@@ -1350,6 +1573,8 @@ impl Shell {
             connect_swap_gen: 0,
             connect_swap_grace: None,
             connect_end: 620.0,
+            lyric_smooth_pos: 0.0,
+            lyric_smooth_at: 0.0,
         }
     }
 }

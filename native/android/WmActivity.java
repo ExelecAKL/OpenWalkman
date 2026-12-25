@@ -240,7 +240,9 @@ public class WmActivity extends NativeActivity {
         final byte[] artBytes,
         final boolean artChanged,
         final boolean shuffled,
-        final int repeatMode
+        final int repeatMode,
+        final boolean isRemote,
+        final boolean connectKeepAlive
     ) {
         if (rawCtx == null) {
             return;
@@ -248,7 +250,8 @@ public class WmActivity extends NativeActivity {
         // The service serializes session state and cover invalidation independently
         // of the Activity lifetime. A null cover on a new track clears widget_cover.jpg.
         WmMediaService.publish(rawCtx.getApplicationContext(), trackId, title, artist, album,
-            format, playing, posMs, durMs, artBytes, artChanged, shuffled, repeatMode);
+            format, playing, posMs, durMs, artBytes, artChanged, shuffled, repeatMode,
+            isRemote, connectKeepAlive);
     }
 
     public void updateMediaNotification(
@@ -263,7 +266,7 @@ public class WmActivity extends NativeActivity {
         final int repeatMode
     ) {
         updateMediaNotificationFromContext(getApplicationContext(), -1L, title, artist, "",
-            format, playing, posMs, durMs, artBytes, true, shuffled, repeatMode);
+            format, playing, posMs, durMs, artBytes, true, shuffled, repeatMode, false, false);
     }
 
     public void pickFolder() {

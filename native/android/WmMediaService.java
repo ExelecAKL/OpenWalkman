@@ -18,6 +18,7 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -64,11 +65,12 @@ public class WmMediaService extends Service {
     private static final class State {
         final long trackId, position, duration, measuredAt;
         final String title, artist, album, format;
-        final boolean playing, shuffled;
+        final boolean playing, shuffled, isRemote, connectKeepAlive;
         final int repeat;
 
         State(long id, String title, String artist, String album, String format,
-              boolean playing, long position, long duration, boolean shuffled, int repeat) {
+              boolean playing, long position, long duration, boolean shuffled, int repeat,
+              boolean isRemote, boolean connectKeepAlive) {
             trackId = id;
             this.title = title == null || title.isEmpty() ? "Walkman" : title;
             this.artist = artist == null || artist.isEmpty() ? "Unknown artist" : artist;
@@ -80,6 +82,8 @@ public class WmMediaService extends Service {
             measuredAt = SystemClock.elapsedRealtime();
             this.shuffled = shuffled;
             this.repeat = Math.max(0, Math.min(2, repeat));
+            this.isRemote = isRemote;
+            this.connectKeepAlive = connectKeepAlive;
         }
 
         boolean sameTrack(State old) {
@@ -90,7 +94,8 @@ public class WmMediaService extends Service {
 
         boolean sameControls(State old) {
             return sameTrack(old) && playing == old.playing && shuffled == old.shuffled
-                && repeat == old.repeat;
+                && repeat == old.repeat && isRemote == old.isRemote
+                && connectKeepAlive == old.connectKeepAlive;
         }
     }
 
@@ -98,6 +103,7 @@ public class WmMediaService extends Service {
     private AudioManager audio;
     private AudioFocusRequest focus;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private boolean foreground;
     private boolean posted;
     private boolean haveFocus;
@@ -111,7 +117,7 @@ public class WmMediaService extends Service {
             clearStalePlayback(ctx);
             ctx.getSystemService(NotificationManager.class).cancel(NOTIF_ID);
         }
-        if (instance == null) start(ctx, latest != null && latest.playing);
+        if (instance == null) start(ctx, latest != null && (latest.playing || latest.connectKeepAlive));
     }
 
     private static void clearStalePlayback(Context ctx) {
@@ -139,14 +145,17 @@ public class WmMediaService extends Service {
 
     static void publish(Context ctx, long trackId, String title, String artist, String album,
                         String format, boolean playing, long position, long duration,
-                        byte[] art, boolean artChanged, boolean shuffled, int repeat) {
+                        byte[] art, boolean artChanged, boolean shuffled, int repeat,
+                        boolean isRemote, boolean connectKeepAlive) {
         State state = new State(trackId, title, artist, album, format, playing,
-            position, duration, shuffled, repeat);
+            position, duration, shuffled, repeat, isRemote, connectKeepAlive);
         MAIN.post(() -> {
             State old = latest;
             latest = state;
-            if (playing) showControls = true;
-            boolean replace = artChanged || old == null || old.trackId != trackId;
+            boolean keepAlive = playing || connectKeepAlive;
+            if (playing || isRemote) showControls = true;
+            boolean replace = artChanged || old == null || old.trackId != trackId
+                || old.isRemote != isRemote;
             if (replace) {
                 cover = null;
                 cachedCover = false;
@@ -156,8 +165,8 @@ public class WmMediaService extends Service {
             save(ctx, state);
             if (instance != null) {
                 instance.render(false);
-            } else if (playing || WmActivity.isForeground()) {
-                start(ctx, playing);
+            } else if (keepAlive || WmActivity.isForeground()) {
+                start(ctx, keepAlive);
             }
             updateWidgets(ctx, replace || !state.sameControls(old));
         });
@@ -273,7 +282,7 @@ public class WmMediaService extends Service {
     }
 
     static void dismissPaused() {
-        if (latest == null || latest.playing) return;
+        if (latest == null || latest.playing || latest.connectKeepAlive) return;
         showControls = false;
         if (instance != null) {
             MAIN.removeCallbacks(instance.demote);
@@ -336,6 +345,14 @@ public class WmMediaService extends Service {
             wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wm:playback");
             wakeLock.setReferenceCounted(false);
         }
+        WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wifi != null) {
+            int mode = Build.VERSION.SDK_INT >= 29
+                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            wifiLock = wifi.createWifiLock(mode, "wm:connect_wifi");
+            wifiLock.setReferenceCounted(false);
+        }
         session = new MediaSession(this, "WalkmanSession");
         session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
             | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
@@ -382,18 +399,17 @@ public class WmMediaService extends Service {
             return START_NOT_STICKY;
         }
         render(intent != null && intent.getBooleanExtra("foreground", false));
-        return foreground && latest.playing ? START_STICKY : START_NOT_STICKY;
+        return foreground && (latest.playing || latest.connectKeepAlive) ? START_STICKY : START_NOT_STICKY;
     }
 
     @Override public void onTaskRemoved(Intent intent) {
-        // stopWithTask=false keeps the live audio host. A paused card must not
-        // be promoted again just because the user dismissed the Activity.
-        if (latest != null && latest.playing && !foreground) render(true);
+        // stopWithTask=false keeps the live audio host & Walkman Connect alive when withdrawn!
+        if (latest != null && (latest.playing || latest.connectKeepAlive) && !foreground) render(true);
         super.onTaskRemoved(intent);
     }
 
     private final Runnable demote = () -> {
-        if (instance == this && foreground && latest != null && !latest.playing) {
+        if (instance == this && foreground && latest != null && !latest.playing && !latest.connectKeepAlive) {
             stopForeground(STOP_FOREGROUND_DETACH);
             foreground = false;
         }
@@ -436,7 +452,8 @@ public class WmMediaService extends Service {
         displayed = s;
         displayedCover = cover;
 
-        if ((s.playing || foregroundStart) && !foreground) {
+        boolean keepAlive = s.playing || s.connectKeepAlive;
+        if ((keepAlive || foregroundStart) && !foreground) {
             try {
                 Notification card = notification(s);
                 if (Build.VERSION.SDK_INT >= 29) {
@@ -448,7 +465,7 @@ public class WmMediaService extends Service {
                 posted = true;
             } catch (RuntimeException denied) {
                 Log.w(TAG, "Cannot enter media playback foreground", denied);
-                if (s.playing) WmActivity.enqueueMediaCommand("pause");
+                if (s.playing && !s.isRemote) WmActivity.enqueueMediaCommand("pause");
                 if (foregroundStart) stopSelf();
                 return;
             }
@@ -456,24 +473,31 @@ public class WmMediaService extends Service {
             posted = notify(this, notification(s));
         }
 
-        if (s.playing) {
+        if (keepAlive) {
             MAIN.removeCallbacks(demote);
-            // targetSdk 35 requires a visible app or foreground service first.
-            if (!haveFocus && !resumeOnGain) {
-                try {
-                    haveFocus = audio != null && audio.requestAudioFocus(focus)
-                        == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-                } catch (RuntimeException failure) {
-                    Log.w(TAG, "Audio focus unavailable", failure);
+            if (s.playing && !s.isRemote) {
+                // targetSdk 35 requires a visible app or foreground service first.
+                if (!haveFocus && !resumeOnGain) {
+                    try {
+                        haveFocus = audio != null && audio.requestAudioFocus(focus)
+                            == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                    } catch (RuntimeException failure) {
+                        Log.w(TAG, "Audio focus unavailable", failure);
+                    }
+                    if (!haveFocus) {
+                        WmActivity.enqueueMediaCommand("pause");
+                        return;
+                    }
                 }
-                if (!haveFocus) {
-                    WmActivity.enqueueMediaCommand("pause");
-                    return;
-                }
+            } else {
+                // In Remote Controller Mode (or paused Connect standby), never steal phone AudioFocus!
+                if (!resumeOnGain) releaseFocus();
             }
             if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(6L * 60 * 60 * 1000);
+            if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
         } else {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
             if (!resumeOnGain) releaseFocus();
             if (foreground && (controlsChanged || foregroundStart)) {
                 MAIN.removeCallbacks(demote);
@@ -520,7 +544,7 @@ public class WmMediaService extends Service {
             .setDeleteIntent(WmMediaButtonReceiver.actionIntent(this, ACTION_DISMISS, 18))
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setOngoing(s.playing).setOnlyAlertOnce(true).setShowWhen(false)
+            .setOngoing(s.playing || s.connectKeepAlive).setOnlyAlertOnce(true).setShowWhen(false)
             .setColor(0xFFE5C486)
             .addAction(action(shuffleIcon(s), shuffleLabel(s), ACTION_SHUFFLE, 14))
             .addAction(action(R.drawable.ic_notif_prev, "Previous", ACTION_PREV, 11))
@@ -563,6 +587,7 @@ public class WmMediaService extends Service {
         startPending = false;
         releaseFocus();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         if (session != null) {
             session.setActive(false);
             session.release();

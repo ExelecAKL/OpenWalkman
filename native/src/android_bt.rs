@@ -910,6 +910,8 @@ pub fn update_media_notification(
     art_changed: bool,
     shuffled: bool,
     repeat_mode: u8,
+    is_remote: bool,
+    connect_keep_alive: bool,
 ) {
     let _ = java_process(|e, app_ctx, cls| {
         let j_title = e.new_string(title)?;
@@ -923,7 +925,7 @@ pub fn update_media_notification(
         e.call_static_method(
             cls,
             "updateMediaNotificationFromContext",
-            "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ[BZZI)V",
+            "(Landroid/content/Context;JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ[BZZIZZ)V",
             &[
                 JValue::Object(app_ctx),
                 JValue::Long(track_id),
@@ -938,6 +940,8 @@ pub fn update_media_notification(
                 JValue::Bool(u8::from(art_changed)),
                 JValue::Bool(u8::from(shuffled)),
                 JValue::Int(i32::from(repeat_mode.min(2))),
+                JValue::Bool(u8::from(is_remote)),
+                JValue::Bool(u8::from(connect_keep_alive)),
             ],
         )?;
         Ok(())

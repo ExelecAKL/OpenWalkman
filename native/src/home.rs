@@ -3,31 +3,78 @@ const TRANSFER_COUNT: usize = 50;
 impl App {
     fn home_counts(&mut self) -> [usize; 8] {
         let songs = &self.lib.songs;
+        let peer_items = if self.active_handover_partner().is_some() {
+            &self.shell.connect_peer_library.3[..]
+        } else {
+            &[]
+        };
+        let total_tag = songs.len() ^ (peer_items.len() << 20);
         if let Some((n, mut counts)) = self.shell.counts {
-            if n == songs.len() {
+            if n == total_tag {
                 counts[4] = self.shell.lists.len() + 2;
                 return counts;
             }
         }
-        let unique = |key: &str| {
-            songs
-                .iter()
-                .map(|s| s.text(key))
-                .collect::<HashSet<_>>()
-                .len()
-        };
+        // Quality-first deduplicated merged track count when connected!
+        let mut seen_tracks: HashMap<(String, String), (bool, String, String, String)> =
+            HashMap::with_capacity(songs.len() + peer_items.len());
+        for s in songs {
+            let k = (
+                crate::connect::normalize_track_key(s.text("title")),
+                crate::connect::normalize_track_key(s.text("artist")),
+            );
+            seen_tracks.insert(
+                k,
+                (
+                    s.info["hires"] == true || s.bits() == 1,
+                    s.text("album").to_owned(),
+                    s.text("artist").to_owned(),
+                    s.text("genre").to_owned(),
+                ),
+            );
+        }
+        for ri in peer_items {
+            let k = (
+                crate::connect::normalize_track_key(&ri.title),
+                crate::connect::normalize_track_key(&ri.artist),
+            );
+            let ri_hires = ri.hires || ri.bits == 1;
+            seen_tracks
+                .entry(k)
+                .and_modify(|e| {
+                    if ri_hires {
+                        e.0 = true;
+                    }
+                })
+                .or_insert_with(|| {
+                    (ri_hires, ri.album.clone(), ri.artist.clone(), ri.genre.clone())
+                });
+        }
+        let albums_n = seen_tracks
+            .values()
+            .filter(|(_, a, _, _)| !a.is_empty())
+            .map(|(_, a, _, _)| a.to_lowercase())
+            .collect::<HashSet<_>>()
+            .len();
+        let artists_n = seen_tracks
+            .values()
+            .flat_map(|(_, _, ar, _)| credits(ar).into_iter().map(|v| v.to_lowercase()))
+            .collect::<HashSet<_>>()
+            .len();
+        let genres_n = seen_tracks
+            .values()
+            .filter(|(_, _, _, g)| !g.is_empty())
+            .map(|(_, _, _, g)| g.to_lowercase())
+            .collect::<HashSet<_>>()
+            .len();
+        let hires_n = seen_tracks.values().filter(|(hr, ..)| *hr).count();
         let counts = [
-            songs.len(),
-            unique("album"),
-            songs
-                .iter()
-                .flat_map(|s| credits(s.text("artist")))
-                .map(|v| v.to_lowercase())
-                .collect::<HashSet<_>>()
-                .len(),
-            unique("genre"),
+            seen_tracks.len(),
+            albums_n,
+            artists_n,
+            genres_n,
             self.shell.lists.len() + 2,
-            songs.iter().filter(|s| s.info["hires"] == true).count(),
+            hires_n,
             songs
                 .iter()
                 .filter(|s| !s.path.starts_with(self.lib.root.join("demo")))
@@ -39,7 +86,7 @@ impl App {
                 .collect::<HashSet<_>>()
                 .len(),
         ];
-        self.shell.counts = Some((songs.len(), counts));
+        self.shell.counts = Some((total_tag, counts));
         counts
     }
     fn open_group(&mut self, page: Page) {

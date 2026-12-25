@@ -58,6 +58,7 @@ struct AndroidAudioHost {
     bg_deck: std::sync::Arc<std::sync::Mutex<BackgroundDeck>>,
     media_wake: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     ui_ctx: std::sync::Arc<std::sync::Mutex<Option<Context>>>,
+    connect: std::sync::Mutex<Option<std::sync::Arc<crate::connect::ConnectHost>>>,
     tape_active: std::sync::atomic::AtomicBool,
     supervisor_started: std::sync::Once,
 }
@@ -76,6 +77,7 @@ fn android_audio_host() -> &'static AndroidAudioHost {
             bg_deck: std::sync::Arc::new(std::sync::Mutex::new(BackgroundDeck::default())),
             media_wake: wake,
             ui_ctx: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            connect: std::sync::Mutex::new(None),
             tape_active: std::sync::atomic::AtomicBool::new(false),
             supervisor_started: std::sync::Once::new(),
         }
@@ -612,13 +614,20 @@ impl App {
                     app.route = "Shared PCM · 48000 Hz · DSD64 Remastering · Kaiser FIR".into();
                     app.codec = "LDAC".into();
                 }
+                "lyrics" | "wide-lyrics" => {
+                    let sample_elrc = concat!(
+                        "[00:00.00]<00:00.00>Golden <00:00.42>light <00:00.82>across <00:01.20>the <00:01.40>midnight <00:01.95>wire\n",
+                        "[00:02.20]<00:02.20>Every <00:02.55>syllable <00:03.05>is <00:03.28>drifting <00:03.78>smooth <00:04.20>and <00:04.45>warm\n",
+                        "[00:05.10]<00:05.10>Holding <00:05.55>every <00:05.95>whisper <00:06.45>in <00:06.68>a <00:06.85>velvet <00:07.35>haze\n",
+                        "[00:08.00]<00:08.00>Streaming <00:08.50>pure <00:08.90>and <00:09.15>quiet <00:09.65>through <00:10.05>the <00:10.25>dark\n"
+                    );
+                    app.lines = crate::lyrics::parse(sample_elrc, 12.0);
+                    app.has_session = true;
+                    app.position = 3.56;
+                }
                 "wide-connect-remote" | "connect-remote" => {
                     let partner_id = "wm-preview-partner".to_owned();
-                    let partner_name = if target == "wide-connect-remote" {
-                        "itel S666LN".to_owned()
-                    } else {
-                        "ACCHANJURINA (PC)".to_owned()
-                    };
+                    let partner_name = "itel S666LN".to_owned();
                     let (title, artist, album, format, dur) = if !app.lib.songs.is_empty() {
                         let s = &app.lib.songs[app.id];
                         (
@@ -792,6 +801,30 @@ impl App {
                     }
                 } else {
                     app.sync_bg_deck();
+                }
+                // Reattach to an active Walkman Connect remote session seamlessly if WmActivity
+                // was swiped/recreated while controlling PC in the background!
+                let mirror = app.shell.connect.remote_mirror_snapshot();
+                if let Some(peer) = mirror.active_peer {
+                    let tup = (
+                        peer.device_id.clone(),
+                        peer.name.clone(),
+                        peer.ip.clone(),
+                        peer.tcp_port,
+                    );
+                    app.shell.connect_active_output = Some(tup.clone());
+                    app.shell.connect_linked_peer = Some(tup);
+                    app.shell.connect_selected_peer = Some(peer.device_id.clone());
+                    if mirror.state.has_session && !mirror.state.title.is_empty() {
+                        app.shell
+                            .connect_peer_states
+                            .insert(peer.device_id.clone(), (mirror.state, mirror.received_at));
+                    }
+                    app.has_session = true;
+                    app.shell.intro = None;
+                    app.page = Now;
+                    app.from_page = Home;
+                    app.shell.connect.fetch_peer_library(peer);
                 }
                 let host = android_audio_host();
                 host.supervisor_started.call_once(|| {
@@ -1128,13 +1161,17 @@ impl App {
             deck.original = original;
         }
     }
+    #[allow(clippy::too_many_arguments, unused_variables)]
     fn push_os_media_info(
         info: &BgTrackInfo,
         playing: bool,
         pos_s: f64,
         shuffled: bool,
         repeat: u8,
+        is_remote: bool,
+        connect_keep_alive: bool,
         #[cfg(target_os = "android")] new_cover: bool,
+        #[cfg(target_os = "android")] art_override: Option<&[u8]>,
         #[cfg(windows)] win_tx: Option<&crate::win_media::MediaSender>,
     ) {
         #[cfg(windows)]
@@ -1155,9 +1192,14 @@ impl App {
         {
             // A missing cover on a new song clears the cache. A position-only update
             // leaves it alone and never copies a bitmap across JNI.
-            let art = (new_cover && !info.cover_path.as_os_str().is_empty())
+            let disk_art = (new_cover && art_override.is_none() && !info.cover_path.as_os_str().is_empty())
                 .then(|| std::fs::read(&info.cover_path).ok())
                 .flatten();
+            let final_art = if new_cover {
+                art_override.or(disk_art.as_deref())
+            } else {
+                None
+            };
             crate::android_bt::update_media_notification(
                 info.id as i64,
                 &info.title,
@@ -1167,14 +1209,16 @@ impl App {
                 playing,
                 (pos_s * 1000.0).round() as i64,
                 (info.duration * 1000.0).round() as i64,
-                art.as_deref(),
+                final_art,
                 new_cover,
                 shuffled,
                 repeat,
+                is_remote,
+                connect_keep_alive,
             );
         }
         #[cfg(not(any(windows, target_os = "android")))]
-        let _ = (info, playing, pos_s, shuffled, repeat);
+        let _ = (info, playing, pos_s, shuffled, repeat, is_remote, connect_keep_alive);
     }
 
     fn build_player_from_deck(
@@ -1361,6 +1405,7 @@ impl App {
         let wake = self.shell.media_wake.clone();
         let deck = self.shell.bg_deck.clone();
         let player_slot = self.player.clone();
+        let connect = self.shell.connect.clone();
         #[cfg(target_os = "android")]
         let ui_ctx = android_audio_host().ui_ctx.clone();
         #[cfg(target_os = "android")]
@@ -1374,7 +1419,9 @@ impl App {
             .name("wm-media-supervisor".into())
             .spawn(move || {
                 let mut seen_seq = None;
-                let mut last: Option<(BgTrackInfo, bool, f64, bool, u8, Instant)> = None;
+                let mut last: Option<(BgTrackInfo, bool, f64, bool, u8, bool, bool, String, Instant)> =
+                    None;
+                let mut last_bg_connect_push = Instant::now() - Duration::from_secs(1);
                 loop {
                     let signaled = {
                         let Ok(guard) = wake.0.lock() else { break };
@@ -1385,6 +1432,12 @@ impl App {
                         seen_seq = Some(*g);
                         changed
                     };
+                    #[cfg(target_os = "android")]
+                    let ui_bg = crate::android_bt::ui_is_backgrounded();
+                    #[cfg(not(target_os = "android"))]
+                    let ui_bg = false;
+                    connect.set_ui_backgrounded(ui_bg);
+
                     let mut batch: Vec<BgCmd> = Vec::new();
                     #[cfg(windows)]
                     if let Some(rx_arc) = &win_rx {
@@ -1429,6 +1482,286 @@ impl App {
                             }
                         }
                     }
+
+                    // 1) Drain incoming background Connect commands when UI is withdrawn/locked!
+                    let mut bg_jump_track: Option<BgTrackInfo> = None;
+                    let mut bg_handoff_to: Option<(crate::connect::DiscoveredPeer, crate::connect::RemotePlaybackState)> = None;
+                    let mut bg_stop_local = false;
+                    let bg_cmds = connect.drain_bg_remote_cmds();
+                    for incoming in bg_cmds {
+                        use crate::connect::RemoteCmd;
+                        match incoming.cmd {
+                            RemoteCmd::Play => batch.push(BgCmd::Play),
+                            RemoteCmd::Pause => batch.push(BgCmd::Pause),
+                            RemoteCmd::Toggle => batch.push(BgCmd::Toggle),
+                            RemoteCmd::Next => batch.push(BgCmd::Next),
+                            RemoteCmd::Prev => batch.push(BgCmd::Prev),
+                            RemoteCmd::Seek { position_s } => {
+                                batch.push(BgCmd::SeekMs((position_s.max(0.0) * 1000.0).round() as i64));
+                            }
+                            RemoteCmd::ToggleShuffle => batch.push(BgCmd::ToggleShuffle),
+                            RemoteCmd::CycleRepeat => batch.push(BgCmd::CycleRepeat),
+                            RemoteCmd::SetVolume { volume } => {
+                                if let Ok(mut d) = deck.lock() {
+                                    let cap = d.saved_opts.volume.as_ref().map(|_| 120u8).unwrap_or(120);
+                                    let clamped = volume.min(cap);
+                                    if let Some(ref vol) = d.saved_opts.volume {
+                                        vol.store(clamped, Ordering::Relaxed);
+                                    }
+                                    d.bg_volume_dirty = Some(clamped);
+                                }
+                            }
+                            RemoteCmd::PlayTrack { id } => {
+                                if let Ok(mut d) = deck.lock() {
+                                    bg_jump_track = d.select_track_id(id);
+                                }
+                            }
+                            RemoteCmd::PlayQueueIndex { queue_index } => {
+                                if let Ok(mut d) = deck.lock() {
+                                    bg_jump_track = d.select_queue_index(queue_index);
+                                }
+                            }
+                            RemoteCmd::StopCast => {
+                                bg_stop_local = true;
+                            }
+                            RemoteCmd::HandoffToCaller { state } => {
+                                bg_stop_local = true;
+                                bg_handoff_to = Some((
+                                    crate::connect::DiscoveredPeer {
+                                        device_id: incoming.from_id,
+                                        name: incoming.from_name,
+                                        os: String::new(),
+                                        app_version: connect.app_version().to_owned(),
+                                        ip: incoming.from_ip,
+                                        tcp_port: incoming.from_port,
+                                        playing: state.playing,
+                                        title: state.title.clone(),
+                                        artist: state.artist.clone(),
+                                        trusted: true,
+                                        last_seen: Instant::now(),
+                                        manual: true,
+                                    },
+                                    state,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if bg_stop_local {
+                        let retired = {
+                            let Ok(mut slot) = player_slot.lock() else { break };
+                            if let Ok(mut d) = deck.lock() {
+                                d.bump_generation();
+                            }
+                            slot.take()
+                        };
+                        drop(retired);
+                        if let Some((caller, state)) = bg_handoff_to {
+                            connect.set_remote_mirror_state(Some(caller.clone()), Some(state));
+                            connect.set_active_peer(Some(caller));
+                        }
+                    } else if let Some(jump_info) = bg_jump_track {
+                        let (retired, opts, generation) = {
+                            let Ok(mut slot) = player_slot.lock() else { break };
+                            let Ok(mut d) = deck.lock() else { break };
+                            let gen = d.bump_generation();
+                            let mut opts = d.saved_opts.clone();
+                            opts.fade_from = None;
+                            (slot.take(), opts, gen)
+                        };
+                        drop(retired);
+                        let Ok(mut slot) = player_slot.lock() else { break };
+                        let still_cur = deck.lock().is_ok_and(|d| d.active_gen == generation);
+                        if slot.is_none() && still_cur {
+                            *slot = Some(Self::build_player_from_deck(
+                                &jump_info, 0.0, opts, deck.clone(),
+                                #[cfg(windows)]
+                                win_tx.clone(),
+                            ));
+                        }
+                    }
+
+                    // 2) Check if we are in Remote Controller Mode (active remote Walkman peer)!
+                    let mirror = connect.remote_mirror_snapshot();
+                    if let Some(ref peer) = mirror.active_peer {
+                        // Route ALL Windows Taskbar/SMTC and Android Notification commands straight
+                        // to the remote Walkman with instant optimistic feedback!
+                        if !batch.is_empty() {
+                            use crate::connect::RemoteCmd;
+                            let mut cur_shuf = mirror.state.shuffled;
+                            let mut cur_rep = mirror.state.repeat;
+                            let mut cur_playing = mirror.state.playing;
+                            let dur = mirror.state.duration_s.max(0.0);
+                            for cmd in &batch {
+                                match *cmd {
+                                    BgCmd::Play => {
+                                        cur_playing = true;
+                                        connect.apply_optimistic_remote_mirror(|s| s.playing = true);
+                                        connect.send_session_cmd(RemoteCmd::Play);
+                                    }
+                                    BgCmd::Pause => {
+                                        cur_playing = false;
+                                        connect.apply_optimistic_remote_mirror(|s| s.playing = false);
+                                        connect.send_session_cmd(RemoteCmd::Pause);
+                                    }
+                                    BgCmd::Toggle => {
+                                        cur_playing = !cur_playing;
+                                        let next = cur_playing;
+                                        connect.apply_optimistic_remote_mirror(|s| s.playing = next);
+                                        connect.send_session_cmd(RemoteCmd::Toggle);
+                                    }
+                                    BgCmd::Next => {
+                                        connect.send_session_cmd(RemoteCmd::Next);
+                                    }
+                                    BgCmd::Prev => {
+                                        connect.send_session_cmd(RemoteCmd::Prev);
+                                    }
+                                    BgCmd::SeekMs(ms) => {
+                                        let pos_s = (ms.max(0) as f64 / 1000.0).clamp(0.0, dur);
+                                        connect.apply_optimistic_remote_mirror(|s| s.position_s = pos_s);
+                                        connect.send_session_cmd(RemoteCmd::Seek { position_s: pos_s });
+                                    }
+                                    BgCmd::ToggleShuffle => {
+                                        cur_shuf = !cur_shuf;
+                                        let v = cur_shuf;
+                                        connect.apply_optimistic_remote_mirror(|s| s.shuffled = v);
+                                        connect.send_session_cmd(RemoteCmd::ToggleShuffle);
+                                    }
+                                    BgCmd::SetShuffle(want) => {
+                                        if cur_shuf != want {
+                                            cur_shuf = want;
+                                            connect.apply_optimistic_remote_mirror(|s| s.shuffled = want);
+                                            connect.send_session_cmd(RemoteCmd::ToggleShuffle);
+                                        }
+                                    }
+                                    BgCmd::CycleRepeat => {
+                                        cur_rep = (cur_rep + 1) % 3;
+                                        let r = cur_rep;
+                                        connect.apply_optimistic_remote_mirror(|s| s.repeat = r);
+                                        connect.send_session_cmd(RemoteCmd::CycleRepeat);
+                                    }
+                                    BgCmd::SetRepeat(want) => {
+                                        let w = want.min(2);
+                                        while cur_rep != w {
+                                            cur_rep = (cur_rep + 1) % 3;
+                                            connect.send_session_cmd(RemoteCmd::CycleRepeat);
+                                        }
+                                        connect.apply_optimistic_remote_mirror(|s| s.repeat = w);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Publish active remote Walkman's live metadata, cover, & timeline to BOTH
+                        // Windows SMTC/Taskbar and Android MediaSession/Notification/Widgets!
+                        let m = connect.remote_mirror_snapshot();
+                        let st = &m.state;
+                        if !st.title.is_empty() || m.linked {
+                            let elapsed = if st.playing {
+                                m.received_at.elapsed().as_secs_f64().clamp(0.0, 2.5)
+                            } else {
+                                0.0
+                            };
+                            let pos = if st.duration_s > 0.0 {
+                                (st.position_s + elapsed).clamp(0.0, st.duration_s)
+                            } else {
+                                (st.position_s + elapsed).max(0.0)
+                            };
+                            let fmt = if st.format.is_empty() {
+                                format!("On {}", peer.name)
+                            } else {
+                                format!("On {}  ·  {}", peer.name, st.format)
+                            };
+                            let remote_info = BgTrackInfo {
+                                id: 0x7FFF_0000usize.wrapping_add(
+                                    st.title.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize))
+                                        ^ st.artist.bytes().fold(0usize, |a, b| a.wrapping_mul(17).wrapping_add(b as usize)),
+                                ),
+                                path: PathBuf::new(),
+                                bits: 24,
+                                title: if st.title.is_empty() {
+                                    peer.name.clone()
+                                } else {
+                                    st.title.clone()
+                                },
+                                artist: st.artist.clone(),
+                                album: st.album.clone(),
+                                format: fmt,
+                                duration: st.duration_s,
+                                cover_path: if m.cover_cache_path.is_file() && !m.cover_hash.is_empty() {
+                                    m.cover_cache_path.clone()
+                                } else {
+                                    PathBuf::new()
+                                },
+                            };
+                            let now = Instant::now();
+                            let new_cover = last.as_ref().is_none_or(|(old, _, _, _, _, was_rem, _, old_hash, _)| {
+                                !*was_rem || old.id != remote_info.id || *old_hash != m.cover_hash
+                            });
+                            let changed = new_cover
+                                || last.as_ref().is_none_or(|(old, was, _, shuf, rep, was_rem, was_ka, _, _)| {
+                                    !*was_rem
+                                        || !*was_ka
+                                        || *was != st.playing
+                                        || *shuf != st.shuffled
+                                        || *rep != st.repeat
+                                        || old.title != remote_info.title
+                                        || old.artist != remote_info.artist
+                                        || old.format != remote_info.format
+                                        || (old.duration - remote_info.duration).abs() > 0.5
+                                });
+                            let refresh = last.as_ref().is_some_and(|(_, _, sec, _, _, _, _, _, at)| {
+                                let age = now.duration_since(*at).as_secs_f64();
+                                if st.playing {
+                                    age >= 5.0 || (pos - sec - age).abs() > 0.6
+                                } else {
+                                    (pos - sec).abs() >= 0.05
+                                }
+                            });
+                            if signaled || !batch.is_empty() || changed || refresh {
+                                Self::push_os_media_info(
+                                    &remote_info,
+                                    st.playing,
+                                    pos,
+                                    st.shuffled,
+                                    st.repeat,
+                                    true,
+                                    true,
+                                    #[cfg(target_os = "android")]
+                                    new_cover,
+                                    #[cfg(target_os = "android")]
+                                    m.cover_bytes.as_deref(),
+                                    #[cfg(windows)]
+                                    win_tx.as_ref(),
+                                );
+                                last = Some((
+                                    remote_info,
+                                    st.playing,
+                                    pos,
+                                    st.shuffled,
+                                    st.repeat,
+                                    true,
+                                    true,
+                                    m.cover_hash,
+                                    now,
+                                ));
+                            }
+                        }
+                        if !batch.is_empty() {
+                            #[cfg(target_os = "android")]
+                            if let Ok(g) = ui_ctx.lock() {
+                                if let Some(c) = g.as_ref() {
+                                    c.request_repaint();
+                                }
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            ctx.request_repaint();
+                        }
+                        continue;
+                    }
+
+                    // 3) Local playback path (foreground or backgrounded/locked)
                     if !batch.is_empty() {
                         let (retired, restart) = {
                             let Ok(mut slot) = player_slot.lock() else { break };
@@ -1489,7 +1822,7 @@ impl App {
                     // A late UI frame must never overwrite a background seek with
                     // its previous position. Sample the shared deck and actual meter
                     // together, then release both before calling platform code.
-                    let (info, playing, pos, shuffled, repeat, terminal) = {
+                    let (info, playing, pos, shuffled, repeat, terminal, vol_now) = {
                         let Ok(slot) = player_slot.lock() else { break };
                         let Ok(d) = deck.lock() else { break };
                         let Some(info) = d.current_info() else { continue };
@@ -1501,19 +1834,67 @@ impl App {
                                 (!done && !m.paused, sec, done)
                             })
                             .unwrap_or((false, d.saved_position, false));
-                        (info, playing, pos, d.shuffled, d.repeat, terminal)
+                        let vol = d
+                            .saved_opts
+                            .volume
+                            .as_ref()
+                            .map(|v| v.load(Ordering::Relaxed))
+                            .unwrap_or(120);
+                        (info, playing, pos, d.shuffled, d.repeat, terminal, vol)
                     };
                     let pos = pos.clamp(0.0, info.duration.max(0.0));
                     let now = Instant::now();
-                    let new_cover = last.as_ref().is_none_or(|(old, ..)| {
-                        old.id != info.id || old.path != info.path || old.cover_path != info.cover_path
+                    let keep_alive = mirror.linked;
+
+                    // While Android UI is backgrounded/locked, keep ConnectHost's local playback
+                    // snapshot fresh (~250 ms) so PC stays 100% live-synced even with screen off!
+                    if ui_bg && (last_bg_connect_push.elapsed() >= Duration::from_millis(240) || !batch.is_empty()) {
+                        last_bg_connect_push = now;
+                        let fname = info
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let chash = if info.cover_path.is_file() {
+                            format!(
+                                "{}-{}",
+                                info.id,
+                                info.cover_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let st = crate::connect::RemotePlaybackState {
+                            has_session: true,
+                            playing,
+                            title: info.title.clone(),
+                            artist: info.artist.clone(),
+                            album: info.album.clone(),
+                            format: info.format.clone(),
+                            position_s: pos,
+                            duration_s: info.duration,
+                            volume: vol_now,
+                            ceiling: 120,
+                            shuffled,
+                            repeat,
+                            cover_hash: chash,
+                            track_file_name: fname,
+                            track_file_size: std::fs::metadata(&info.path).map(|m| m.len()).unwrap_or(0),
+                            library_rev: connect.local_library_rev(),
+                            ..Default::default()
+                        };
+                        connect.update_local_state(st, info.cover_path.clone(), PathBuf::new());
+                    }
+
+                    let new_cover = last.as_ref().is_none_or(|(old, _, _, _, _, was_rem, ..)| {
+                        *was_rem || old.id != info.id || old.path != info.path || old.cover_path != info.cover_path
                     });
-                    let changed = new_cover || last.as_ref().is_none_or(|(old, was, _, shuf, rep, _)| {
-                        *was != playing || *shuf != shuffled || *rep != repeat ||
+                    let changed = new_cover || last.as_ref().is_none_or(|(old, was, _, shuf, rep, was_rem, was_ka, ..)| {
+                        *was_rem || *was_ka != keep_alive || *was != playing || *shuf != shuffled || *rep != repeat ||
                         old.title != info.title || old.artist != info.artist ||
                         old.album != info.album || old.duration != info.duration || old.format != info.format
                     });
-                    let refresh = last.as_ref().is_some_and(|(_, _, sec, _, _, at)| {
+                    let refresh = last.as_ref().is_some_and(|(_, _, sec, _, _, _, _, _, at)| {
                         let age = now.duration_since(*at).as_secs_f64();
                         if playing {
                             age >= 5.0 || (pos - sec - age).abs() > 0.4
@@ -1526,12 +1907,16 @@ impl App {
                     if signaled || !batch.is_empty() || changed || refresh {
                         Self::push_os_media_info(
                             &info, playing, pos, shuffled, repeat,
+                            false,
+                            keep_alive,
                             #[cfg(target_os = "android")]
                             new_cover,
+                            #[cfg(target_os = "android")]
+                            None,
                             #[cfg(windows)]
                             win_tx.as_ref(),
                         );
-                        last = Some((info, playing, pos, shuffled, repeat, now));
+                        last = Some((info, playing, pos, shuffled, repeat, false, keep_alive, String::new(), now));
                     }
                     if !batch.is_empty() || changed || (terminal && refresh) {
                         #[cfg(target_os = "android")]
@@ -1771,66 +2156,34 @@ impl App {
         }
     }
     fn step(&mut self, op: &str) {
-        if let Some((peer_id, peer_name, ip, port)) = self.shell.connect_active_output.clone() {
-            let casting_ours = self
-                .shell
-                .connect_peer_states
-                .get(&peer_id)
-                .is_some_and(|(st, _)| {
-                    st.cast_from_device_id.as_deref() == Some(self.shell.connect.device_id())
-                });
-            if casting_ours && !self.lib.songs.is_empty() {
-                let cur_pos = self
-                    .active_remote_state()
-                    .map(|(_, _, _, p)| p)
-                    .unwrap_or(0.0);
-                self.command(json!({"op": op, "seconds": cur_pos}), false);
-                let target_id = self.id;
-                let peer = self
-                    .shell
-                    .connect
-                    .peers()
-                    .into_iter()
-                    .find(|p| p.device_id == peer_id)
-                    .unwrap_or_else(|| crate::connect::DiscoveredPeer {
-                        device_id: peer_id,
-                        name: peer_name,
-                        os: String::new(),
-                        ip,
-                        tcp_port: port,
-                        playing: true,
-                        title: String::new(),
-                        artist: String::new(),
-                        trusted: true,
-                        last_seen: std::time::Instant::now(),
-                        manual: true,
-                    });
-                self.cast_song_to_peer(
-                    peer,
-                    target_id,
-                    0.0,
-                    true,
-                    crate::connect::TransferPurpose::CastPlay,
-                );
+        if self.shell.connect_active_output.is_some() {
+            // Single-authority unified shared queue: partner ALWAYS handles Next/Prev cleanly!
+            let cmd = if op == "prev" {
+                crate::connect::RemoteCmd::Prev
             } else {
-                let cmd = if op == "prev" {
-                    crate::connect::RemoteCmd::Prev
-                } else {
-                    crate::connect::RemoteCmd::Next
-                };
-                self.shell.connect.send_session_cmd(cmd);
-            }
+                crate::connect::RemoteCmd::Next
+            };
+            self.shell.connect.send_session_cmd(cmd);
             return;
         }
         self.step_local(op);
     }
     fn step_local(&mut self, op: &str) {
+        if self.shell.connect_shared_queue.is_some() {
+            if op == "prev" {
+                self.prev_shared_queue_local();
+            } else {
+                self.advance_shared_queue_local(op == "end");
+            }
+            return;
+        }
         if let Some(stream) = self.shell.connect_incoming_stream.clone() {
             if op != "end" {
                 let peer = crate::connect::DiscoveredPeer {
                     device_id: stream.from_id,
                     name: stream.from_name,
                     os: String::new(),
+                    app_version: self.shell.connect.app_version().to_owned(),
                     ip: stream.from_ip,
                     tcp_port: stream.from_port,
                     playing: false,
@@ -1871,6 +2224,7 @@ impl App {
                     device_id: peer_id,
                     name: peer_name,
                     os: String::new(),
+                    app_version: self.shell.connect.app_version().to_owned(),
                     ip,
                     tcp_port: port,
                     playing: true,
@@ -2018,7 +2372,37 @@ impl App {
         }
         #[cfg(target_os = "android")]
         crate::android_bt::note_ui_frame();
-        // Reconcile any background/lock-screen Shuffle, Repeat, Seek, or Track switches!
+        // Reconcile any background/lock-screen Shuffle, Repeat, Seek, Volume, or Track switches!
+        let bg_vol = self
+            .shell
+            .bg_deck
+            .lock()
+            .ok()
+            .and_then(|mut d| d.bg_volume_dirty.take());
+        if let Some(v) = bg_vol {
+            self.set_volume_local(v);
+            self.save();
+        }
+        // Reconcile if a background handoff flipped us into Remote Controller Mode while locked!
+        if self.shell.connect_active_output.is_none() {
+            let mirror = self.shell.connect.remote_mirror_snapshot();
+            if let Some(peer) = mirror.active_peer {
+                let tup = (
+                    peer.device_id.clone(),
+                    peer.name.clone(),
+                    peer.ip.clone(),
+                    peer.tcp_port,
+                );
+                self.shell.connect_active_output = Some(tup.clone());
+                self.shell.connect_linked_peer = Some(tup);
+                self.shell.connect_selected_peer = Some(peer.device_id.clone());
+                if mirror.state.has_session && !mirror.state.title.is_empty() {
+                    self.shell
+                        .connect_peer_states
+                        .insert(peer.device_id.clone(), (mirror.state, mirror.received_at));
+                }
+            }
+        }
         let bg_sync = self.shell.bg_deck.lock().ok().and_then(|mut d| {
             let dirty = d.queue_dirty;
             let live_id = d.live_id.take();
@@ -2114,6 +2498,10 @@ impl App {
             self.shell.tail = None;
         }
         if ended {
+            if self.shell.connect_shared_queue.is_some() {
+                self.advance_shared_queue_local(true);
+                return;
+            }
             if let Some(ref mut stream) = self.shell.connect_incoming_stream {
                 stream.ended = true;
                 self.position = stream.duration_s;
@@ -2742,6 +3130,12 @@ impl App {
             } else {
                 "—/—".to_owned()
             }
+        } else if let Some(ref sq) = self.shell.connect_shared_queue {
+            if sq.order.is_empty() {
+                "—/—".to_owned()
+            } else {
+                format!("{}/{}", sq.index + 1, sq.order.len())
+            }
         } else if has_live_stream {
             "Stream".to_owned()
         } else {
@@ -2797,11 +3191,15 @@ impl App {
         c.circle(thumb, bar, 5.5 + 1.0 * seek_feel.hover - 1.8 * stretch, mix(gold, WHITE, seek_feel.glow * 0.35));
         let shuffled = if let Some((_, _, ref rst, _)) = remote {
             rst.shuffled
+        } else if let Some(ref sq) = self.shell.connect_shared_queue {
+            sq.shuffled
         } else {
             self.q["shuffled"] == true
         };
         let repeat = if let Some((_, _, ref rst, _)) = remote {
             rst.repeat as u64
+        } else if let Some(ref sq) = self.shell.connect_shared_queue {
+            sq.repeat as u64
         } else {
             self.q["repeat"].as_u64().unwrap_or(0)
         };
@@ -2902,6 +3300,10 @@ impl App {
                 self.shell
                     .connect
                     .send_session_cmd(crate::connect::RemoteCmd::ToggleShuffle);
+            } else if let Some(ref mut sq) = self.shell.connect_shared_queue {
+                sq.toggle_shuffle();
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                self.sync_connect_queue_snapshot();
             } else {
                 self.q = self.queue.update(&json!({"op":"shuffle"}));
                 self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
@@ -2915,6 +3317,10 @@ impl App {
                 self.shell
                     .connect
                     .send_session_cmd(crate::connect::RemoteCmd::CycleRepeat);
+            } else if let Some(ref mut sq) = self.shell.connect_shared_queue {
+                sq.cycle_repeat();
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                self.sync_connect_queue_snapshot();
             } else {
                 self.q = self.queue.update(&json!({"op":"repeat"}));
                 self.sync_bg_deck();
@@ -3308,5 +3714,81 @@ mod polish_tests {
         let sq = RgbImage::from_pixel(100, 100, Rgb([12, 34, 56]));
         let out = crate::library::crop_square_cover(DynamicImage::ImageRgb8(sq));
         assert_eq!((out.width(), out.height()), (100, 100));
+    }
+    #[test]
+    fn elrc_sweep_gradient_is_monotonic_smooth_and_bounded() {
+        let sweep_x = 120.0f32;
+        let blur_span = 46.0f32;
+        let sung = views::elrc_sweep_vertex_color(40.0, sweep_x, blur_span, 1.0);
+        let mid = views::elrc_sweep_vertex_color(sweep_x, sweep_x, blur_span, 1.0);
+        let unsung = views::elrc_sweep_vertex_color(220.0, sweep_x, blur_span, 1.0);
+        assert_eq!(sung.a(), 255);
+        assert_eq!(unsung.a(), 118);
+        assert!(mid.a() < 255 && mid.a() > 118);
+        // Smooth monotonic alpha descent across the entire optical blur window
+        let mut prev_a = 255u8;
+        for step in 0..=64 {
+            let vx = (sweep_x - blur_span) + (blur_span * 2.0) * (step as f32 / 64.0);
+            let col = views::elrc_sweep_vertex_color(vx, sweep_x, blur_span, 1.0);
+            assert!(col.a() <= prev_a, "alpha must not spike at step {step}: {} > {prev_a}", col.a());
+            prev_a = col.a();
+        }
+        // Soft creamy luminance crest near mid-sweep (brighter green/blue than solid GOLD)
+        assert!(mid.g() > sung.g() || mid.b() > sung.b());
+        // Opacity fade scales cleanly to zero at viewport edges
+        assert_eq!(views::elrc_sweep_vertex_color(40.0, sweep_x, blur_span, 0.0).a(), 0);
+    }
+    #[test]
+    fn shared_queue_advances_continuously_and_respects_repeat_and_shuffle() {
+        let make = |qi: usize, sid: usize, owner: &str| crate::connect::RemoteQueueItem {
+            queue_index: qi,
+            song_id: sid,
+            title: format!("Song {sid}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            format: "FLAC 96 kHz / 24 bit".into(),
+            bits: 24,
+            rate: 96000,
+            duration_s: 200.0,
+            is_current: qi == 0,
+            hires: true,
+            owner_device_id: owner.into(),
+        };
+        let mut q = SharedPlayQueue::from_items(
+            vec![
+                make(0, 0, "pc"),
+                make(1, 1, "phone"),
+                make(2, 2, "pc"),
+            ],
+            0,
+            false,
+            0,
+        );
+        assert_eq!(q.current().unwrap().song_id, 0);
+        assert_eq!(q.step_next(true).unwrap().song_id, 1);
+        assert_eq!(q.step_next(true).unwrap().song_id, 2);
+        // Repeat Off stops cleanly at end
+        assert!(q.step_next(true).is_none());
+        // Repeat All wraps continuously back to 0
+        q.repeat = 1;
+        assert_eq!(q.step_next(true).unwrap().song_id, 0);
+        // Repeat Once holds current track on auto-advance (from_end=true), advances on manual Next
+        q.repeat = 2;
+        assert_eq!(q.step_next(true).unwrap().song_id, 0);
+        assert_eq!(q.step_next(false).unwrap().song_id, 1);
+        // Prev > 3s restarts current track; Prev <= 3s steps cleanly backwards
+        let (restarted, restart_flag) = q.step_prev(5.0).unwrap();
+        assert_eq!(restarted.song_id, 1);
+        assert!(restart_flag);
+        let (prev_item, prev_flag) = q.step_prev(0.5).unwrap();
+        assert_eq!(prev_item.song_id, 0);
+        assert!(!prev_flag);
+        // Shuffle keeps current track pinned at index 0 and unshuffles cleanly
+        q.toggle_shuffle();
+        assert!(q.shuffled);
+        assert_eq!(q.current().unwrap().song_id, 0);
+        q.toggle_shuffle();
+        assert!(!q.shuffled);
+        assert_eq!(q.current().unwrap().song_id, 0);
     }
 }

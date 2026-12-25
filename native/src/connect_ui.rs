@@ -195,8 +195,8 @@ impl App {
     }
 
     /// Applies an instant optimistic mutation to the active remote peer's cached state so UI
-    /// controls feel < 16 ms instantaneous while the persistent TCP packet travels (< 5 ms).
-    fn optimistic_remote_update(&mut self, f: impl FnOnce(&mut crate::connect::RemotePlaybackState)) {
+    /// controls AND Windows/Android OS media controls feel < 16 ms instantaneous!
+    fn optimistic_remote_update(&mut self, f: impl FnOnce(&mut crate::connect::RemotePlaybackState) + Copy) {
         if let Some((ref peer_id, _, _, _)) = self.shell.connect_active_output.clone() {
             let entry = self
                 .shell
@@ -216,10 +216,374 @@ impl App {
             entry.0.position_s = (entry.0.position_s + elapsed).max(0.0);
             f(&mut entry.0);
             entry.1 = std::time::Instant::now();
+            self.shell.connect.apply_optimistic_remote_mirror(f);
+        }
+    }
+
+    fn song_connect_quality(s: &Song) -> u64 {
+        let bits = s.bits();
+        let rate = s.info["rate"].as_u64().unwrap_or(0) as u32;
+        let hires = s.info["hires"] == true || bits == 1;
+        crate::connect::audio_quality_score(s.label(), bits, rate, hires)
+    }
+
+    fn linked_partner_peer(&self) -> Option<crate::connect::DiscoveredPeer> {
+        let (peer_id, peer_name, ip, port) = self.active_handover_partner()?;
+        Some(
+            self.shell
+                .connect
+                .peers()
+                .into_iter()
+                .find(|p| p.device_id == peer_id)
+                .unwrap_or_else(|| crate::connect::DiscoveredPeer {
+                    device_id: peer_id,
+                    name: peer_name,
+                    os: String::new(),
+                    app_version: self.shell.connect.app_version().to_owned(),
+                    ip,
+                    tcp_port: port,
+                    playing: false,
+                    title: String::new(),
+                    artist: String::new(),
+                    trusted: true,
+                    last_seen: std::time::Instant::now(),
+                    manual: true,
+                }),
+        )
+    }
+
+    fn ensure_partner_library_fetched(&self, peer: &crate::connect::DiscoveredPeer) {
+        if self.shell.connect_peer_library.0 != peer.device_id
+            || self.shell.connect_peer_library.3.is_empty()
+        {
+            self.shell.connect.fetch_peer_library(peer.clone());
+        }
+    }
+
+    /// Finds a local song matching `(title, artist)` ONLY IF its audiophile quality is >= `min_quality`
+    /// so higher-resolution partner masters (e.g., 24-bit/DSD on PC vs 16-bit on Phone) never downgrade!
+    fn match_local_song_min_quality(
+        &self,
+        title: &str,
+        artist: &str,
+        album: &str,
+        min_quality: u64,
+    ) -> Option<usize> {
+        let norm_t = crate::connect::normalize_track_key(title);
+        let norm_a = crate::connect::normalize_track_key(artist);
+        let norm_alb = crate::connect::normalize_track_key(album);
+        if norm_t.is_empty() || norm_t == "unknown" {
+            return None;
+        }
+        let mut best: Option<(usize, (u64, u8))> = None;
+        for (idx, s) in self.lib.songs.iter().enumerate() {
+            if crate::connect::normalize_track_key(s.text("title")) != norm_t {
+                continue;
+            }
+            if !norm_a.is_empty()
+                && norm_a != "unknown"
+                && crate::connect::normalize_track_key(s.text("artist")) != norm_a
+            {
+                continue;
+            }
+            let q = Self::song_connect_quality(s);
+            if min_quality > 0 && q < min_quality {
+                continue;
+            }
+            let alb_hit = if !norm_alb.is_empty()
+                && crate::connect::normalize_track_key(s.text("album")) == norm_alb
+            {
+                1u8
+            } else {
+                0u8
+            };
+            if best.is_none_or(|(_, bs)| (q, alb_hit) > bs) {
+                best = Some((idx, (q, alb_hit)));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    fn remote_queue_item_from_local(
+        &self,
+        sid: usize,
+        qi: usize,
+        is_current: bool,
+    ) -> Option<crate::connect::RemoteQueueItem> {
+        let s = self.lib.songs.get(sid)?;
+        let bits = s.bits();
+        Some(crate::connect::RemoteQueueItem {
+            queue_index: qi,
+            song_id: sid,
+            title: s.text("title").to_owned(),
+            artist: s.text("artist").to_owned(),
+            album: s.text("album").to_owned(),
+            format: s.label().to_owned(),
+            duration_s: s.duration(),
+            is_current,
+            owner_device_id: self.shell.connect.device_id().to_owned(),
+            bits,
+            rate: s.info["rate"].as_u64().unwrap_or(0) as u32,
+            hires: s.info["hires"] == true || bits == 1,
+        })
+    }
+
+    fn remote_queue_item_from_peer(
+        &self,
+        ridx: usize,
+        qi: usize,
+        is_current: bool,
+    ) -> Option<crate::connect::RemoteQueueItem> {
+        let it = self.shell.connect_peer_library.3.get(ridx)?;
+        Some(crate::connect::RemoteQueueItem {
+            queue_index: qi,
+            song_id: it.id,
+            title: it.title.clone(),
+            artist: it.artist.clone(),
+            album: it.album.clone(),
+            format: it.format.clone(),
+            duration_s: it.duration_s,
+            is_current,
+            owner_device_id: self.shell.connect_peer_library.0.clone(),
+            bits: it.bits,
+            rate: it.rate,
+            hires: it.hires,
+        })
+    }
+
+    /// Plays one item from the unified `SharedPlayQueue` on THIS device with audiophile quality-first
+    /// resolution: plays locally if we own an equal-or-higher resolution copy, otherwise requests a
+    /// zero-storage bit-perfect LAN stream (`StreamTrackToCaller`) from the partner!
+    fn play_shared_queue_item_locally(
+        &mut self,
+        item: crate::connect::RemoteQueueItem,
+        start_pos_s: f64,
+        auto_play: bool,
+    ) {
+        let my_id = self.shell.connect.device_id().to_owned();
+        let item_q = crate::connect::audio_quality_score(
+            &item.format,
+            item.bits,
+            item.rate,
+            item.hires,
+        );
+        let local_sid = if (item.owner_device_id.is_empty() || item.owner_device_id == my_id)
+            && item.song_id < self.lib.songs.len()
+        {
+            let s = &self.lib.songs[item.song_id];
+            if item.title.is_empty()
+                || crate::connect::normalize_track_key(s.text("title"))
+                    == crate::connect::normalize_track_key(&item.title)
+            {
+                Some(item.song_id)
+            } else {
+                self.match_local_song_min_quality(&item.title, &item.artist, &item.album, item_q)
+            }
+        } else {
+            self.match_local_song_min_quality(&item.title, &item.artist, &item.album, item_q)
+        };
+
+        if let Some(sid) = local_sid {
+            if let Some(old_stream) = self.shell.connect_incoming_stream.take() {
+                old_stream.cancel.cancel();
+            }
+            self.has_session = true;
+            if sid != self.id && sid < self.lib.songs.len() {
+                self.prev = self.id;
+                self.id = sid;
+                self.shell.graph = None;
+                self.shell.analysis = None;
+                self.change = self.time;
+                self.lines = self.song().lyrics();
+                self.manual_until = 0.;
+            }
+            self.position = start_pos_s.clamp(0.0, self.song().duration().max(0.0));
+            if auto_play {
+                self.start();
+            } else {
+                self.stop_player();
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+            }
+            let st = self.build_local_connect_state();
+            let cover = self.song().cover.clone();
+            self.shell
+                .connect
+                .update_local_state(st, cover, self.connect_save_dir());
+            self.sync_connect_queue_snapshot();
+        } else if let Some(partner) = self.linked_partner_peer() {
+            // Partner-only track OR partner holds strictly higher-res master (e.g., 24-bit/DSD)!
+            self.cancel_incoming_stream();
+            self.has_session = true;
+            self.position = start_pos_s.max(0.0);
+            self.shell.connect.send_remote_cmd(
+                partner,
+                crate::connect::RemoteCmd::StreamTrackToCaller {
+                    track_id: item.song_id,
+                    start_position_s: start_pos_s.max(0.0),
+                    auto_play,
+                },
+            );
+            self.sync_connect_queue_snapshot();
+        }
+    }
+
+    fn advance_shared_queue_local(&mut self, from_end: bool) {
+        let next = self
+            .shell
+            .connect_shared_queue
+            .as_mut()
+            .and_then(|sq| sq.step_next(from_end));
+        if let Some(item) = next {
+            self.play_shared_queue_item_locally(item, 0.0, true);
+        } else {
+            self.stop_player();
+            self.sync_bg_deck();
+            self.sync_os_media(true);
+        }
+    }
+
+    fn prev_shared_queue_local(&mut self) {
+        let pos = self.position;
+        let res = self
+            .shell
+            .connect_shared_queue
+            .as_mut()
+            .and_then(|sq| sq.step_prev(pos));
+        if let Some((item, restart_only)) = res {
+            if restart_only {
+                self.jump_local(0.0);
+            } else {
+                self.play_shared_queue_item_locally(item, 0.0, true);
+            }
+        }
+    }
+
+    /// Plays any song tapped from the unified A–Z merged collection (local OR partner-only OR
+    /// higher-res partner master) using ONE conflict-free shared queue!
+    fn select_merged_entry(&mut self, entry: BrowseEntry, page: Page, merged_list: &[BrowseEntry]) {
+        // Standalone offline mode (no linked Walkman): normal fast local select!
+        let Some(partner) = self.linked_partner_peer() else {
+            if let BrowseEntry::Local(id) = entry {
+                let ids: Vec<usize> = merged_list.iter().filter_map(|e| e.local_id()).collect();
+                self.select_local(id, page, &ids);
+            }
+            return;
+        };
+
+        let tapped_pos = merged_list.iter().position(|&e| e == entry).unwrap_or(0);
+        // Window to 400 items around tapped song if huge so wire JSON stays < 150 KB & instant!
+        let max_q = 400usize;
+        let (slice_start, slice_end) = if merged_list.len() <= max_q {
+            (0, merged_list.len())
+        } else {
+            let half = max_q / 2;
+            let s = tapped_pos.saturating_sub(half).min(merged_list.len() - max_q);
+            (s, s + max_q)
+        };
+        let mut q_items = Vec::with_capacity(slice_end - slice_start);
+        let mut current_index = 0usize;
+        for (offset, &e) in merged_list[slice_start..slice_end].iter().enumerate() {
+            let is_cur = slice_start + offset == tapped_pos;
+            let qi = q_items.len();
+            let built = match e {
+                BrowseEntry::Local(sid) => self.remote_queue_item_from_local(sid, qi, is_cur),
+                BrowseEntry::Remote(ridx) => self.remote_queue_item_from_peer(ridx, qi, is_cur),
+            };
+            if let Some(item) = built {
+                if is_cur {
+                    current_index = qi;
+                }
+                q_items.push(item);
+            }
+        }
+        if q_items.is_empty() {
+            return;
+        }
+        let shuffled = self
+            .shell
+            .connect_shared_queue
+            .as_ref()
+            .map(|sq| sq.shuffled)
+            .unwrap_or_else(|| self.q["shuffled"] == true);
+        let repeat = self
+            .shell
+            .connect_shared_queue
+            .as_ref()
+            .map(|sq| sq.repeat)
+            .unwrap_or_else(|| self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8);
+
+        if self.shell.connect_active_output.is_some() {
+            // Controlling partner -> atomically hand the unified shared queue to partner!
+            let cur = q_items[current_index].clone();
+            self.bump_swap_gen();
+            let seeded = crate::connect::RemotePlaybackState {
+                has_session: true,
+                playing: true,
+                title: cur.title.clone(),
+                artist: cur.artist.clone(),
+                album: cur.album.clone(),
+                format: cur.format.clone(),
+                position_s: 0.0,
+                duration_s: cur.duration_s,
+                volume: self
+                    .shell
+                    .connect_peer_states
+                    .get(&partner.device_id)
+                    .map(|(s, _)| s.volume)
+                    .unwrap_or(120),
+                ceiling: 120,
+                shuffled,
+                repeat,
+                ..Default::default()
+            };
+            self.shell.connect_swap_grace = Some((
+                partner.device_id.clone(),
+                std::time::Instant::now() + std::time::Duration::from_millis(900),
+                cur.title,
+                true,
+            ));
+            self.shell
+                .connect_peer_states
+                .insert(partner.device_id.clone(), (seeded.clone(), std::time::Instant::now()));
+            self.shell
+                .connect
+                .set_remote_mirror_state(Some(partner.clone()), Some(seeded));
+            self.shell.connect.send_session_cmd(
+                crate::connect::RemoteCmd::SetSharedQueue {
+                    items: q_items,
+                    current_index,
+                    shuffled,
+                    repeat,
+                    start_position_s: 0.0,
+                    auto_play: true,
+                },
+            );
+            self.goto(Now);
+        } else {
+            // Playing on THIS device -> own the single shared queue right here!
+            let sq = SharedPlayQueue::from_items(q_items, current_index, shuffled, repeat);
+            let cur = sq.current().cloned();
+            self.shell.connect_shared_queue = Some(sq);
+            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+            if let Some(item) = cur {
+                self.play_shared_queue_item_locally(item, 0.0, true);
+            }
+            self.goto(Now);
         }
     }
 
     fn build_local_connect_state(&self) -> crate::connect::RemotePlaybackState {
+        let (shuf, rep, qrev) = if let Some(ref sq) = self.shell.connect_shared_queue {
+            (sq.shuffled, sq.repeat, self.shell.list_rev.wrapping_add(sq.rev))
+        } else {
+            (
+                self.q["shuffled"] == true,
+                self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8,
+                self.shell.list_rev,
+            )
+        };
+        let lib_rev = self.shell.connect.local_library_rev();
         if let Some(ref stream) = self.shell.connect_incoming_stream {
             return crate::connect::RemotePlaybackState {
                 has_session: true,
@@ -232,8 +596,8 @@ impl App {
                 duration_s: stream.duration_s,
                 volume: self.volume(),
                 ceiling: self.shell.ceiling,
-                shuffled: self.q["shuffled"] == true,
-                repeat: self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8,
+                shuffled: shuf,
+                repeat: rep,
                 cover_hash: String::new(),
                 track_file_name: stream.file_name.clone(),
                 track_file_size: stream.file_size,
@@ -241,7 +605,8 @@ impl App {
                 cast_from_name: Some(stream.from_name.clone()),
                 cast_is_cached_only: true,
                 song_count: self.lib.songs.len(),
-                queue_rev: self.shell.list_rev,
+                queue_rev: qrev,
+                library_rev: lib_rev,
                 live_stream_ended: stream.ended,
             };
         }
@@ -295,8 +660,8 @@ impl App {
             duration_s: dur,
             volume: self.volume(),
             ceiling: self.shell.ceiling,
-            shuffled: self.q["shuffled"] == true,
-            repeat: self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8,
+            shuffled: shuf,
+            repeat: rep,
             cover_hash,
             track_file_name: fname,
             track_file_size: fsize,
@@ -304,7 +669,8 @@ impl App {
             cast_from_name: None,
             cast_is_cached_only: false,
             song_count: self.lib.songs.len(),
-            queue_rev: self.shell.list_rev,
+            queue_rev: qrev,
+            library_rev: lib_rev,
             live_stream_ended: false,
         }
     }
@@ -322,15 +688,27 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let file_size = std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(0);
+                let bits = s.bits();
+                let lyric_path = s.words.clone().or_else(|| {
+                    crate::lyrics::sidecar_for_song(&s.path, s.text("title"), s.text("artist"))
+                });
                 crate::connect::LocalLibraryEntry {
                     id,
                     title: s.text("title").to_owned(),
                     artist: s.text("artist").to_owned(),
                     album: s.text("album").to_owned(),
+                    genre: s.text("genre").to_owned(),
                     format: s.label().to_owned(),
                     duration_s: s.duration(),
-                    hires: s.info["hires"] == true || s.bits() == 1,
+                    hires: s.info["hires"] == true || bits == 1,
+                    year: s.info["year"].as_u64().unwrap_or(0),
+                    track_number: s.info["track_number"].as_u64().unwrap_or(0),
+                    disc_number: s.info["disc_number"].as_u64().unwrap_or(1),
+                    bits,
+                    rate: s.info["rate"].as_u64().unwrap_or(0) as u32,
                     path: s.path.clone(),
+                    cover_path: s.cover.clone(),
+                    lyric_path,
                     file_name,
                     file_size,
                 }
@@ -342,6 +720,13 @@ impl App {
     }
 
     fn sync_connect_queue_snapshot(&mut self) {
+        if let Some(ref sq) = self.shell.connect_shared_queue {
+            let items = sq.ordered_items();
+            self.shell.connect.update_local_queue(items, sq.index);
+            self.shell.connect_last_queue_rev = self.shell.list_rev;
+            return;
+        }
+        let my_id = self.shell.connect.device_id().to_owned();
         let cur_idx = self.q["index"].as_u64().unwrap_or(0) as usize;
         let order: Vec<usize> = self.q["order"]
             .as_array()
@@ -355,14 +740,20 @@ impl App {
             .take(200)
             .filter_map(|(qi, sid)| {
                 let s = self.lib.songs.get(sid)?;
+                let bits = s.bits();
                 Some(crate::connect::RemoteQueueItem {
                     queue_index: qi,
                     song_id: sid,
                     title: s.text("title").to_owned(),
                     artist: s.text("artist").to_owned(),
+                    album: s.text("album").to_owned(),
                     format: s.label().to_owned(),
                     duration_s: s.duration(),
                     is_current: qi == cur_idx && !self.idle_session(),
+                    owner_device_id: my_id.clone(),
+                    bits,
+                    rate: s.info["rate"].as_u64().unwrap_or(0) as u32,
+                    hires: s.info["hires"] == true || bits == 1,
                 })
             })
             .collect();
@@ -470,6 +861,7 @@ impl App {
                 device_id: id,
                 name,
                 os: String::new(),
+                app_version: self.shell.connect.app_version().to_owned(),
                 ip,
                 tcp_port: port,
                 playing: false,
@@ -482,6 +874,13 @@ impl App {
         self.shell.connect_linked_peer = None;
         self.shell.connect_swap_grace = None;
         self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
+        self.shell.connect_shared_queue = None;
+        if !self.shell.connect_peer_library.3.is_empty() {
+            self.shell.connect_peer_library = (String::new(), String::new(), 0, Vec::new());
+            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+            self.shell.counts = None;
+        }
+        self.shell.connect.set_linked_flag(false);
         if let Some(p) = peer {
             self.shell
                 .connect
@@ -492,13 +891,89 @@ impl App {
     }
 
     /// Connects or swaps playback mid-song deterministically (supports unlimited rapid swaps!):
-    /// 1) Playing an incoming live stream from `peer` -> returns playback right back to `peer`
+    /// 0) Strict version gate: refuses older/mismatched connectors up front!
+    /// 1) If THIS device owns a unified `SharedPlayQueue` -> transfers the EXACT shared queue +
+    ///    index + timestamp to `peer` via `SetSharedQueue` (zero conflict, zero quality downgrade!).
+    /// 2) Playing an incoming live stream from `peer` -> returns playback right back to `peer`
     ///    at exact timestamp (`TakeBackStream`) with seeded live state and zero stall.
-    /// 2) Actively playing a local song -> ALWAYS hands off mid-playback to `peer` at exact timestamp.
-    /// 3) Not playing locally while `peer.playing` -> enters Controller Mode mirroring `peer` live.
-    /// 4) Paused local session -> hands off to `peer` preserving paused/loaded state.
-    /// 5) Both idle -> connects & mirrors `peer` live.
+    /// 3) Actively playing a local song -> ALWAYS hands off mid-playback to `peer` at exact timestamp.
+    /// 4) Not playing locally while `peer.playing` -> enters Controller Mode mirroring `peer` live.
+    /// 5) Paused local session -> hands off to `peer` preserving paused/loaded state.
+    /// 6) Both idle -> connects & mirrors `peer` live.
     fn connect_or_handoff_to_peer(&mut self, peer: crate::connect::DiscoveredPeer) {
+        if !peer.app_version.is_empty() {
+            if let Err(reason) = crate::connect::check_connect_version(
+                self.shell.connect.app_version(),
+                &peer.app_version,
+                &peer.name,
+            ) {
+                self.notice(reason);
+                return;
+            }
+        }
+        if let Some(sq) = self.shell.connect_shared_queue.take() {
+            if let Some(cur) = sq.current().cloned() {
+                self.bump_swap_gen();
+                let pos = self.position;
+                let was_playing = self.is_playing();
+                self.cancel_incoming_stream();
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+                let seeded = crate::connect::RemotePlaybackState {
+                    has_session: true,
+                    playing: was_playing,
+                    title: cur.title.clone(),
+                    artist: cur.artist.clone(),
+                    album: cur.album.clone(),
+                    format: cur.format.clone(),
+                    position_s: pos,
+                    duration_s: cur.duration_s,
+                    volume: self
+                        .shell
+                        .connect_peer_states
+                        .get(&peer.device_id)
+                        .map(|(s, _)| s.volume)
+                        .unwrap_or(120),
+                    ceiling: 120,
+                    shuffled: sq.shuffled,
+                    repeat: sq.repeat,
+                    ..Default::default()
+                };
+                self.shell.connect_swap_grace = Some((
+                    peer.device_id.clone(),
+                    std::time::Instant::now() + std::time::Duration::from_millis(900),
+                    cur.title,
+                    was_playing,
+                ));
+                self.shell
+                    .connect_peer_states
+                    .insert(peer.device_id.clone(), (seeded.clone(), std::time::Instant::now()));
+                let tup = (
+                    peer.device_id.clone(),
+                    peer.name.clone(),
+                    peer.ip.clone(),
+                    peer.tcp_port,
+                );
+                self.shell.connect_active_output = Some(tup.clone());
+                self.shell.connect_linked_peer = Some(tup);
+                self.shell.connect_selected_peer = Some(peer.device_id.clone());
+                self.shell
+                    .connect
+                    .set_remote_mirror_state(Some(peer.clone()), Some(seeded));
+                self.shell.connect.set_active_peer(Some(peer));
+                self.shell.connect.send_session_cmd(
+                    crate::connect::RemoteCmd::SetSharedQueue {
+                        items: sq.ordered_items(),
+                        current_index: sq.index,
+                        shuffled: sq.shuffled,
+                        repeat: sq.repeat,
+                        start_position_s: pos,
+                        auto_play: was_playing,
+                    },
+                );
+                return;
+            }
+        }
         if let Some(stream) = self.shell.connect_incoming_stream.clone() {
             if stream.from_id == peer.device_id {
                 self.bump_swap_gen();
@@ -531,11 +1006,12 @@ impl App {
                     cast_is_cached_only: false,
                     song_count: self.lib.songs.len(),
                     queue_rev: 0,
+                    library_rev: 0,
                     live_stream_ended: false,
                 };
                 self.shell
                     .connect_peer_states
-                    .insert(peer.device_id.clone(), (seeded, std::time::Instant::now()));
+                    .insert(peer.device_id.clone(), (seeded.clone(), std::time::Instant::now()));
                 self.shell.connect_swap_grace = Some((
                     peer.device_id.clone(),
                     std::time::Instant::now() + std::time::Duration::from_millis(850),
@@ -551,6 +1027,9 @@ impl App {
                 self.shell.connect_active_output = Some(tup.clone());
                 self.shell.connect_linked_peer = Some(tup);
                 self.shell.connect_selected_peer = Some(peer.device_id.clone());
+                self.shell
+                    .connect
+                    .set_remote_mirror_state(Some(peer.clone()), Some(seeded));
                 self.shell.connect.set_active_peer(Some(peer));
                 self.shell
                     .connect
@@ -653,6 +1132,7 @@ impl App {
         let bits = song.bits();
         let is_dsd = bits == 1;
         let hires = song.info["hires"] == true || is_dsd;
+        let min_quality_score = Self::song_connect_quality(song);
         let meta = crate::connect::CastPlayMeta {
             start_position_s: start_pos_s.max(0.0),
             title: song.text("title").to_owned(),
@@ -666,6 +1146,7 @@ impl App {
             audio_file_name: audio_file_name.clone(),
             audio_file_size,
             lyric_file_name,
+            min_quality_score,
         };
         let swap_gen = self.bump_swap_gen();
         if purpose == crate::connect::TransferPurpose::CastPlay {
@@ -716,11 +1197,15 @@ impl App {
                 cast_is_cached_only: false,
                 song_count: self.lib.songs.len(),
                 queue_rev: self.shell.list_rev,
+                library_rev: 0,
                 live_stream_ended: false,
             };
             self.shell
                 .connect_peer_states
-                .insert(peer.device_id.clone(), (seeded, std::time::Instant::now()));
+                .insert(peer.device_id.clone(), (seeded.clone(), std::time::Instant::now()));
+            self.shell
+                .connect
+                .set_remote_mirror_state(Some(peer.clone()), Some(seeded));
         }
         self.shell.connect.cast_track(
             peer,
@@ -744,7 +1229,7 @@ impl App {
         };
         self.bump_swap_gen();
         self.shell.connect_swap_grace = None;
-        let (resume_pos, was_playing, matched_id, remote_has_track) = self
+        let (resume_pos, was_playing, matched_id, remote_has_track, remote_shuf, remote_rep) = self
             .shell
             .connect_peer_states
             .get(&peer_id)
@@ -755,14 +1240,24 @@ impl App {
                     0.0
                 };
                 let p = (st.position_s + elapsed).clamp(0.0, st.duration_s.max(0.0));
+                let remote_q = crate::connect::audio_quality_score(&st.format, 0, 0, false);
+                let quality_matched = self
+                    .match_local_song_min_quality(&st.title, &st.artist, &st.album, remote_q)
+                    .or_else(|| {
+                        // Only fall back to filename match if remote didn't advertise higher bit depth
+                        let m = self.match_remote_local_song(st)?;
+                        (Self::song_connect_quality(&self.lib.songs[m]) >= remote_q).then_some(m)
+                    });
                 (
                     p,
                     st.playing,
-                    self.match_remote_local_song(st),
+                    quality_matched,
                     st.has_session && !st.title.is_empty(),
+                    st.shuffled,
+                    st.repeat,
                 )
             })
-            .unwrap_or((self.position, true, None, false));
+            .unwrap_or((self.position, true, None, false, false, 0));
 
         let peer = self
             .shell
@@ -774,6 +1269,7 @@ impl App {
                 device_id: peer_id.clone(),
                 name: peer_name.clone(),
                 os: String::new(),
+                app_version: self.shell.connect.app_version().to_owned(),
                 ip: ip.clone(),
                 tcp_port: port,
                 playing: false,
@@ -786,10 +1282,32 @@ impl App {
 
         // Keep `connect_linked_peer` set so the Now Playing handover switcher stays available for
         // instant continuous swapping back to the partner!
-        self.shell.connect_linked_peer = Some((peer_id, peer_name, ip, port));
-        self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
+        self.shell.connect_linked_peer = Some((peer_id.clone(), peer_name, ip, port));
+        self.shell.connect.set_linked_flag(true);
 
-        // Case A: Remote is playing a song THIS device doesn't own locally -> pull a zero-storage
+        // Preserve the partner's live shared Play Queue locally so Next/Prev stays 100% unified!
+        let taken_queue = if self.shell.connect_remote_queue.0 == peer_id
+            && !self.shell.connect_remote_queue.1.is_empty()
+        {
+            Some((
+                self.shell.connect_remote_queue.1.clone(),
+                self.shell.connect_remote_queue.2,
+            ))
+        } else {
+            None
+        };
+        self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
+        if let Some((q_items, q_idx)) = taken_queue {
+            self.shell.connect_shared_queue = Some(SharedPlayQueue::from_items(
+                q_items,
+                q_idx,
+                remote_shuf,
+                remote_rep,
+            ));
+        }
+
+        // Case A: Remote is playing a song THIS device doesn't own at equal/higher resolution
+        // (e.g., partner-only OR PC's 24-bit/DSD master vs Phone's 16-bit) -> pull a zero-storage
         // bit-perfect LAN stream at exact timestamp via guaranteed `send_session_cmd_and_detach`!
         if matched_id.is_none() && remote_has_track {
             self.shell.connect.send_session_cmd_and_detach(
@@ -903,6 +1421,7 @@ impl App {
                                 device_id: peer_id.clone(),
                                 name: peer_name.clone(),
                                 os: String::new(),
+                                app_version: self.shell.connect.app_version().to_owned(),
                                 ip: ip.clone(),
                                 tcp_port: port,
                                 playing: false,
@@ -1029,6 +1548,41 @@ impl App {
                     ctx.request_repaint();
                 }
                 ConnectEvent::PeerLibraryResults { .. } => {}
+                ConnectEvent::PeerLibrarySynced {
+                    peer_id,
+                    peer_name,
+                    rev,
+                    items,
+                } => {
+                    self.shell.connect_peer_library = (peer_id, peer_name, rev, items);
+                    self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                    self.shell.counts = None;
+                    ctx.request_repaint();
+                }
+                ConnectEvent::VersionMismatch {
+                    peer_id, reason, ..
+                } => {
+                    if self
+                        .shell
+                        .connect_active_output
+                        .as_ref()
+                        .is_some_and(|(id, _, _, _)| id == &peer_id)
+                    {
+                        self.shell.connect_active_output = None;
+                        self.shell.connect_swap_grace = None;
+                    }
+                    if self
+                        .shell
+                        .connect_linked_peer
+                        .as_ref()
+                        .is_some_and(|(id, _, _, _)| id == &peer_id)
+                    {
+                        self.shell.connect_linked_peer = None;
+                        self.shell.connect.set_linked_flag(false);
+                    }
+                    self.notice(reason);
+                    ctx.request_repaint();
+                }
                 ConnectEvent::SessionDeclined { peer_id, peer_name } => {
                     if self
                         .shell
@@ -1038,6 +1592,7 @@ impl App {
                     {
                         self.shell.connect_active_output = None;
                         self.shell.connect_linked_peer = None;
+                        self.shell.connect.set_linked_flag(false);
                     }
                     self.notice(format!("{peer_name} declined connection"));
                 }
@@ -1057,6 +1612,7 @@ impl App {
                                 device_id: from_id.clone(),
                                 name: from_name.clone(),
                                 os: String::new(),
+                                app_version: connect.app_version().to_owned(),
                                 ip: from_ip.clone(),
                                 tcp_port: from_port,
                                 playing: true,
@@ -1087,13 +1643,21 @@ impl App {
                             self.save();
                         }
                         RemoteCmd::ToggleShuffle => {
-                            self.q = self.queue.update(&json!({"op": "shuffle"}));
+                            if let Some(ref mut sq) = self.shell.connect_shared_queue {
+                                sq.toggle_shuffle();
+                            } else {
+                                self.q = self.queue.update(&json!({"op": "shuffle"}));
+                            }
                             self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
                             self.sync_bg_deck();
                             self.sync_os_media(true);
                         }
                         RemoteCmd::CycleRepeat => {
-                            self.q = self.queue.update(&json!({"op": "repeat"}));
+                            if let Some(ref mut sq) = self.shell.connect_shared_queue {
+                                sq.cycle_repeat();
+                            } else {
+                                self.q = self.queue.update(&json!({"op": "repeat"}));
+                            }
                             self.sync_bg_deck();
                             self.sync_os_media(true);
                         }
@@ -1111,17 +1675,67 @@ impl App {
                             }
                         }
                         RemoteCmd::PlayQueueIndex { queue_index } => {
-                            let target_id = self.q["order"]
-                                .as_array()
-                                .and_then(|arr| arr.get(queue_index))
-                                .and_then(|v| v.as_u64())
-                                .map(|x| x as usize);
-                            if let Some(sid) = target_id {
-                                if sid < self.lib.songs.len() {
-                                    self.command(json!({"op": "select", "id": sid}), true);
+                            if let Some(item) = self
+                                .shell
+                                .connect_shared_queue
+                                .as_mut()
+                                .and_then(|sq| sq.select_queue_index(queue_index))
+                            {
+                                self.play_shared_queue_item_locally(item, 0.0, true);
+                            } else {
+                                let target_id = self.q["order"]
+                                    .as_array()
+                                    .and_then(|arr| arr.get(queue_index))
+                                    .and_then(|v| v.as_u64())
+                                    .map(|x| x as usize);
+                                if let Some(sid) = target_id {
+                                    if sid < self.lib.songs.len() {
+                                        self.command(json!({"op": "select", "id": sid}), true);
+                                    }
                                 }
                             }
                         }
+                        RemoteCmd::SetSharedQueue {
+                            items,
+                            current_index,
+                            shuffled,
+                            repeat,
+                            start_position_s,
+                            auto_play,
+                        } => {
+                            self.bump_swap_gen();
+                            if self.shell.connect_active_output.take().is_some() {
+                                self.shell.connect.set_active_peer(None);
+                            }
+                            self.shell.connect_swap_grace = None;
+                            let caller = resolve_caller(&self.shell.connect);
+                            self.shell.connect_linked_peer = Some((
+                                caller.device_id.clone(),
+                                caller.name.clone(),
+                                caller.ip.clone(),
+                                caller.tcp_port,
+                            ));
+                            self.shell.connect.set_linked_flag(true);
+                            self.ensure_partner_library_fetched(&caller);
+                            let sq = SharedPlayQueue::from_items(
+                                items,
+                                current_index,
+                                shuffled,
+                                repeat,
+                            );
+                            let cur = sq.current().cloned();
+                            self.shell.connect_shared_queue = Some(sq);
+                            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                            if let Some(item) = cur {
+                                self.play_shared_queue_item_locally(
+                                    item,
+                                    start_position_s,
+                                    auto_play,
+                                );
+                            }
+                            ctx.request_repaint();
+                        }
+                        RemoteCmd::StreamTrackToCaller { .. } => {}
                         RemoteCmd::StopCast => {
                             self.cancel_incoming_stream();
                             self.sync_bg_deck();
@@ -1135,6 +1749,12 @@ impl App {
                                 .is_some_and(|(id, _, _, _)| id == &from_id)
                             {
                                 self.shell.connect_linked_peer = None;
+                                self.shell.connect_shared_queue = None;
+                                self.shell.connect_peer_library =
+                                    (String::new(), String::new(), 0, Vec::new());
+                                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                                self.shell.counts = None;
+                                self.shell.connect.set_linked_flag(false);
                             }
                         }
                         RemoteCmd::HandoffToCaller { state } => {
@@ -1142,6 +1762,7 @@ impl App {
                             // enter Controller Mode with the atomic live state snapshot!
                             self.bump_swap_gen();
                             self.cancel_incoming_stream();
+                            self.shell.connect_shared_queue = None;
                             self.sync_bg_deck();
                             self.sync_os_media(true);
                             let caller = resolve_caller(&self.shell.connect);
@@ -1155,7 +1776,7 @@ impl App {
                                 self.position = state.position_s;
                                 self.shell.connect_peer_states.insert(
                                     caller.device_id.clone(),
-                                    (state, std::time::Instant::now()),
+                                    (state.clone(), std::time::Instant::now()),
                                 );
                             }
                             let tup = (
@@ -1167,6 +1788,9 @@ impl App {
                             self.shell.connect_active_output = Some(tup.clone());
                             self.shell.connect_linked_peer = Some(tup);
                             self.shell.connect_selected_peer = Some(caller.device_id.clone());
+                            self.shell
+                                .connect
+                                .set_remote_mirror_state(Some(caller.clone()), Some(state));
                             self.shell.connect.set_active_peer(Some(caller));
                             ctx.request_repaint();
                         }
@@ -1359,8 +1983,27 @@ impl App {
                             self.shell.connect.set_active_peer(None);
                         }
                         self.shell.connect_swap_grace = None;
-                        self.shell.connect_linked_peer =
-                            Some((from_id, from_name, from_ip, from_port));
+                        self.shell.connect_linked_peer = Some((
+                            from_id.clone(),
+                            from_name.clone(),
+                            from_ip.clone(),
+                            from_port,
+                        ));
+                        self.shell.connect.set_linked_flag(true);
+                        self.ensure_partner_library_fetched(&crate::connect::DiscoveredPeer {
+                            device_id: from_id,
+                            name: from_name.clone(),
+                            os: String::new(),
+                            app_version: self.shell.connect.app_version().to_owned(),
+                            ip: from_ip,
+                            tcp_port: from_port,
+                            playing: false,
+                            title: String::new(),
+                            artist: String::new(),
+                            trusted: true,
+                            last_seen: std::time::Instant::now(),
+                            manual: true,
+                        });
                         self.has_session = true;
                         self.id = sid;
                         self.prev = sid;
@@ -1450,6 +2093,21 @@ impl App {
                         from_ip.clone(),
                         from_port,
                     ));
+                    self.shell.connect.set_linked_flag(true);
+                    self.ensure_partner_library_fetched(&crate::connect::DiscoveredPeer {
+                        device_id: from_id.clone(),
+                        name: from_name.clone(),
+                        os: String::new(),
+                        app_version: self.shell.connect.app_version().to_owned(),
+                        ip: from_ip.clone(),
+                        tcp_port: from_port,
+                        playing: false,
+                        title: String::new(),
+                        artist: String::new(),
+                        trusted: true,
+                        last_seen: std::time::Instant::now(),
+                        manual: true,
+                    });
                     self.shell.connect_incoming_stream = Some(IncomingLiveStream {
                         from_id,
                         from_name,
@@ -1516,6 +2174,7 @@ impl App {
                             device_id: peer_id,
                             name: peer_name.clone(),
                             os: String::new(),
+                            app_version: self.shell.connect.app_version().to_owned(),
                             ip: peer_ip,
                             tcp_port: peer_port,
                             playing: true,
@@ -1682,7 +2341,8 @@ impl App {
     }
 
     /// Sleek borderless Walkman output switcher right on Now Playing (`This device  ·  Partner`)
-    /// with a smoothly gliding luminous gold underline for 1-tap continuous mid-playback swaps!
+    /// Sleek, perfectly centered, zero-glow Walkman output switcher right on Now Playing
+    /// (`This device  ·  Partner`) with a crisp gliding gold underline for 1-tap continuous swaps!
     fn render_cast_banner(&mut self, c: &Canvas, y: f32) -> bool {
         let Some((peer_id, peer_name, peer_ip, peer_port)) = self.active_handover_partner() else {
             return false;
@@ -1692,45 +2352,9 @@ impl App {
 
         let row_h = 30.;
         let cy = y + 12.;
-        let left_x = 18.;
-        let seg_w = 152.;
-        let right_x = 190.;
 
-        let lf = c.feel(
-            Id::new(("handover-local", c.start.x as i32)),
-            left_x,
-            y,
-            seg_w,
-            row_h,
-            GOLD,
-        );
-        let rf = c.feel(
-            Id::new(("handover-remote", c.start.x as i32)),
-            right_x,
-            y,
-            seg_w,
-            row_h,
-            GOLD,
-        );
-
-        let slide_t = c.p.ctx().animate_value_with_time(
-            Id::new(("handover-slide", c.start.x as i32)),
-            if remote_active { 1.0 } else { 0.0 },
-            0.24,
-        );
-
-        let local_col = if !remote_active {
-            mix(GOLD, WHITE, lf.glow * 0.28)
-        } else {
-            mix(rgba(148), GOLD, lf.glow * 0.85)
-        };
-        let remote_col = if remote_active {
-            mix(GOLD, WHITE, rf.glow * 0.28)
-        } else {
-            mix(rgba(148), GOLD, rf.glow * 0.85)
-        };
-
-        // Measure both labels cleanly so each segment centers tightly around the midline
+        // Measure exact rendered widths so the entire `[device] This · [wave] Partner` unit is
+        // mathematically dead-center on `180.` regardless of asymmetric device name lengths!
         let font = FontId::new(12.2 * c.s, FontFamily::Name("SST Medium".into()));
         let max_lbl_w = 114.;
         let lw = (c
@@ -1748,51 +2372,90 @@ impl App {
             / c.s)
             .min(max_lbl_w);
 
-        let left_group_w = 18. + lw;
-        let left_start = (168. - left_group_w).max(left_x + 4.);
-        let right_start = right_x + 2.;
+        let icon_gap = 16.;
+        let dot_gap = 12.;
+        let left_group_w = icon_gap + lw;
+        let right_group_w = icon_gap + rw;
+        let total_w = left_group_w + dot_gap * 2. + right_group_w;
+        let left_start = ((360. - total_w) * 0.5).max(14.);
+        let dot_x = left_start + left_group_w + dot_gap;
+        let right_start = dot_x + dot_gap;
 
-        // Left segment: This device
-        self.draw_mini_device_icon(c, left_start + 7., cy, local_col);
-        c.weight("SST Medium").glow_label(
-            left_start + 18.,
+        let left_hit_x = (left_start - 10.).max(8.);
+        let left_hit_w = (dot_x - 2. - left_hit_x).max(40.);
+        let right_hit_x = dot_x + 2.;
+        let right_hit_w = ((right_start + right_group_w + 10.).min(352.) - right_hit_x).max(40.);
+
+        let lf = c.feel(
+            Id::new(("handover-local", c.start.x as i32)),
+            left_hit_x,
+            y,
+            left_hit_w,
+            row_h,
+            GOLD,
+        );
+        let rf = c.feel(
+            Id::new(("handover-remote", c.start.x as i32)),
+            right_hit_x,
+            y,
+            right_hit_w,
+            row_h,
+            GOLD,
+        );
+
+        let slide_t = c.p.ctx().animate_value_with_time(
+            Id::new(("handover-slide", c.start.x as i32)),
+            if remote_active { 1.0 } else { 0.0 },
+            0.24,
+        );
+
+        let local_col = if !remote_active {
+            mix(GOLD, WHITE, lf.hover * 0.22)
+        } else {
+            mix(rgba(148), GOLD, lf.hover * 0.78)
+        };
+        let remote_col = if remote_active {
+            mix(GOLD, WHITE, rf.hover * 0.22)
+        } else {
+            mix(rgba(148), GOLD, rf.hover * 0.78)
+        };
+
+        // Left segment: This device (crisp, zero glow)
+        self.draw_mini_device_icon(c, left_start + 6., cy, local_col);
+        c.weight("SST Medium").label(
+            left_start + icon_gap,
             cy,
             max_lbl_w,
             12.2,
             local_col,
-            GOLD,
-            lf.glow.max(if !remote_active { 0.22 } else { 0. }),
             &my_name,
             false,
         );
 
-        // Whisper-clean center separator dot
-        c.circle(180., cy, 1.5, rgba(96));
+        // Whisper-clean centered separator dot
+        c.circle(dot_x, cy, 1.4, rgba(96));
 
-        // Right segment: Partner Walkman
-        self.draw_mini_wave_icon(c, right_start + 7., cy, remote_col);
-        c.weight("SST Medium").glow_label(
-            right_start + 18.,
+        // Right segment: Partner Walkman (crisp, zero glow)
+        self.draw_mini_wave_icon(c, right_start + 6., cy, remote_col);
+        c.weight("SST Medium").label(
+            right_start + icon_gap,
             cy,
             max_lbl_w,
             12.2,
             remote_col,
-            GOLD,
-            rf.glow.max(if remote_active { 0.22 } else { 0. }),
             &peer_name,
             false,
         );
 
-        // Fluidly gliding luminous gold underline beneath the active output device
+        // Fluidly gliding crisp gold underline beneath the active output device (zero bloom/glow!)
         let left_bar_cx = left_start + left_group_w * 0.5;
-        let right_bar_cx = right_start + (18. + rw) * 0.5;
+        let right_bar_cx = right_start + right_group_w * 0.5;
         let st_eased = ease(slide_t);
         let bar_cx = left_bar_cx + (right_bar_cx - left_bar_cx) * st_eased;
         let left_bar_w = (left_group_w * 0.52).clamp(24., 62.);
-        let right_bar_w = ((18. + rw) * 0.52).clamp(24., 62.);
+        let right_bar_w = (right_group_w * 0.52).clamp(24., 62.);
         let bar_w = left_bar_w + (right_bar_w - left_bar_w) * st_eased;
         let bar_y = cy + 12.5;
-        c.ambient_glow(c.at(bar_cx, bar_y), 18. * c.s, GOLD, 0.24);
         c.fill(bar_cx - bar_w * 0.5, bar_y, bar_w, 1.8, 0.9, GOLD);
 
         // 1-tap continuous handover right from Now Playing!
@@ -1814,6 +2477,7 @@ impl App {
                         device_id: peer_id,
                         name: peer_name,
                         os: String::new(),
+                        app_version: self.shell.connect.app_version().to_owned(),
                         ip: peer_ip,
                         tcp_port: peer_port,
                         playing: false,
@@ -1916,6 +2580,100 @@ impl App {
         }
     }
 
+    /// Renders this device's unified local+partner `SharedPlayQueue` seamlessly inside `Page::Queue`!
+    fn render_local_shared_queue_rows(&mut self, c: &Canvas, w: f32, top: f32, bottom: f32) {
+        let Some(ref sq) = self.shell.connect_shared_queue else {
+            return;
+        };
+        let list = sq.ordered_items();
+        let my_id = self.shell.connect.device_id().to_owned();
+        let count_lbl = if list.len() == 1 {
+            "1 track  ·  Shared queue".to_owned()
+        } else {
+            format!("{} tracks  ·  Shared queue", list.len())
+        };
+        c.label(18., top + 16., w - 36., 12., DIM, &count_lbl, false);
+        let list_top = top + 39.;
+        if list.is_empty() {
+            c.text(w / 2., list_top + 56., 15., DIM, "Queue is empty");
+            return;
+        }
+        let row_h = 58.;
+        let max_scroll = (list.len() as f32 * row_h - (bottom - list_top)).max(0.);
+        self.shell.scroll_main.offset = self.scroll;
+        self.scroll = self.shell.scroll_main.step(
+            c.p.ctx(),
+            c.inside(0., list_top, w, bottom - list_top),
+            c.held,
+            c.s,
+            max_scroll,
+            self.time,
+        );
+        let mut sc = c.shift(0., list_top - self.scroll);
+        sc.p = c.p.with_clip_rect(Rect::from_min_max(
+            pos2(c.pane.left(), c.at(0., list_top).y),
+            pos2(c.pane.right(), c.at(0., bottom).y),
+        ));
+        sc.clicked &= c.inside(0., list_top, w, bottom - list_top);
+
+        let mut jump_idx = None;
+        for (i, item) in list.iter().enumerate() {
+            let y = i as f32 * row_h;
+            if y + row_h < self.scroll - 20. || y > self.scroll + (bottom - list_top) + 20. {
+                continue;
+            }
+            let feel = sc.feel(Id::new(("shared-q-row", i)), 10., y, w - 20., row_h, GOLD);
+            sc.surface_glow(10., y + row_h * 0.5, w - 20., row_h - 2., feel, item.is_current, GOLD);
+            let title_col = if item.is_current {
+                mix(GOLD, WHITE, feel.glow * 0.25)
+            } else {
+                mix(WHITE, GOLD, feel.glow * 0.8)
+            };
+            sc.weight("SST Medium").glow_label(
+                22.,
+                y + 20.,
+                w - 92.,
+                14.2,
+                title_col,
+                GOLD,
+                feel.glow.max(if item.is_current { 0.22 } else { 0. }),
+                &item.title,
+                false,
+            );
+            let is_partner = !item.owner_device_id.is_empty() && item.owner_device_id != my_id;
+            let sub_x = if is_partner {
+                self.draw_mini_wave_icon(&sc, 27., y + 39., if item.is_current { GOLD } else { rgba(132) });
+                38.
+            } else {
+                22.
+            };
+            sc.label(sub_x, y + 39., w - 92. - (sub_x - 22.), 11.8, DIM, &item.artist, false);
+            sc.label(
+                w - 66.,
+                y + row_h * 0.5,
+                48.,
+                11.6,
+                if item.is_current { GOLD } else { DIM },
+                &clock(item.duration_s),
+                true,
+            );
+            sc.hairline_h(22., y + row_h - 1., w - 44., 18);
+            if feel.clicked {
+                jump_idx = Some(item.queue_index);
+            }
+        }
+        if let Some(qi) = jump_idx {
+            if let Some(item) = self
+                .shell
+                .connect_shared_queue
+                .as_mut()
+                .and_then(|sq| sq.select_queue_index(qi))
+            {
+                self.play_shared_queue_item_locally(item, 0.0, true);
+            }
+        }
+    }
+
     /// Pure, minimal, containerless Sony Walkman Connect page (`Page::Connect`):
     /// simply lists This Device + Available Walkman Devices (zero Send clutter, zero drawers).
     fn connect_page(&mut self, c: &Canvas) {
@@ -1949,6 +2707,7 @@ impl App {
                     device_id: id.clone(),
                     name: name.clone(),
                     os: "android".into(),
+                    app_version: self.shell.connect.app_version().to_owned(),
                     ip: ip.clone(),
                     tcp_port: port,
                     playing: true,

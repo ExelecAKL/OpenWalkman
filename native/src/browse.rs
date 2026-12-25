@@ -735,6 +735,12 @@ impl App {
                     self.mini(c);
                     return;
                 }
+                if self.shell.connect_shared_queue.is_some() {
+                    let bottom = c.h - if self.shell.wide { 22. } else { 86. };
+                    self.render_local_shared_queue_rows(c, w, top, bottom);
+                    self.mini(c);
+                    return;
+                }
                 // Play Queue compact header bar: track count + drag hint + Clear button.
                 let q_len = self.q["order"]
                     .as_array()
@@ -786,6 +792,16 @@ impl App {
         };
         let eff_sort = self.shell.sort.effective(page, self.shell.group.0);
         let eff_filter = self.shell.audio_filter.effective(page);
+        let partner_linked = self.active_handover_partner().is_some();
+        let peer_lib_sig = if partner_linked {
+            self.shell
+                .connect_peer_library
+                .2
+                .wrapping_mul(31)
+                .wrapping_add(self.shell.connect_peer_library.3.len() as u64)
+        } else {
+            0
+        };
         let cache_key = (
             page as u8,
             self.lib.songs.len(),
@@ -796,6 +812,7 @@ impl App {
             self.shell.group.0,
             self.shell.group.1.clone(),
             self.shell.list_rev,
+            peer_lib_sig,
         );
         if self.shell.row_cache.key != cache_key {
             let tokens: Vec<String> = self
@@ -823,12 +840,31 @@ impl App {
                 .to_lowercase();
                 tokens.iter().all(|tok| hay.contains(tok))
             };
-            let mut items: Vec<usize> = if page == Queue {
+            let matches_remote_query = |ri: &crate::connect::RemoteLibraryItem| -> bool {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    ri.title, ri.artist, ri.album, ri.genre, ri.format
+                )
+                .to_lowercase();
+                tokens.iter().all(|tok| hay.contains(tok))
+            };
+            let allow_merge = partner_linked
+                && !self.shell.connect_peer_library.3.is_empty()
+                && matches!(page, Library | HiRes | Albums | Artists | Genres)
+                || (partner_linked
+                    && !self.shell.connect_peer_library.3.is_empty()
+                    && page == Collection
+                    && matches!(self.shell.group.0, "album" | "artist" | "genre"));
+
+            let mut items: Vec<BrowseEntry> = if page == Queue {
                 self.q["order"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|v| v.as_u64().map(|id| id as usize))
+                    .filter_map(|v| v.as_u64().map(|id| BrowseEntry::Local(id as usize)))
                     .collect()
             } else if page == Collection && self.shell.group.0 == "list" {
                 let reverse: HashMap<_, _> = self
@@ -849,9 +885,11 @@ impl App {
                         let s = &self.lib.songs[id];
                         eff_filter.matches(s) && matches_query(s)
                     })
+                    .map(BrowseEntry::Local)
                     .collect()
             } else {
-                self.lib
+                let local_ids: Vec<usize> = self
+                    .lib
                     .songs
                     .iter()
                     .enumerate()
@@ -864,48 +902,211 @@ impl App {
                                 s.path.parent() == Some(std::path::Path::new(&self.shell.group.1))
                             }
                             Collection if self.shell.group.0 == "artist" => {
-                                s.text("artist") == self.shell.group.1
+                                s.text("artist").eq_ignore_ascii_case(&self.shell.group.1)
                                     || credits(s.text("artist"))
-                                        .contains(&self.shell.group.1.as_str())
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case(&self.shell.group.1))
                             }
-                            Collection => s.text(self.shell.group.0) == self.shell.group.1,
+                            Collection => s.text(self.shell.group.0).eq_ignore_ascii_case(&self.shell.group.1),
                             Transfers => !s.path.starts_with(self.lib.root.join("demo")),
                             _ => true,
                         }) && eff_filter.matches(s)
                             && matches_query(s)
                     })
                     .map(|(i, _)| i)
-                    .collect()
+                    .collect();
+                if allow_merge {
+                    // Audiophile quality-first deduplication across local + partner collections!
+                    // Whenever BOTH devices have the same song, automatically pick the highest-res
+                    // master (e.g., PC 24-bit/DSD beats Phone 16-bit/MP3); equal quality stays local.
+                    let mut merged: Vec<BrowseEntry> = Vec::with_capacity(
+                        local_ids.len() + self.shell.connect_peer_library.3.len(),
+                    );
+                    let mut key_slot: HashMap<(String, String), (usize, u64)> =
+                        HashMap::with_capacity(local_ids.len());
+                    for sid in local_ids {
+                        let s = &self.lib.songs[sid];
+                        let k = (
+                            crate::connect::normalize_track_key(s.text("title")),
+                            crate::connect::normalize_track_key(s.text("artist")),
+                        );
+                        let q = Self::song_connect_quality(s);
+                        if !k.0.is_empty() && !k.1.is_empty() {
+                            if let Some(&(slot, old_q)) = key_slot.get(&k) {
+                                if q > old_q {
+                                    merged[slot] = BrowseEntry::Local(sid);
+                                    key_slot.insert(k, (slot, q));
+                                }
+                                continue;
+                            }
+                            let slot = merged.len();
+                            merged.push(BrowseEntry::Local(sid));
+                            key_slot.insert(k, (slot, q));
+                        } else {
+                            merged.push(BrowseEntry::Local(sid));
+                        }
+                    }
+                    for (ridx, ri) in self.shell.connect_peer_library.3.iter().enumerate() {
+                        let page_ok = match page {
+                            HiRes => ri.hires || ri.bits == 1,
+                            Collection if self.shell.group.0 == "artist" => {
+                                ri.artist.eq_ignore_ascii_case(&self.shell.group.1)
+                                    || credits(&ri.artist)
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case(&self.shell.group.1))
+                            }
+                            Collection if self.shell.group.0 == "album" => {
+                                ri.album.eq_ignore_ascii_case(&self.shell.group.1)
+                            }
+                            Collection if self.shell.group.0 == "genre" => {
+                                ri.genre.eq_ignore_ascii_case(&self.shell.group.1)
+                            }
+                            _ => true,
+                        };
+                        if !page_ok
+                            || !eff_filter.matches_remote(ri)
+                            || !matches_remote_query(ri)
+                        {
+                            continue;
+                        }
+                        let k = (
+                            crate::connect::normalize_track_key(&ri.title),
+                            crate::connect::normalize_track_key(&ri.artist),
+                        );
+                        let rq = crate::connect::audio_quality_score(
+                            &ri.format,
+                            ri.bits,
+                            ri.rate,
+                            ri.hires,
+                        );
+                        if !k.0.is_empty() && !k.1.is_empty() {
+                            if let Some(&(slot, old_q)) = key_slot.get(&k) {
+                                // Strictly better partner master replaces lower-res local copy!
+                                if rq > old_q {
+                                    merged[slot] = BrowseEntry::Remote(ridx);
+                                    key_slot.insert(k, (slot, rq));
+                                }
+                            } else {
+                                let slot = merged.len();
+                                merged.push(BrowseEntry::Remote(ridx));
+                                key_slot.insert(k, (slot, rq));
+                            }
+                        } else {
+                            merged.push(BrowseEntry::Remote(ridx));
+                        }
+                    }
+                    merged
+                } else {
+                    local_ids.into_iter().map(BrowseEntry::Local).collect()
+                }
             };
             if page == Transfers {
-                items.sort_by_key(|&id| {
-                    std::cmp::Reverse(
-                        self.lib.songs[id].info["added"]
-                            .as_u64()
-                            .unwrap_or_default(),
-                    )
+                items.sort_by_key(|e| {
+                    let added = e
+                        .local_id()
+                        .map(|id| self.lib.songs[id].info["added"].as_u64().unwrap_or_default())
+                        .unwrap_or(0);
+                    std::cmp::Reverse(added)
                 });
                 items.truncate(TRANSFER_COUNT);
             }
+            let songs_ref = &self.lib.songs;
+            let peer_ref = &self.shell.connect_peer_library.3;
+            let e_title = |e: BrowseEntry| -> &str {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].text("title"),
+                    BrowseEntry::Remote(i) => peer_ref[i].title.as_str(),
+                }
+            };
+            let e_artist = |e: BrowseEntry| -> &str {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].text("artist"),
+                    BrowseEntry::Remote(i) => peer_ref[i].artist.as_str(),
+                }
+            };
+            let e_album = |e: BrowseEntry| -> &str {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].text("album"),
+                    BrowseEntry::Remote(i) => peer_ref[i].album.as_str(),
+                }
+            };
+            let e_genre = |e: BrowseEntry| -> &str {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].text("genre"),
+                    BrowseEntry::Remote(i) => peer_ref[i].genre.as_str(),
+                }
+            };
+            let e_year = |e: BrowseEntry| -> u64 {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].info["year"].as_u64().unwrap_or(0),
+                    BrowseEntry::Remote(i) => peer_ref[i].year,
+                }
+            };
+            let e_disc = |e: BrowseEntry| -> u64 {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].info["disc_number"].as_u64().unwrap_or(1),
+                    BrowseEntry::Remote(i) => peer_ref[i].disc_number.max(1),
+                }
+            };
+            let e_track = |e: BrowseEntry| -> u64 {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].info["track_number"]
+                        .as_u64()
+                        .unwrap_or(u64::MAX),
+                    BrowseEntry::Remote(i) => {
+                        if peer_ref[i].track_number == 0 {
+                            u64::MAX
+                        } else {
+                            peer_ref[i].track_number
+                        }
+                    }
+                }
+            };
+            let e_dur = |e: BrowseEntry| -> f64 {
+                match e {
+                    BrowseEntry::Local(i) => songs_ref[i].duration(),
+                    BrowseEntry::Remote(i) => peer_ref[i].duration_s,
+                }
+            };
+            let e_qual = |e: BrowseEntry| -> u64 {
+                match e {
+                    BrowseEntry::Local(i) => Self::song_connect_quality(&songs_ref[i]),
+                    BrowseEntry::Remote(i) => {
+                        let ri = &peer_ref[i];
+                        crate::connect::audio_quality_score(&ri.format, ri.bits, ri.rate, ri.hires)
+                    }
+                }
+            };
+
             let desc = self.shell.sort_desc;
             let mut people = Vec::new();
             let mut counts = Vec::new();
+            let mut group_labels = Vec::new();
             if page == Artists {
-                let mut map: HashMap<String, (usize, String, usize, usize)> = HashMap::new();
-                for (ord, &id) in items.iter().enumerate() {
-                    for name in credits(self.lib.songs[id].text("artist")) {
+                let mut map: HashMap<String, (BrowseEntry, String, usize, usize)> = HashMap::new();
+                for (ord, &entry) in items.iter().enumerate() {
+                    for name in credits(e_artist(entry)) {
                         let key = name.to_lowercase();
                         map.entry(key)
-                            .and_modify(|e| e.2 += 1)
-                            .or_insert((id, name.to_string(), 1, ord));
+                            .and_modify(|e| {
+                                e.2 += 1;
+                                // Prefer a local representative so local cover art displays when available!
+                                if matches!(e.0, BrowseEntry::Remote(_))
+                                    && matches!(entry, BrowseEntry::Local(_))
+                                {
+                                    e.0 = entry;
+                                }
+                            })
+                            .or_insert((entry, name.to_string(), 1, ord));
                     }
                 }
-                let mut entries: Vec<(usize, String, usize, usize)> = map.into_values().collect();
+                let mut entries: Vec<(BrowseEntry, String, usize, usize)> =
+                    map.into_values().collect();
                 match eff_sort {
                     SortMode::Added => entries.sort_by_key(|e| e.3),
-                    SortMode::Title => entries.sort_by(|a, b| {
-                        a.1.to_lowercase().cmp(&b.1.to_lowercase())
-                    }),
+                    SortMode::Title => {
+                        entries.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                    }
                     SortMode::Tracks => entries.sort_by(|a, b| {
                         a.2.cmp(&b.2)
                             .then_with(|| b.1.to_lowercase().cmp(&a.1.to_lowercase()))
@@ -916,15 +1117,15 @@ impl App {
                     entries.reverse();
                 }
                 items = Vec::with_capacity(entries.len());
-                for (id, name, cnt, _) in entries {
-                    items.push(id);
+                for (entry, name, cnt, _) in entries {
+                    items.push(entry);
                     people.push(name);
                     counts.push(cnt);
                 }
             } else if let Some(g) = group {
-                // Albums or Genres: aggregate track counts, max quality, and release year per group!
                 struct GroupEntry {
-                    rep_id: usize,
+                    rep: BrowseEntry,
+                    label: String,
                     name_lc: String,
                     artist_lc: String,
                     count: usize,
@@ -933,12 +1134,15 @@ impl App {
                     first_ord: usize,
                 }
                 let mut map: HashMap<String, GroupEntry> = HashMap::new();
-                for (ord, &id) in items.iter().enumerate() {
-                    let s = &self.lib.songs[id];
-                    let gname = s.text(g);
+                for (ord, &entry) in items.iter().enumerate() {
+                    let gname = if g == "genre" {
+                        e_genre(entry)
+                    } else {
+                        e_album(entry)
+                    };
                     let gkey = gname.to_lowercase();
-                    let qscore = song_quality_score(s);
-                    let yr = s.info["year"].as_u64().unwrap_or(0);
+                    let qscore = e_qual(entry);
+                    let yr = e_year(entry);
                     map.entry(gkey)
                         .and_modify(|e| {
                             e.count += 1;
@@ -948,15 +1152,24 @@ impl App {
                             if yr > e.max_year {
                                 e.max_year = yr;
                             }
+                            if matches!(e.rep, BrowseEntry::Remote(_))
+                                && matches!(entry, BrowseEntry::Local(_))
+                            {
+                                e.rep = entry;
+                            }
                         })
                         .or_insert_with(|| {
-                            let art_key = s.info["album_artist"]
-                                .as_str()
-                                .filter(|x| !x.is_empty())
-                                .unwrap_or_else(|| s.text("artist"))
-                                .to_lowercase();
+                            let art_key = match entry {
+                                BrowseEntry::Local(i) => songs_ref[i].info["album_artist"]
+                                    .as_str()
+                                    .filter(|x| !x.is_empty())
+                                    .unwrap_or_else(|| songs_ref[i].text("artist"))
+                                    .to_lowercase(),
+                                BrowseEntry::Remote(i) => peer_ref[i].artist.to_lowercase(),
+                            };
                             GroupEntry {
-                                rep_id: id,
+                                rep: entry,
+                                label: gname.to_owned(),
                                 name_lc: gname.to_lowercase(),
                                 artist_lc: art_key,
                                 count: 1,
@@ -971,16 +1184,24 @@ impl App {
                     SortMode::Added => entries.sort_by_key(|e| e.first_ord),
                     SortMode::Title => entries.sort_by(|a, b| a.name_lc.cmp(&b.name_lc)),
                     SortMode::Artist => entries.sort_by(|a, b| {
-                        a.artist_lc.cmp(&b.artist_lc).then_with(|| a.name_lc.cmp(&b.name_lc))
+                        a.artist_lc
+                            .cmp(&b.artist_lc)
+                            .then_with(|| a.name_lc.cmp(&b.name_lc))
                     }),
                     SortMode::Year => entries.sort_by(|a, b| {
-                        a.max_year.cmp(&b.max_year).then_with(|| a.name_lc.cmp(&b.name_lc))
+                        a.max_year
+                            .cmp(&b.max_year)
+                            .then_with(|| a.name_lc.cmp(&b.name_lc))
                     }),
                     SortMode::Tracks => entries.sort_by(|a, b| {
-                        a.count.cmp(&b.count).then_with(|| b.name_lc.cmp(&a.name_lc))
+                        a.count
+                            .cmp(&b.count)
+                            .then_with(|| b.name_lc.cmp(&a.name_lc))
                     }),
                     SortMode::Quality => entries.sort_by(|a, b| {
-                        a.max_quality.cmp(&b.max_quality).then_with(|| b.name_lc.cmp(&a.name_lc))
+                        a.max_quality
+                            .cmp(&b.max_quality)
+                            .then_with(|| b.name_lc.cmp(&a.name_lc))
                     }),
                     _ => entries.sort_by_key(|e| e.first_ord),
                 }
@@ -989,29 +1210,29 @@ impl App {
                 }
                 items = Vec::with_capacity(entries.len());
                 for e in entries {
-                    items.push(e.rep_id);
+                    items.push(e.rep);
                     counts.push(e.count);
+                    group_labels.push(e.label);
                 }
             } else if page != Queue {
                 match eff_sort {
                     SortMode::Added => {
-                        // items already starts in newest-first order
                         if !desc {
                             items.reverse();
                         }
                     }
                     SortMode::Title => {
-                        items.sort_by_cached_key(|&i| self.lib.songs[i].text("title").to_lowercase());
+                        items.sort_by_cached_key(|&e| e_title(e).to_lowercase());
                         if desc {
                             items.reverse();
                         }
                     }
                     SortMode::Artist => {
-                        items.sort_by_cached_key(|&i| {
+                        items.sort_by_cached_key(|&e| {
                             (
-                                self.lib.songs[i].text("artist").to_lowercase(),
-                                self.lib.songs[i].text("album").to_lowercase(),
-                                self.lib.songs[i].text("title").to_lowercase(),
+                                e_artist(e).to_lowercase(),
+                                e_album(e).to_lowercase(),
+                                e_title(e).to_lowercase(),
                             )
                         });
                         if desc {
@@ -1019,13 +1240,12 @@ impl App {
                         }
                     }
                     SortMode::Album => {
-                        items.sort_by_cached_key(|&i| {
-                            let s = &self.lib.songs[i];
+                        items.sort_by_cached_key(|&e| {
                             (
-                                s.text("album").to_lowercase(),
-                                s.info["disc_number"].as_u64().unwrap_or(1),
-                                s.info["track_number"].as_u64().unwrap_or(u64::MAX),
-                                s.text("title").to_lowercase(),
+                                e_album(e).to_lowercase(),
+                                e_disc(e),
+                                e_track(e),
+                                e_title(e).to_lowercase(),
                             )
                         });
                         if desc {
@@ -1033,43 +1253,29 @@ impl App {
                         }
                     }
                     SortMode::TrackNo => {
-                        items.sort_by_cached_key(|&i| {
-                            let s = &self.lib.songs[i];
-                            (
-                                s.info["disc_number"].as_u64().unwrap_or(1),
-                                s.info["track_number"].as_u64().unwrap_or(u64::MAX),
-                                s.text("title").to_lowercase(),
-                            )
+                        items.sort_by_cached_key(|&e| {
+                            (e_disc(e), e_track(e), e_title(e).to_lowercase())
                         });
                         if desc {
                             items.reverse();
                         }
                     }
                     SortMode::Year => {
-                        items.sort_by_cached_key(|&i| {
-                            let s = &self.lib.songs[i];
-                            (
-                                s.info["year"].as_u64().unwrap_or(0),
-                                s.text("album").to_lowercase(),
-                                s.info["track_number"].as_u64().unwrap_or(0),
-                            )
+                        items.sort_by_cached_key(|&e| {
+                            (e_year(e), e_album(e).to_lowercase(), e_track(e))
                         });
                         if desc {
                             items.reverse();
                         }
                     }
                     SortMode::Duration => {
-                        items.sort_by(|&a, &b| {
-                            self.lib.songs[a]
-                                .duration()
-                                .total_cmp(&self.lib.songs[b].duration())
-                        });
+                        items.sort_by(|&a, &b| e_dur(a).total_cmp(&e_dur(b)));
                         if desc {
                             items.reverse();
                         }
                     }
                     SortMode::Quality => {
-                        items.sort_by_key(|&i| song_quality_score(&self.lib.songs[i]));
+                        items.sort_by_key(|&e| e_qual(e));
                         if desc {
                             items.reverse();
                         }
@@ -1081,6 +1287,7 @@ impl App {
             self.shell.row_cache.items = items;
             self.shell.row_cache.people = people;
             self.shell.row_cache.counts = counts;
+            self.shell.row_cache.group_labels = group_labels;
         }
         let item_count = self.shell.row_cache.items.len();
         if page == Transfers && item_count == 0 && self.shell.search.is_empty() {
@@ -1176,7 +1383,7 @@ impl App {
         if just_pressed {
             self.shell.hold_consumed = false;
         }
-        let mut chosen = None;
+        let mut chosen: Option<(usize, BrowseEntry)> = None;
         let mut open_menu: Option<(usize, Option<usize>)> = None;
         let mut toggle_fav: Option<usize> = None;
         let in_list = c.inside(0., top, w, bottom - top);
@@ -1211,7 +1418,7 @@ impl App {
             if drag_snap.is_some_and(|qd| qd.from == n) {
                 continue; // Rendered LAST on top as the elevated floating card!
             }
-            let id = self.shell.row_cache.items[n];
+            let entry = self.shell.row_cache.items[n];
             // Smooth spring-animated row parting during queue drag + post-drop settle!
             let shift_y = if let Some(qd) = drag_snap {
                 let goal = if qd.from < qd.target && n > qd.from && n <= qd.target {
@@ -1222,13 +1429,13 @@ impl App {
                     0.
                 };
                 c.p.ctx()
-                    .animate_value_with_time(Id::new(("q-shift", id)), goal, 0.19)
+                    .animate_value_with_time(Id::new(("q-shift", entry)), goal, 0.19)
             } else {
                 // Keep animation state snapped back to 0 when not dragging
                 let _ = c
                     .p
                     .ctx()
-                    .animate_value_with_time(Id::new(("q-shift", id)), 0., 0.01);
+                    .animate_value_with_time(Id::new(("q-shift", entry)), 0., 0.01);
                 if page == Queue {
                     self.shell
                         .queue_drop_settle
@@ -1243,17 +1450,66 @@ impl App {
                 continue;
             }
             let x = 11. + (n % cols) as f32 * cw;
-            let key = if page == Artists {
+            let key: PathBuf = if page == Artists {
                 let artist_name = self.shell.row_cache.people[n].clone();
                 self.shell
                     .artist_art
                     .portrait_for(&artist_name)
-                    .unwrap_or_else(|| self.lib.songs[id].cover.clone())
+                    .unwrap_or_else(|| match entry {
+                        BrowseEntry::Local(id) => self.lib.songs[id].cover.clone(),
+                        BrowseEntry::Remote(_) => PathBuf::new(),
+                    })
             } else {
-                self.lib.songs[id].cover.clone()
+                match entry {
+                    BrowseEntry::Local(id) => self.lib.songs[id].cover.clone(),
+                    BrowseEntry::Remote(ridx) => {
+                        let alb = self
+                            .shell
+                            .connect_peer_library
+                            .3
+                            .get(ridx)
+                            .map(|ri| ri.album.as_str())
+                            .unwrap_or("");
+                        if !alb.is_empty() {
+                            self.lib
+                                .songs
+                                .iter()
+                                .find(|s| {
+                                    s.text("album").eq_ignore_ascii_case(alb)
+                                        && !s.cover.as_os_str().is_empty()
+                                })
+                                .map(|s| s.cover.clone())
+                                .unwrap_or_default()
+                        } else {
+                            PathBuf::new()
+                        }
+                    }
+                }
             };
             let (tex, colors) = self.lib.cover(c.p.ctx(), &key);
-            let active = id == self.id;
+            let active = match entry {
+                BrowseEntry::Local(id) => {
+                    self.shell.connect_active_output.is_none()
+                        && self.shell.connect_incoming_stream.is_none()
+                        && !self.idle_session()
+                        && id == self.id
+                }
+                BrowseEntry::Remote(ridx) => self
+                    .shell
+                    .connect_peer_library
+                    .3
+                    .get(ridx)
+                    .is_some_and(|ri| {
+                        let nt = crate::connect::normalize_track_key(&ri.title);
+                        if let Some((_, _, ref rst, _)) = self.active_remote_state() {
+                            !nt.is_empty() && crate::connect::normalize_track_key(&rst.title) == nt
+                        } else if let Some(ref ls) = self.shell.connect_incoming_stream {
+                            !nt.is_empty() && crate::connect::normalize_track_key(&ls.title) == nt
+                        } else {
+                            false
+                        }
+                    }),
+            };
             let mut area = area.clone();
             let visibility = ((y + height - top).min(bottom - y) / (height * 0.72)).clamp(0., 1.);
             area.fade(ease(visibility));
@@ -1273,9 +1529,26 @@ impl App {
                 area.art(&tex, x + cw / 2., draw_cy, draw_sz, 7.);
                 focus.rim(&area, x + cw / 2., draw_cy, draw_sz, 7.);
                 let title_text = if page == Artists {
-                    self.shell.row_cache.people[n].as_str()
+                    self.shell.row_cache.people[n].clone()
+                } else if let Some(lbl) = self.shell.row_cache.group_labels.get(n) {
+                    lbl.clone()
                 } else {
-                    self.lib.songs[id].text(k)
+                    match entry {
+                        BrowseEntry::Local(id) => self.lib.songs[id].text(k).to_owned(),
+                        BrowseEntry::Remote(ridx) => self
+                            .shell
+                            .connect_peer_library
+                            .3
+                            .get(ridx)
+                            .map(|ri| {
+                                if k == "genre" {
+                                    ri.genre.clone()
+                                } else {
+                                    ri.album.clone()
+                                }
+                            })
+                            .unwrap_or_default(),
+                    }
                 };
                 area.weight("SST Medium").glow_label(
                     x + 6.,
@@ -1285,17 +1558,29 @@ impl App {
                     mix(WHITE, GOLD, art_feel.glow * 0.85),
                     GOLD,
                     art_feel.glow,
-                    title_text,
+                    &title_text,
                     false,
                 );
                 let cnt = self.shell.row_cache.counts.get(n).copied().unwrap_or(1);
                 let sub_line = if page == Albums {
-                    let s = &self.lib.songs[id];
-                    let art = s.info["album_artist"]
-                        .as_str()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| s.text("artist"));
-                    format!("{}  ·  {} {}", format_artists(art), cnt, if cnt == 1 { "track" } else { "tracks" })
+                    let art = match entry {
+                        BrowseEntry::Local(id) => {
+                            let s = &self.lib.songs[id];
+                            s.info["album_artist"]
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| s.text("artist"))
+                                .to_owned()
+                        }
+                        BrowseEntry::Remote(ridx) => self
+                            .shell
+                            .connect_peer_library
+                            .3
+                            .get(ridx)
+                            .map(|ri| ri.artist.clone())
+                            .unwrap_or_default(),
+                    };
+                    format!("{}  ·  {} {}", format_artists(&art), cnt, if cnt == 1 { "track" } else { "tracks" })
                 } else {
                     format!("{cnt} {}", if cnt == 1 { "track" } else { "tracks" })
                 };
@@ -1309,7 +1594,7 @@ impl App {
                     false,
                 );
                 if art_feel.clicked || (in_list && c.hit(x, y, cw, height)) {
-                    chosen = Some((n, id))
+                    chosen = Some((n, entry))
                 }
             } else {
                 let is_queue = page == Queue;
@@ -1369,8 +1654,42 @@ impl App {
                     }
                     left_shift = 24.;
                 }
-                let song = &self.lib.songs[id];
-                let artist_disp = format_artists(song.text("artist"));
+                let (row_title, row_artist_raw, row_album, row_dur, row_fmt, row_hires, local_id_opt) =
+                    match entry {
+                        BrowseEntry::Local(id) => {
+                            let s = &self.lib.songs[id];
+                            (
+                                s.text("title").to_owned(),
+                                s.text("artist").to_owned(),
+                                s.text("album").to_owned(),
+                                s.duration(),
+                                s.text("format").to_owned(),
+                                s.info["hires"] == true || s.bits() == 1,
+                                Some(id),
+                            )
+                        }
+                        BrowseEntry::Remote(ridx) => {
+                            let Some(ri) = self.shell.connect_peer_library.3.get(ridx) else {
+                                continue;
+                            };
+                            let short_fmt = ri
+                                .format
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("STREAM")
+                                .to_owned();
+                            (
+                                ri.title.clone(),
+                                ri.artist.clone(),
+                                ri.album.clone(),
+                                ri.duration_s,
+                                short_fmt,
+                                ri.hires || ri.bits == 1,
+                                None,
+                            )
+                        }
+                    };
+                let artist_disp = format_artists(&row_artist_raw);
                 let art_cx = x + 28. + left_shift;
                 let art_sz = if is_queue { 40. } else { 42. };
                 area.art(
@@ -1398,13 +1717,24 @@ impl App {
                     },
                     GOLD,
                     row_glow,
-                    song.text("title"),
+                    &row_title,
                     false,
                 );
+                let artist_x = if local_id_opt.is_none() {
+                    self.draw_mini_wave_icon(
+                        &area,
+                        text_x + 5.5 + feel.hover * 1.5,
+                        y + 40.,
+                        if active { GOLD } else { mix(rgba(138), GOLD, feel.glow * 0.7) },
+                    );
+                    text_x + 16.
+                } else {
+                    text_x
+                };
                 area.glow_label(
-                    text_x + feel.hover * 1.5,
+                    artist_x + feel.hover * 1.5,
                     y + 40.,
-                    title,
+                    (title - (artist_x - text_x)).max(40.),
                     12.,
                     mix(rgba(170), mix(WHITE, GOLD, 0.42), feel.glow * 0.6),
                     GOLD,
@@ -1423,7 +1753,7 @@ impl App {
                         mix(DIM, mix(WHITE, GOLD, 0.4), feel.glow * 0.55),
                         GOLD,
                         feel.glow * 0.5,
-                        song.text("album"),
+                        &row_album,
                         false,
                     )
                 }
@@ -1438,91 +1768,98 @@ impl App {
                     },
                     GOLD,
                     feel.glow * 0.65,
-                    &clock(song.duration()),
+                    &clock(row_dur),
                 );
                 area.glow_text(
                     w - 90.,
                     y + 40.,
                     10.5,
-                    if song.info["hires"] == true {
+                    if row_hires {
                         GOLD
                     } else {
                         mix(DIM, GOLD, feel.glow * 0.6)
                     },
                     GOLD,
                     feel.glow * 0.55,
-                    song.text("format"),
+                    &row_fmt,
                 );
-                let star = song.favorite;
-                let star_feel =
-                    area.feel(Id::new(("row-star", n % 128)), w - 66., y + 6., 30., 48., GOLD);
-                let star_glow = star_feel
-                    .glow
-                    .max(if star { 0.30 } else { 0. })
-                    .max(feel.glow * 0.35);
-                self.glow_icon(
-                    &area,
-                    if star {
-                        "btn_audio_play_favorite_on_normal"
-                    } else {
-                        "btn_audio_play_favorite_off_normal"
-                    },
-                    w - 51.,
-                    y + 30.,
-                    30. + star_feel.hover * 2. - star_feel.press * 2. + star_feel.bounce * 2.4,
-                    30. + star_feel.hover * 2. - star_feel.press * 2. + star_feel.bounce * 2.4,
-                    if star {
-                        mix(GOLD, WHITE, star_feel.glow * 0.28)
-                    } else {
-                        mix(rgba(135), GOLD, star_feel.glow.max(feel.glow * 0.45))
-                    },
-                    GOLD,
-                    star_glow,
-                );
-                // 3 vertical dots (Song action menu trigger)
-                let more_feel =
-                    area.feel(Id::new(("row-more", n % 128)), w - 36., y + 6., 30., 48., GOLD);
-                let more_glow = more_feel.glow.max(feel.glow * 0.32);
-                let dot_col = mix(rgba(162), GOLD, more_glow);
-                if more_feel.glow > 0.02 {
-                    area.ambient_glow(
-                        area.at(w - 21., y + 30.),
-                        18. * area.s,
+                if let Some(id) = local_id_opt {
+                    let star = self.lib.songs[id].favorite;
+                    let star_feel =
+                        area.feel(Id::new(("row-star", n % 128)), w - 66., y + 6., 30., 48., GOLD);
+                    let star_glow = star_feel
+                        .glow
+                        .max(if star { 0.30 } else { 0. })
+                        .max(feel.glow * 0.35);
+                    self.glow_icon(
+                        &area,
+                        if star {
+                            "btn_audio_play_favorite_on_normal"
+                        } else {
+                            "btn_audio_play_favorite_off_normal"
+                        },
+                        w - 51.,
+                        y + 30.,
+                        30. + star_feel.hover * 2. - star_feel.press * 2. + star_feel.bounce * 2.4,
+                        30. + star_feel.hover * 2. - star_feel.press * 2. + star_feel.bounce * 2.4,
+                        if star {
+                            mix(GOLD, WHITE, star_feel.glow * 0.28)
+                        } else {
+                            mix(rgba(135), GOLD, star_feel.glow.max(feel.glow * 0.45))
+                        },
                         GOLD,
-                        0.18 * more_feel.glow,
+                        star_glow,
                     );
-                }
-                let dot_r = 1.65 + more_feel.hover * 0.22 - more_feel.press * 0.2;
-                for dy in [-5.4, 0., 5.4] {
-                    area.circle(w - 21., y + 30. + dy, dot_r, dot_col);
-                }
-
-                // Trigger 1: 3-dot button click
-                if more_feel.clicked {
-                    open_menu = Some((id, row_ctx));
-                } else if star_feel.clicked {
-                    toggle_fav = Some(id);
-                } else if in_list && right_click && c.inside(x, y, cw, height) {
-                    // Trigger 2: Desktop right-click anywhere on row
-                    open_menu = Some((id, row_ctx));
-                } else if in_list
-                    && just_pressed
-                    && self.shell.queue_drag.is_none()
-                    && c.inside(x + left_shift, y, cw - left_shift - 68., height)
-                {
-                    // Trigger 3: Start 420ms press-and-hold timer
-                    self.shell.hold_row = Some((id, row_ctx, self.time, c.pointer));
-                } else if feel.clicked && !self.shell.hold_consumed && self.shell.queue_drag.is_none() {
-                    if !is_queue || c.pointer.x >= x + 32. {
-                        chosen = Some((n, id));
+                    // 3 vertical dots (Song action menu trigger)
+                    let more_feel =
+                        area.feel(Id::new(("row-more", n % 128)), w - 36., y + 6., 30., 48., GOLD);
+                    let more_glow = more_feel.glow.max(feel.glow * 0.32);
+                    let dot_col = mix(rgba(162), GOLD, more_glow);
+                    if more_feel.glow > 0.02 {
+                        area.ambient_glow(
+                            area.at(w - 21., y + 30.),
+                            18. * area.s,
+                            GOLD,
+                            0.18 * more_feel.glow,
+                        );
                     }
+                    let dot_r = 1.65 + more_feel.hover * 0.22 - more_feel.press * 0.2;
+                    for dy in [-5.4, 0., 5.4] {
+                        area.circle(w - 21., y + 30. + dy, dot_r, dot_col);
+                    }
+
+                    // Trigger 1: 3-dot button click
+                    if more_feel.clicked {
+                        open_menu = Some((id, row_ctx));
+                    } else if star_feel.clicked {
+                        toggle_fav = Some(id);
+                    } else if in_list && right_click && c.inside(x, y, cw, height) {
+                        // Trigger 2: Desktop right-click anywhere on row
+                        open_menu = Some((id, row_ctx));
+                    } else if in_list
+                        && just_pressed
+                        && self.shell.queue_drag.is_none()
+                        && c.inside(x + left_shift, y, cw - left_shift - 68., height)
+                    {
+                        // Trigger 3: Start 420ms press-and-hold timer
+                        self.shell.hold_row = Some((id, row_ctx, self.time, c.pointer));
+                    } else if feel.clicked
+                        && !self.shell.hold_consumed
+                        && self.shell.queue_drag.is_none()
+                    {
+                        if !is_queue || c.pointer.x >= x + 32. {
+                            chosen = Some((n, entry));
+                        }
+                    }
+                } else if feel.clicked && !self.shell.hold_consumed && self.shell.queue_drag.is_none() {
+                    chosen = Some((n, entry));
                 }
             }
         }
         // Elevated floating dragged queue card rendered LAST (above all rows) + spring settle on release!
         if page == Queue {
             if let Some(qd) = self.shell.queue_drag {
-                if let Some(&id) = self.shell.row_cache.items.get(qd.from) {
+                if let Some(id) = self.shell.row_cache.items.get(qd.from).and_then(|e| e.local_id()) {
                     let lift = ease(qd.lift_t);
                     let y = qd.drag_y;
                     let x = 11.;
@@ -1650,17 +1987,34 @@ impl App {
             self.lib.songs[fid].favorite = !self.lib.songs[fid].favorite;
             self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
             self.save();
-        } else if let Some((n, id)) = chosen {
+        } else if let Some((n, entry)) = chosen {
             if let Some(k) = group {
                 let name = if page == Artists {
                     self.shell.row_cache.people[n].clone()
+                } else if let Some(lbl) = self.shell.row_cache.group_labels.get(n) {
+                    lbl.clone()
                 } else {
-                    self.lib.songs[id].text(k).to_owned()
+                    match entry {
+                        BrowseEntry::Local(id) => self.lib.songs[id].text(k).to_owned(),
+                        BrowseEntry::Remote(ridx) => self
+                            .shell
+                            .connect_peer_library
+                            .3
+                            .get(ridx)
+                            .map(|ri| {
+                                if k == "genre" {
+                                    ri.genre.clone()
+                                } else {
+                                    ri.album.clone()
+                                }
+                            })
+                            .unwrap_or_default(),
+                    }
                 };
                 self.collection(k, name)
             } else {
                 let all_items = self.shell.row_cache.items.clone();
-                self.select(id, page, &all_items)
+                self.select_merged_entry(entry, page, &all_items)
             }
         }
     }

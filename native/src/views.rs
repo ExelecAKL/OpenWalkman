@@ -964,8 +964,45 @@ impl App {
         self.mini(c);
     }
     pub(super) fn lyrics_page(&mut self, c: &Canvas) {
+        let remote = self.active_remote_state();
+        let (disp_title, disp_artist, cover_path) = if let Some((_, _, ref rst, _)) = remote {
+            (
+                if rst.title.is_empty() {
+                    self.song().text("title").to_owned()
+                } else {
+                    rst.title.clone()
+                },
+                if rst.artist.is_empty() {
+                    self.song().text("artist").to_owned()
+                } else {
+                    rst.artist.clone()
+                },
+                self.song().cover.clone(),
+            )
+        } else if let Some(ref ls) = self.shell.connect_incoming_stream {
+            (ls.title.clone(), ls.artist.clone(), PathBuf::new())
+        } else {
+            (
+                self.song().text("title").to_owned(),
+                self.song().text("artist").to_owned(),
+                self.song().cover.clone(),
+            )
+        };
         if !self.shell.wide {
-            let art = self.lib.cover(c.p.ctx(), &self.song().cover.clone()).0;
+            let art = if let Some((ref pid, _, _, _)) = remote {
+                self.shell
+                    .connect_peer_covers
+                    .get(pid)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(|| self.lib.cover(c.p.ctx(), &cover_path).0)
+            } else if let Some(ref ls) = self.shell.connect_incoming_stream {
+                ls.cover_tex
+                    .as_ref()
+                    .map(|(t, _)| t.clone())
+                    .unwrap_or_else(|| self.lib.cover(c.p.ctx(), &cover_path).0)
+            } else {
+                self.lib.cover(c.p.ctx(), &cover_path).0
+            };
             let y = 93.;
             if !self.moving_cover() {
                 c.art(&art, 48., y, 54., 7.);
@@ -973,24 +1010,10 @@ impl App {
             if c.hit(15., 63., 65., 60.) {
                 self.goto(Now);
             }
-            c.weight("SST Bold").label(
-                89.,
-                y - 11.,
-                245.,
-                17.,
-                WHITE,
-                self.song().text("title"),
-                false,
-            );
-            c.weight("SST Medium").label(
-                89.,
-                y + 11.,
-                245.,
-                14.,
-                DIM,
-                self.song().text("artist"),
-                false,
-            );
+            c.weight("SST Bold")
+                .label(89., y - 11., 245., 17., WHITE, &disp_title, false);
+            c.weight("SST Medium")
+                .label(89., y + 11., 245., 14., DIM, &disp_artist, false);
         }
         let top = if self.shell.wide { 72. } else { 136. };
         let bottom = c.h
@@ -1007,7 +1030,35 @@ impl App {
                 self.pick();
             }
         } else {
-            let at = self.position + self.song().offset;
+            // Smooth frame-interpolated lyric clock: eliminates audio-buffer & network jitter
+            // so .elrc word-by-word gold sweep glides at locked 60/120 FPS on mobile!
+            let raw_pos = remote.as_ref().map(|(_, _, _, p)| *p).unwrap_or(self.position);
+            let playing_now = self.effective_playing();
+            let dt = c.p.ctx().input(|i| i.stable_dt.clamp(0.001, 0.05)) as f64;
+            let smooth_pos = if playing_now && std::env::var_os("WM_PREVIEW").is_none() {
+                let elapsed_ui = (self.time - self.shell.lyric_smooth_at).clamp(0.0, 0.1);
+                let pred = self.shell.lyric_smooth_pos + if elapsed_ui > 0.0 { elapsed_ui } else { dt };
+                let err = raw_pos - pred;
+                let next = if err.abs() > 0.30 || self.shell.lyric_smooth_at <= 0.0 {
+                    raw_pos
+                } else {
+                    (pred + err * 0.22).max(0.0)
+                };
+                self.shell.lyric_smooth_pos = next;
+                self.shell.lyric_smooth_at = self.time;
+                c.p.ctx().request_repaint();
+                next
+            } else {
+                self.shell.lyric_smooth_pos = raw_pos;
+                self.shell.lyric_smooth_at = self.time;
+                raw_pos
+            };
+            let song_offset = if self.lib.songs.is_empty() {
+                0.0
+            } else {
+                self.song().offset
+            };
+            let at = smooth_pos + song_offset;
             let index = self
                 .lines
                 .partition_point(|l| l.start <= at)
@@ -1020,6 +1071,9 @@ impl App {
                 let mut layouts = Vec::with_capacity(self.lines.len());
                 let mut total = 0.;
                 for l in &self.lines {
+                    let word_char_counts: Vec<usize> =
+                        l.words.iter().map(|w| w.2.chars().count()).collect();
+                    let total_chars: usize = word_char_counts.iter().sum();
                     let text: String = l.words.iter().map(|w| w.2.as_str()).collect();
                     let g = c.p.layout(
                         text,
@@ -1027,8 +1081,39 @@ impl App {
                         WHITE,
                         313. * c.s,
                     );
+                    let mut rows = Vec::with_capacity(g.rows.len());
+                    let mut char_cursor = 0usize;
+                    for row in &g.rows {
+                        let n_chars = row.glyphs.len();
+                        let x_min = row
+                            .glyphs
+                            .first()
+                            .map(|gl| gl.pos.x)
+                            .unwrap_or(row.rect.min.x);
+                        let x_max = row
+                            .glyphs
+                            .last()
+                            .map(|gl| gl.pos.x + gl.advance_width)
+                            .unwrap_or(row.rect.max.x);
+                        rows.push(LyricRowSpan {
+                            char_start: char_cursor,
+                            char_end: char_cursor + n_chars,
+                            y_min: row.rect.min.y,
+                            y_max: row.rect.max.y,
+                            x_min,
+                            x_max,
+                        });
+                        char_cursor += n_chars + usize::from(row.ends_with_newline);
+                    }
                     let height = g.size().y / c.s;
-                    layouts.push((total, g, height));
+                    layouts.push(LyricLineCache {
+                        offset: total,
+                        galley: g,
+                        height,
+                        total_chars,
+                        word_char_counts,
+                        rows,
+                    });
                     total += height + 20.;
                 }
                 self.shell.lyric_cache = LyricCache {
@@ -1045,7 +1130,7 @@ impl App {
                 .lyric_cache
                 .layouts
                 .get(index)
-                .map(|(off, _, h)| off + h * 0.5);
+                .map(|lc| lc.offset + lc.height * 0.5);
             let in_lyrics = c.inside(0., top, 360., bottom - top);
             let user_scroll = in_lyrics
                 && c.p.ctx().input(|i| {
@@ -1069,7 +1154,7 @@ impl App {
                 self.shell.scroll_lyric.vel = 0.;
                 self.shell.scroll_lyric.target = None;
                 let delta = target.unwrap_or_default().max(mid - top - 22.) - self.lyric_scroll;
-                self.lyric_scroll += delta * (1. - (-9. * c.p.ctx().input(|i| i.stable_dt)).exp());
+                self.lyric_scroll += delta * (1. - (-9. * dt as f32).exp());
                 if delta.abs() > 0.4 {
                     c.p.ctx().request_repaint();
                 }
@@ -1078,19 +1163,28 @@ impl App {
                 pos2(c.at(-24., top).x, c.at(0., top).y),
                 pos2(c.at(384., bottom).x, c.at(0., bottom).y),
             ));
+            let font_tex_size = c.p.ctx().fonts(|f| f.font_image_size());
+            let uv_norm = vec2(
+                1.0 / (font_tex_size[0].max(1) as f32),
+                1.0 / (font_tex_size[1].max(1) as f32),
+            );
+            let ppp = c.p.ctx().pixels_per_point().max(1.0);
             let mut seek = None;
             for i in 0..self.shell.lyric_cache.layouts.len() {
-                let (offset, ref g, height) = self.shell.lyric_cache.layouts[i];
+                let lc = &self.shell.lyric_cache.layouts[i];
+                let offset = lc.offset;
+                let height = lc.height;
                 let y = mid + offset - self.lyric_scroll;
                 if y > bottom || y + height < top {
                     continue;
                 }
-                let g = g.clone();
+                let g = lc.galley.clone();
                 let line = &self.lines[i];
                 let current = i == index && at >= line.start && at < line.end;
                 let fade = ease(
                     ((bottom - y - height * 0.32).min(y + height * 0.68 - top) / 51.).clamp(0., 1.),
                 );
+                let eff_fade = fade * c.opacity;
                 let pos = c.at(22., y);
                 if current && matches!(g.text().trim(), "..." | "…" | "•••") {
                     let t =
@@ -1119,107 +1213,180 @@ impl App {
                     height + 10.,
                     GOLD,
                 );
-                let base_a = (if current { 119. } else { 79. + 92. * line_feel.glow }) * fade;
-                if line_feel.glow > 0.02 && !current {
-                    let gcol = add_glow(GOLD, 0.06 * line_feel.glow * fade);
-                    if gcol != Color32::TRANSPARENT {
-                        for k in 0..6 {
-                            let off = Vec2::angled(k as f32 * std::f32::consts::TAU / 6.)
-                                * (2.6 * c.s);
-                            area.galley_with_override_text_color(pos + off, g.clone(), gcol);
+                if !current {
+                    let base_a = (79. + 92. * line_feel.glow) * fade;
+                    // Mobile fast-path: skip desktop mouse-hover 6-tap scatter for locked 60 FPS!
+                    if !MOBILE && line_feel.glow > 0.02 {
+                        let gcol = add_glow(GOLD, 0.05 * line_feel.glow * fade);
+                        if gcol != Color32::TRANSPARENT {
+                            for k in 0..4 {
+                                let off = Vec2::angled(k as f32 * std::f32::consts::FRAC_PI_2)
+                                    * (2.2 * c.s);
+                                area.galley_with_override_text_color(pos + off, g.clone(), gcol);
+                            }
                         }
                     }
-                }
-                area.galley_with_override_text_color(
-                    pos,
-                    g.clone(),
-                    if line_feel.glow > 0.02 && !current {
-                        mix(rgba(base_a as u8), GOLD, line_feel.glow * 0.72)
-                            .gamma_multiply(fade)
+                    area.galley_with_override_text_color(
+                        pos,
+                        g,
+                        if line_feel.glow > 0.02 {
+                            mix(rgba(base_a as u8), GOLD, line_feel.glow * 0.72)
+                                .gamma_multiply(fade)
+                        } else {
+                            rgba(base_a as u8)
+                        },
+                    );
+                } else {
+                    // Single-pass GPU-optimized .elrc renderer (2 draw calls total instead of 25!):
+                    // 1) Batched soft Gaussian gold blur aura (`fx` atlas) behind sung glyphs.
+                    // 2) Single per-vertex smoothstep shaded text `Mesh` with wide optical feather
+                    //    (creamy blurred gold -> soft cream crest -> translucent unsung white).
+                    let is_word_synced = line.words.len() > 1;
+                    let mut count = 0.0f64;
+                    if is_word_synced {
+                        for ((a, b, _), &wchars) in
+                            line.words.iter().zip(lc.word_char_counts.iter())
+                        {
+                            if at < *a {
+                                break;
+                            }
+                            let t = ((at - a) / ((b - a) * 0.92).max(0.01)).clamp(0.0, 1.0);
+                            count += wchars as f64 * t;
+                        }
                     } else {
-                        rgba(base_a as u8)
-                    },
-                );
-                if current {
-                    let mut count = 0.;
-                    for (a, b, s) in &line.words {
-                        if at < *a {
+                        // Smooth whole-line entrance sweep for plain .lrc lines
+                        let enter_t = ((at - line.start) / 0.24).clamp(0.0, 1.0);
+                        count = lc.total_chars as f64 * enter_t;
+                    }
+
+                    // Resolve exact active row & sub-character X sweep coordinate directly from
+                    // pre-cached row spans + glyph advances (zero `from_ccursor` allocations!).
+                    let blur_span = (46.0 * c.s).max(16.0);
+                    let (active_row, sweep_x) = if lc.rows.is_empty() {
+                        (0usize, 0.0f32)
+                    } else if count >= lc.total_chars as f64 - 0.001 {
+                        let last_r = lc.rows.len() - 1;
+                        (last_r, lc.rows[last_r].x_max + blur_span * 0.75)
+                    } else {
+                        let c_int = count.floor() as usize;
+                        let c_frac = count.fract() as f32;
+                        let mut found = (0usize, lc.rows[0].x_min);
+                        for (ri, rspan) in lc.rows.iter().enumerate() {
+                            if c_int < rspan.char_end || ri + 1 == lc.rows.len() {
+                                let local_i = c_int.saturating_sub(rspan.char_start);
+                                let row = &g.rows[ri];
+                                let x = if let Some(gl) = row.glyphs.get(local_i) {
+                                    gl.pos.x + gl.advance_width * c_frac
+                                } else {
+                                    rspan.x_max
+                                };
+                                found = (ri, x);
+                                break;
+                            }
+                        }
+                        found
+                    };
+
+                    // Pixel-snap text origin identically to epaint's `tessellate_text`
+                    let snapped_pos = pos2(
+                        (pos.x * ppp).round() / ppp,
+                        (pos.y * ppp).round() / ppp,
+                    );
+
+                    // Pass 1: Soft optical Gaussian gold blur aura behind sung lyrics (1 batched Mesh)
+                    let mut aura = Mesh::with_texture(self.shell.fx.id());
+                    for (ri, rspan) in lc.rows.iter().enumerate() {
+                        if ri > active_row {
                             break;
                         }
-                        let t = if line.words.len() == 1 {
-                            1.
+                        let row_h = (rspan.y_max - rspan.y_min).max(18.0 * c.s);
+                        let row_cy = snapped_pos.y + (rspan.y_min + rspan.y_max) * 0.5;
+                        let row_left = snapped_pos.x + rspan.x_min;
+                        let sung_end = if ri < active_row {
+                            rspan.x_max
                         } else {
-                            ((at - a) / ((b - a) * 0.91).max(0.01)).clamp(0., 1.)
+                            sweep_x.clamp(rspan.x_min, rspan.x_max)
                         };
-                        count += s.chars().count() as f64 * t;
-                    }
-                    let at_char =
-                        |n| g.pos_from_cursor(&g.from_ccursor(eframe::egui::text::CCursor::new(n)));
-                    let mut p = at_char(count as usize);
-                    let next = at_char(count as usize + 1);
-                    if next.min.y == p.min.y {
-                        p.max.x += (next.max.x - p.max.x) * count.fract() as f32;
-                    }
-                    if count >= g.text().chars().count() as f64 - 0.001 {
-                        p.max.x = g.size().x + 6. * c.s;
-                        p.max.y = g.size().y + 3. * c.s;
-                    }
-                    let clips = [
-                        Rect::from_min_max(pos, pos + vec2(317. * c.s, p.min.y)),
-                        Rect::from_min_max(
-                            pos + vec2(0., p.min.y),
-                            pos + p.max.to_vec2() + vec2(1., 0.),
-                        ),
-                    ];
-                    // Scatter the *sung* glyphs only (10 tight balanced taps, ~40% faster).
-                    for clip in clips.into_iter().filter(|r| r.is_positive()) {
-                        for (radius, taps, energy) in [(5.6, 6, 4.4), (2.4, 4, 8.2)] {
-                            let glow = Color32::from_rgba_premultiplied(
-                                (energy * fade) as u8,
-                                (energy * 0.59 * fade) as u8,
-                                (energy * 0.13 * fade) as u8,
-                                1,
+                        let sung_w = (sung_end - rspan.x_min).max(0.0);
+                        if sung_w > 2.0 {
+                            let seg_cx = row_left + sung_w * 0.5;
+                            // Wide creamy gold blur halo under sung glyphs
+                            sprite_glow(
+                                &mut aura,
+                                pos2(seg_cx, row_cy),
+                                sung_w * 0.64 + 22.0 * c.s,
+                                row_h * 1.18,
+                                add_glow(GOLD, 0.14 * eff_fade),
                             );
-                            for tap in 0..taps {
-                                let angle = (tap as f32 + 0.19 * radius) * std::f32::consts::TAU
-                                    / taps as f32;
-                                let dist = radius * (0.72 + 0.56 * ((tap * 13) % 23) as f32 / 23.);
-                                let offset = Vec2::angled(angle) * (dist * c.s);
-                                let rect = clip.translate(offset).intersect(area.clip_rect());
-                                if rect.is_positive() {
-                                    area.with_clip_rect(rect).galley_with_override_text_color(
-                                        pos + offset,
-                                        g.clone(),
-                                        glow,
-                                    );
-                                }
-                            }
+                            // Tighter warm inner luminance directly behind characters
+                            sprite_glow(
+                                &mut aura,
+                                pos2(seg_cx, row_cy),
+                                sung_w * 0.54 + 10.0 * c.s,
+                                row_h * 0.72,
+                                add_glow(Color32::from_rgb(255, 232, 168), 0.08 * eff_fade),
+                            );
                         }
-                        let ink = area.with_clip_rect(clip.intersect(area.clip_rect()));
-                        ink.galley_with_override_text_color(
-                            pos,
-                            g.clone(),
-                            Color32::from_rgba_unmultiplied(255, 215, 134, (fade * 255.) as u8),
-                        );
-                        if line.words.len() > 1 && clip.min.y == pos.y + p.min.y {
-                            // Concentrate a narrow warm highlight at the moving edge.
-                            for (width, strength) in [(18., 55.), (8., 92.), (3., 150.)] {
-                                let mut edge = ink.clip_rect();
-                                edge.min.x = edge.min.x.max(clip.max.x - width * c.s);
-                                if edge.is_positive() {
-                                    ink.with_clip_rect(edge).galley_with_override_text_color(
-                                        pos,
-                                        g.clone(),
-                                        Color32::from_rgba_unmultiplied(
-                                            255,
-                                            249,
-                                            213,
-                                            (strength * fade) as u8,
-                                        ),
-                                    );
-                                }
-                            }
+                        if is_word_synced
+                            && ri == active_row
+                            && sweep_x > rspan.x_min - 8.0 * c.s
+                            && sweep_x < rspan.x_max + blur_span * 0.45
+                        {
+                            // Soft blurred luminous feather drifting along the active sweep front
+                            sprite_glow(
+                                &mut aura,
+                                pos2(snapped_pos.x + sweep_x.clamp(rspan.x_min, rspan.x_max), row_cy),
+                                36.0 * c.s,
+                                row_h * 1.12,
+                                add_glow(Color32::from_rgb(255, 244, 206), 0.16 * eff_fade),
+                            );
                         }
+                    }
+                    if !aura.is_empty() {
+                        area.add(Shape::mesh(aura));
+                    }
+
+                    // Pass 2: Single-pass per-vertex smoothstep blurred gold gradient text Mesh
+                    let mut text_mesh = Mesh::with_texture(TextureId::default());
+                    text_mesh.vertices.reserve(g.num_vertices);
+                    text_mesh.indices.reserve(g.num_indices);
+                    for (ri, row) in g.rows.iter().enumerate() {
+                        if row.visuals.mesh.is_empty() {
+                            continue;
+                        }
+                        let base_v = text_mesh.vertices.len() as u32;
+                        text_mesh
+                            .indices
+                            .extend(row.visuals.mesh.indices.iter().map(|idx| idx + base_v));
+                        for (vi, v) in row.visuals.mesh.vertices.iter().enumerate() {
+                            let col = if !row.visuals.glyph_vertex_range.contains(&vi) {
+                                v.color.gamma_multiply(eff_fade)
+                            } else if ri < active_row {
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    215,
+                                    134,
+                                    (255.0 * eff_fade) as u8,
+                                )
+                            } else if ri > active_row {
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    255,
+                                    255,
+                                    (118.0 * eff_fade) as u8,
+                                )
+                            } else {
+                                elrc_sweep_vertex_color(v.pos.x, sweep_x, blur_span, eff_fade)
+                            };
+                            text_mesh.vertices.push(epaint::Vertex {
+                                pos: snapped_pos + v.pos.to_vec2(),
+                                uv: pos2(v.uv.x * uv_norm.x, v.uv.y * uv_norm.y),
+                                color: col,
+                            });
+                        }
+                    }
+                    if !text_mesh.is_empty() {
+                        area.add(Shape::mesh(text_mesh));
                     }
                 }
                 if c.inside(0., top, 360., bottom - top) && line_feel.clicked {
@@ -1227,13 +1394,31 @@ impl App {
                 }
             }
             if let Some(at) = seek {
-                self.jump(at - self.song().offset);
+                self.jump(at - song_offset);
             }
         }
     }
     pub(super) fn tape(&mut self, c: &Canvas) {
         self.tape_portrait(c);
     }
+}
+
+/// Computes the creamy blurred gold gradient vertex color for a glyph vertex at local `vx`
+/// relative to the moving `.elrc` sweep front `sweep_x` across a soft optical feather `blur_span`.
+pub(super) fn elrc_sweep_vertex_color(vx: f32, sweep_x: f32, blur_span: f32, fade: f32) -> Color32 {
+    let span = blur_span.max(1.0);
+    let fade = fade.clamp(0.0, 1.0);
+    let u = ((vx - (sweep_x - span * 0.62)) / span).clamp(0.0, 1.0);
+    let s = ease(u);
+    let crest = (std::f32::consts::PI * u).sin().powi(2) * 0.34;
+    let sung_r = 255.0;
+    let sung_g = 215.0 + (248.0 - 215.0) * crest;
+    let sung_b = 134.0 + (220.0 - 134.0) * crest;
+    let r = (sung_r + (255.0 - sung_r) * s).round().clamp(0.0, 255.0) as u8;
+    let g = (sung_g + (255.0 - sung_g) * s).round().clamp(0.0, 255.0) as u8;
+    let b = (sung_b + (255.0 - sung_b) * s).round().clamp(0.0, 255.0) as u8;
+    let a = ((255.0 + (118.0 - 255.0) * s) * fade).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -1269,6 +1454,7 @@ impl eframe::App for App {
             }
             if minimized && !self.shell.quit_ready && self.shell.quit_outro.is_none() {
                 self.tick();
+                self.pump_connect(ctx);
                 ctx.request_repaint_after(Duration::from_millis(250));
                 return;
             }

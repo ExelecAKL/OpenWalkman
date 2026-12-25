@@ -321,6 +321,118 @@ fn format_quality_rank(format: &str, hires: bool) -> u8 {
     }
 }
 
+/// Deterministic audiophile quality score so merged collections and handoffs always select
+/// the highest-resolution master (`DSD512 > … > DSD64 > 32-bit > 24-bit > 16-bit > Lossy`,
+/// tie-broken by sample rate).
+pub fn audio_quality_score(format: &str, mut bits: u16, mut rate: u32, hires: bool) -> u64 {
+    let f = format.to_ascii_uppercase();
+    let is_dsd = bits == 1 || f.contains("DSD") || f.contains("DSF") || f.contains("DFF");
+    if bits == 0 && !is_dsd {
+        if f.contains("32 BIT") || f.contains("/32") {
+            bits = 32;
+        } else if f.contains("24 BIT") || f.contains("/24") {
+            bits = 24;
+        } else if f.contains("16 BIT") || f.contains("/16") {
+            bits = 16;
+        }
+    }
+    if rate == 0 {
+        if let Some(pos) = f.find("KHZ") {
+            let num: String = f[..pos]
+                .chars()
+                .rev()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(khz) = num.parse::<f64>() {
+                rate = (khz * 1000.0).round() as u32;
+            }
+        } else if let Some(pos) = f.find("MHZ") {
+            let num: String = f[..pos]
+                .chars()
+                .rev()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(mhz) = num.parse::<f64>() {
+                rate = (mhz * 1_000_000.0).round() as u32;
+            }
+        }
+    }
+    if is_dsd {
+        let dsd_rate = if rate > 0 {
+            rate as u64
+        } else if f.contains("512") {
+            22_579_200
+        } else if f.contains("256") {
+            11_289_600
+        } else if f.contains("128") {
+            5_644_800
+        } else {
+            2_822_400
+        };
+        return 500_000_000 + dsd_rate;
+    }
+    let lossless = f.contains("FLAC")
+        || f.contains("WAV")
+        || f.contains("ALAC")
+        || f.contains("AIFF")
+        || f.contains("WV")
+        || f.contains("APE")
+        || f.contains("PCM");
+    let effective_rate = (rate as u64).min(9_999_999);
+    if lossless {
+        if bits >= 32 {
+            400_000_000 + effective_rate
+        } else if bits >= 24 || (bits == 0 && hires) {
+            300_000_000 + effective_rate
+        } else {
+            200_000_000 + effective_rate
+        }
+    } else if hires {
+        250_000_000 + effective_rate
+    } else {
+        100_000_000 + effective_rate
+    }
+}
+
+/// Strict Connect version gate: refuses connections whenever either Walkman connector is older
+/// than the other so protocol, queue, and streaming features stay 100% in sync.
+pub fn check_connect_version(
+    local_version: &str,
+    peer_version: &str,
+    peer_name: &str,
+) -> Result<(), String> {
+    let local_trim = local_version.trim();
+    let peer_trim = peer_version.trim();
+    let local_sem = crate::updater::parse_semver(local_trim);
+    let peer_sem = crate::updater::parse_semver(peer_trim);
+    let who = if peer_name.trim().is_empty() {
+        "the other device"
+    } else {
+        peer_name.trim()
+    };
+    match (local_sem, peer_sem) {
+        (Some(l), Some(p)) if p == l => Ok(()),
+        (Some(l), Some(p)) if p < l => Err(format!(
+            "Update {who} to v{local_trim} to connect"
+        )),
+        (Some(_), Some(_)) => Err(format!(
+            "Update Walkman to v{peer_trim} to connect"
+        )),
+        (Some(_), None) => Err(format!(
+            "Update {who} to v{local_trim} to connect"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Verifies `dir` can be created and written to (handles Android 10–15 Scoped Storage EACCES).
 fn probe_writable_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
@@ -505,6 +617,7 @@ pub struct DiscoveredPeer {
     pub name: String,
     #[allow(dead_code)]
     pub os: String,
+    pub app_version: String,
     pub ip: String,
     pub tcp_port: u16,
     pub playing: bool,
@@ -537,41 +650,61 @@ pub struct RemotePlaybackState {
     pub cast_is_cached_only: bool,
     pub song_count: usize,
     pub queue_rev: u64,
+    pub library_rev: u64,
     pub live_stream_ended: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RemoteQueueItem {
     pub queue_index: usize,
     pub song_id: usize,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub format: String,
     pub duration_s: f64,
     pub is_current: bool,
+    pub owner_device_id: String,
+    pub bits: u16,
+    pub rate: u32,
+    pub hires: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RemoteLibraryItem {
     pub id: usize,
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub genre: String,
     pub format: String,
     pub duration_s: f64,
     pub hires: bool,
+    pub year: u64,
+    pub track_number: u64,
+    pub disc_number: u64,
+    pub bits: u16,
+    pub rate: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LocalLibraryEntry {
     pub id: usize,
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub genre: String,
     pub format: String,
     pub duration_s: f64,
     pub hires: bool,
+    pub year: u64,
+    pub track_number: u64,
+    pub disc_number: u64,
+    pub bits: u16,
+    pub rate: u32,
     pub path: PathBuf,
+    pub cover_path: PathBuf,
+    pub lyric_path: Option<PathBuf>,
     pub file_name: String,
     pub file_size: u64,
 }
@@ -603,6 +736,19 @@ pub enum RemoteCmd {
     StreamStep { next: bool },
     SaveCastToLibrary,
     PushCurrentToCaller,
+    StreamTrackToCaller {
+        track_id: usize,
+        start_position_s: f64,
+        auto_play: bool,
+    },
+    SetSharedQueue {
+        items: Vec<RemoteQueueItem>,
+        current_index: usize,
+        shuffled: bool,
+        repeat: u8,
+        start_position_s: f64,
+        auto_play: bool,
+    },
     QueryLibrary { query: String, limit: usize },
 }
 
@@ -647,6 +793,7 @@ pub struct CastPlayMeta {
     pub audio_file_name: String,
     pub audio_file_size: u64,
     pub lyric_file_name: Option<String>,
+    pub min_quality_score: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -718,6 +865,18 @@ pub enum ConnectEvent {
         query: String,
         #[allow(dead_code)]
         items: Vec<RemoteLibraryItem>,
+    },
+    PeerLibrarySynced {
+        peer_id: String,
+        peer_name: String,
+        rev: u64,
+        items: Vec<RemoteLibraryItem>,
+    },
+    VersionMismatch {
+        peer_id: String,
+        #[allow(dead_code)]
+        peer_name: String,
+        reason: String,
     },
     SessionDeclined {
         peer_id: String,
@@ -827,6 +986,7 @@ impl JsonCodec for RemotePlaybackState {
             "cast_is_cached_only": self.cast_is_cached_only,
             "song_count": self.song_count,
             "queue_rev": self.queue_rev,
+            "library_rev": self.library_rev,
             "live_stream_ended": self.live_stream_ended,
         })
     }
@@ -852,6 +1012,7 @@ impl JsonCodec for RemotePlaybackState {
             cast_is_cached_only: b_of(v, "cast_is_cached_only"),
             song_count: u64_of(v, "song_count") as usize,
             queue_rev: u64_of(v, "queue_rev"),
+            library_rev: u64_of(v, "library_rev"),
             live_stream_ended: b_of(v, "live_stream_ended"),
         })
     }
@@ -864,9 +1025,14 @@ impl JsonCodec for RemoteQueueItem {
             "song_id": self.song_id,
             "title": self.title,
             "artist": self.artist,
+            "album": self.album,
             "format": self.format,
             "duration_s": self.duration_s,
             "is_current": self.is_current,
+            "owner_device_id": self.owner_device_id,
+            "bits": self.bits,
+            "rate": self.rate,
+            "hires": self.hires,
         })
     }
     fn from_json(v: &Value) -> Option<Self> {
@@ -875,9 +1041,14 @@ impl JsonCodec for RemoteQueueItem {
             song_id: u64_of(v, "song_id") as usize,
             title: s_of(v, "title"),
             artist: s_of(v, "artist"),
+            album: s_of(v, "album"),
             format: s_of(v, "format"),
             duration_s: f64_of(v, "duration_s"),
             is_current: b_of(v, "is_current"),
+            owner_device_id: s_of(v, "owner_device_id"),
+            bits: u64_of(v, "bits") as u16,
+            rate: u64_of(v, "rate") as u32,
+            hires: b_of(v, "hires"),
         })
     }
 }
@@ -930,9 +1101,15 @@ impl JsonCodec for RemoteLibraryItem {
             "title": self.title,
             "artist": self.artist,
             "album": self.album,
+            "genre": self.genre,
             "format": self.format,
             "duration_s": self.duration_s,
             "hires": self.hires,
+            "year": self.year,
+            "track_number": self.track_number,
+            "disc_number": self.disc_number,
+            "bits": self.bits,
+            "rate": self.rate,
         })
     }
     fn from_json(v: &Value) -> Option<Self> {
@@ -941,9 +1118,15 @@ impl JsonCodec for RemoteLibraryItem {
             title: s_of(v, "title"),
             artist: s_of(v, "artist"),
             album: s_of(v, "album"),
+            genre: s_of(v, "genre"),
             format: s_of(v, "format"),
             duration_s: f64_of(v, "duration_s"),
             hires: b_of(v, "hires"),
+            year: u64_of(v, "year"),
+            track_number: u64_of(v, "track_number"),
+            disc_number: u64_of(v, "disc_number"),
+            bits: u64_of(v, "bits") as u16,
+            rate: u64_of(v, "rate") as u32,
         })
     }
 }
@@ -981,6 +1164,7 @@ impl JsonCodec for CastPlayMeta {
             "audio_file_name": self.audio_file_name,
             "audio_file_size": self.audio_file_size,
             "lyric_file_name": self.lyric_file_name,
+            "min_quality_score": self.min_quality_score,
         })
     }
     fn from_json(v: &Value) -> Option<Self> {
@@ -997,6 +1181,7 @@ impl JsonCodec for CastPlayMeta {
             audio_file_name: s_of(v, "audio_file_name"),
             audio_file_size: u64_of(v, "audio_file_size"),
             lyric_file_name: v.get("lyric_file_name").and_then(|x| x.as_str()).map(str::to_owned),
+            min_quality_score: u64_of(v, "min_quality_score"),
         })
     }
 }
@@ -1040,6 +1225,32 @@ impl JsonCodec for RemoteCmd {
             Self::StreamStep { next } => json!({"op": "StreamStep", "next": next}),
             Self::SaveCastToLibrary => json!({"op": "SaveCastToLibrary"}),
             Self::PushCurrentToCaller => json!({"op": "PushCurrentToCaller"}),
+            Self::StreamTrackToCaller {
+                track_id,
+                start_position_s,
+                auto_play,
+            } => json!({
+                "op": "StreamTrackToCaller",
+                "track_id": track_id,
+                "start_position_s": start_position_s,
+                "auto_play": auto_play,
+            }),
+            Self::SetSharedQueue {
+                items,
+                current_index,
+                shuffled,
+                repeat,
+                start_position_s,
+                auto_play,
+            } => json!({
+                "op": "SetSharedQueue",
+                "items": items.iter().map(JsonCodec::to_json).collect::<Vec<_>>(),
+                "current_index": current_index,
+                "shuffled": shuffled,
+                "repeat": repeat,
+                "start_position_s": start_position_s,
+                "auto_play": auto_play,
+            }),
             Self::QueryLibrary { query, limit } => {
                 json!({"op": "QueryLibrary", "query": query, "limit": limit})
             }
@@ -1079,6 +1290,26 @@ impl JsonCodec for RemoteCmd {
             "StreamStep" => Some(Self::StreamStep { next: b_of(v, "next") }),
             "SaveCastToLibrary" => Some(Self::SaveCastToLibrary),
             "PushCurrentToCaller" => Some(Self::PushCurrentToCaller),
+            "StreamTrackToCaller" => Some(Self::StreamTrackToCaller {
+                track_id: u64_of(v, "track_id") as usize,
+                start_position_s: f64_of(v, "start_position_s"),
+                auto_play: b_of(v, "auto_play"),
+            }),
+            "SetSharedQueue" => {
+                let items = v
+                    .get("items")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(RemoteQueueItem::from_json).collect())
+                    .unwrap_or_default();
+                Some(Self::SetSharedQueue {
+                    items,
+                    current_index: u64_of(v, "current_index") as usize,
+                    shuffled: b_of(v, "shuffled"),
+                    repeat: u64_of(v, "repeat").min(2) as u8,
+                    start_position_s: f64_of(v, "start_position_s"),
+                    auto_play: b_of(v, "auto_play"),
+                })
+            }
             "QueryLibrary" => Some(Self::QueryLibrary {
                 query: s_of(v, "query"),
                 limit: u64_of(v, "limit").max(1) as usize,
@@ -1093,6 +1324,7 @@ struct UdpBeacon {
     device_id: String,
     name: String,
     os: String,
+    app_version: String,
     tcp_port: u16,
     playing: bool,
     title: String,
@@ -1106,6 +1338,7 @@ impl JsonCodec for UdpBeacon {
             "device_id": self.device_id,
             "name": self.name,
             "os": self.os,
+            "app_version": self.app_version,
             "tcp_port": self.tcp_port,
             "playing": self.playing,
             "title": self.title,
@@ -1118,6 +1351,7 @@ impl JsonCodec for UdpBeacon {
             device_id: s_of(v, "device_id"),
             name: s_of(v, "name"),
             os: s_of(v, "os"),
+            app_version: s_of(v, "app_version"),
             tcp_port: u64_of(v, "tcp_port") as u16,
             playing: b_of(v, "playing"),
             title: s_of(v, "title"),
@@ -1131,6 +1365,7 @@ struct HelloPacket {
     device_id: String,
     name: String,
     os: String,
+    app_version: String,
     tcp_port: u16,
     pair_secret: String,
     action_summary: String,
@@ -1143,6 +1378,7 @@ impl JsonCodec for HelloPacket {
             "device_id": self.device_id,
             "name": self.name,
             "os": self.os,
+            "app_version": self.app_version,
             "tcp_port": self.tcp_port,
             "pair_secret": self.pair_secret,
             "action_summary": self.action_summary,
@@ -1154,6 +1390,7 @@ impl JsonCodec for HelloPacket {
             device_id: s_of(v, "device_id"),
             name: s_of(v, "name"),
             os: s_of(v, "os"),
+            app_version: s_of(v, "app_version"),
             tcp_port: u64_of(v, "tcp_port") as u16,
             pair_secret: s_of(v, "pair_secret"),
             action_summary: s_of(v, "action_summary"),
@@ -1167,6 +1404,7 @@ struct HelloAck {
     device_id: String,
     name: String,
     os: String,
+    app_version: String,
     pair_secret: String,
     reason: String,
 }
@@ -1179,6 +1417,7 @@ impl JsonCodec for HelloAck {
             "device_id": self.device_id,
             "name": self.name,
             "os": self.os,
+            "app_version": self.app_version,
             "pair_secret": self.pair_secret,
             "reason": self.reason,
         })
@@ -1190,6 +1429,7 @@ impl JsonCodec for HelloAck {
             device_id: s_of(v, "device_id"),
             name: s_of(v, "name"),
             os: s_of(v, "os"),
+            app_version: s_of(v, "app_version"),
             pair_secret: s_of(v, "pair_secret"),
             reason: s_of(v, "reason"),
         })
@@ -1218,6 +1458,7 @@ impl JsonCodec for TransferFileSpec {
 enum WireRequest {
     GetState,
     GetQueue,
+    GetLibrary,
     GetCover {
         cover_hash: String,
     },
@@ -1231,6 +1472,7 @@ enum WireRequest {
         artist: String,
         album: String,
         duration_s: f64,
+        min_quality_score: u64,
     },
     CastPlayExisting {
         meta: CastPlayMeta,
@@ -1255,6 +1497,7 @@ impl JsonCodec for WireRequest {
         match self {
             Self::GetState => json!({"type": "GetState"}),
             Self::GetQueue => json!({"type": "GetQueue"}),
+            Self::GetLibrary => json!({"type": "GetLibrary"}),
             Self::GetCover { cover_hash } => json!({"type": "GetCover", "cover_hash": cover_hash}),
             Self::SendCmd { cmd } => json!({"type": "SendCmd", "cmd": cmd.to_json()}),
             Self::CheckTrackMatch {
@@ -1264,6 +1507,7 @@ impl JsonCodec for WireRequest {
                 artist,
                 album,
                 duration_s,
+                min_quality_score,
             } => json!({
                 "type": "CheckTrackMatch",
                 "file_name": file_name,
@@ -1272,6 +1516,7 @@ impl JsonCodec for WireRequest {
                 "artist": artist,
                 "album": album,
                 "duration_s": duration_s,
+                "min_quality_score": min_quality_score,
             }),
             Self::CastPlayExisting { meta } => {
                 json!({"type": "CastPlayExisting", "meta": meta.to_json()})
@@ -1302,6 +1547,7 @@ impl JsonCodec for WireRequest {
         match v.get("type")?.as_str()? {
             "GetState" => Some(Self::GetState),
             "GetQueue" => Some(Self::GetQueue),
+            "GetLibrary" => Some(Self::GetLibrary),
             "GetCover" => Some(Self::GetCover { cover_hash: s_of(v, "cover_hash") }),
             "SendCmd" => Some(Self::SendCmd { cmd: RemoteCmd::from_json(v.get("cmd")?)? }),
             "CheckTrackMatch" => Some(Self::CheckTrackMatch {
@@ -1311,6 +1557,7 @@ impl JsonCodec for WireRequest {
                 artist: s_of(v, "artist"),
                 album: s_of(v, "album"),
                 duration_s: f64_of(v, "duration_s"),
+                min_quality_score: u64_of(v, "min_quality_score"),
             }),
             "CastPlayExisting" => {
                 Some(Self::CastPlayExisting { meta: CastPlayMeta::from_json(v.get("meta")?)? })
@@ -1348,6 +1595,10 @@ enum WireResponse {
         items: Vec<RemoteQueueItem>,
         current_index: usize,
     },
+    Library {
+        rev: u64,
+        items: Vec<RemoteLibraryItem>,
+    },
     Cover {
         found: bool,
         bytes_len: u32,
@@ -1381,6 +1632,11 @@ impl JsonCodec for WireResponse {
                 "items": items.iter().map(JsonCodec::to_json).collect::<Vec<_>>(),
                 "current_index": current_index,
             }),
+            Self::Library { rev, items } => json!({
+                "type": "Library",
+                "rev": rev,
+                "items": items.iter().map(JsonCodec::to_json).collect::<Vec<_>>(),
+            }),
             Self::Cover { found, bytes_len } => {
                 json!({"type": "Cover", "found": found, "bytes_len": bytes_len})
             }
@@ -1409,6 +1665,17 @@ impl JsonCodec for WireResponse {
                 Some(Self::Queue {
                     items,
                     current_index: u64_of(v, "current_index") as usize,
+                })
+            }
+            "Library" => {
+                let items = v
+                    .get("items")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(RemoteLibraryItem::from_json).collect())
+                    .unwrap_or_default();
+                Some(Self::Library {
+                    rev: u64_of(v, "rev"),
+                    items,
                 })
             }
             "Cover" => Some(Self::Cover {
@@ -1471,13 +1738,55 @@ fn read_json_frame<T: JsonCodec>(stream: &mut TcpStream) -> io::Result<T> {
 pub struct ConnectConfig {
     pub device_id: String,
     pub device_name: String,
+    pub app_version: String,
     pub enabled: bool,
     pub trusted_peers: Vec<TrustedPeer>,
     pub save_dir: PathBuf,
     pub fallback_save_dir: PathBuf,
     pub cast_cache_dir: PathBuf,
+    pub remote_cover_path: PathBuf,
     pub tcp_port: u16,
     pub enable_udp_discovery: bool,
+    pub media_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
+}
+
+/// Live snapshot of an active remote Walkman session shared safely with `wm-media-supervisor`
+/// so Windows Taskbar/SMTC and Android notifications reflect & control the remote Walkman even
+/// when the UI is minimized or withdrawn in the background.
+#[derive(Clone, Debug)]
+pub struct ConnectRemoteMirror {
+    pub active_peer: Option<DiscoveredPeer>,
+    pub linked: bool,
+    pub state: RemotePlaybackState,
+    pub received_at: Instant,
+    pub cover_hash: String,
+    pub cover_bytes: Option<Vec<u8>>,
+    pub cover_cache_path: PathBuf,
+}
+
+impl Default for ConnectRemoteMirror {
+    fn default() -> Self {
+        Self {
+            active_peer: None,
+            linked: false,
+            state: RemotePlaybackState::default(),
+            received_at: Instant::now(),
+            cover_hash: String::new(),
+            cover_bytes: None,
+            cover_cache_path: PathBuf::new(),
+        }
+    }
+}
+
+/// Incoming remote transport/handoff command queued directly for `wm-media-supervisor` when
+/// the app UI is withdrawn/backgrounded (never duplicated into UI `events`).
+#[derive(Clone, Debug)]
+pub struct BgIncomingRemoteCmd {
+    pub from_id: String,
+    pub from_name: String,
+    pub from_ip: String,
+    pub from_port: u16,
+    pub cmd: RemoteCmd,
 }
 
 struct StreamGrant {
@@ -1541,6 +1850,7 @@ struct LocalSnapshot {
     state: RemotePlaybackState,
     cover_path: PathBuf,
     library: Vec<LocalLibraryEntry>,
+    library_rev: u64,
     queue: Vec<RemoteQueueItem>,
     queue_current_index: usize,
     save_dir: PathBuf,
@@ -1552,9 +1862,11 @@ struct LocalSnapshot {
 struct SharedHost {
     device_id: String,
     os_tag: String,
+    app_version: String,
     tcp_port: AtomicU64,
     enabled: AtomicBool,
     stop: AtomicBool,
+    ui_backgrounded: AtomicBool,
     local: Mutex<LocalSnapshot>,
     trusted: Mutex<HashMap<String, TrustedPeer>>,
     peers: Mutex<HashMap<String, DiscoveredPeer>>,
@@ -1562,26 +1874,44 @@ struct SharedHost {
     active_streams: Mutex<HashMap<u64, StreamGrant>>,
     next_stream_token: AtomicU64,
     events: Mutex<VecDeque<ConnectEvent>>,
+    bg_remote_cmds: Mutex<VecDeque<BgIncomingRemoteCmd>>,
+    remote_mirror: Mutex<ConnectRemoteMirror>,
     progress: Mutex<TransferProgress>,
     pending_consents: Mutex<HashMap<u64, Arc<PendingConsentSlot>>>,
     pending_consents_by_peer: Mutex<HashMap<String, Arc<PendingConsentSlot>>>,
     next_consent_id: AtomicU64,
-    on_wake: Arc<dyn Fn() + Send + Sync>,
+    on_wake: Mutex<Arc<dyn Fn() + Send + Sync>>,
+    media_wake: Option<Arc<(Mutex<u64>, Condvar)>>,
 }
 
 impl SharedHost {
+    fn wake_ui(&self) {
+        if let Ok(cb) = self.on_wake.lock() {
+            (cb)();
+        }
+    }
+
+    fn wake_media(&self) {
+        if let Some(ref mw) = self.media_wake {
+            if let Ok(mut seq) = mw.0.lock() {
+                *seq = seq.wrapping_add(1);
+                mw.1.notify_all();
+            }
+        }
+    }
+
     fn emit(&self, ev: ConnectEvent) {
         if let Ok(mut q) = self.events.lock() {
             q.push_back(ev);
         }
-        (self.on_wake)();
+        self.wake_ui();
     }
 
     fn set_progress(&self, p: TransferProgress) {
         if let Ok(mut g) = self.progress.lock() {
             *g = p;
         }
-        (self.on_wake)();
+        self.wake_ui();
     }
 
     fn clear_progress(&self) {
@@ -1631,6 +1961,8 @@ impl SharedHost {
     /// Smart quality-ranked local library matcher (zero `cast_cache` — strictly local library!).
     /// Matches exact file+size, normalized title+artist+duration (preferring album/Hi-Res/lossless),
     /// case-insensitive filename, or unknown-artist title+duration fallback.
+    /// When `min_quality_score > 0`, skips lower-resolution local copies (e.g., 16-bit local vs 24-bit peer)
+    /// so higher-resolution masters stream bit-perfectly over LAN instead of downgrading.
     fn find_local_match(
         &self,
         file_name: &str,
@@ -1639,6 +1971,7 @@ impl SharedHost {
         artist: &str,
         album: &str,
         duration_s: f64,
+        min_quality_score: u64,
     ) -> Option<(PathBuf, bool)> {
         let local = self.local.lock().ok()?;
         let safe_name = sanitize_transfer_filename(file_name);
@@ -1648,6 +1981,10 @@ impl SharedHost {
         let dur_compat = |entry_dur: f64, tol: f64| -> bool {
             duration_s <= 1.0 || entry_dur <= 1.0 || (entry_dur - duration_s).abs() <= tol
         };
+        let meets_quality = |e: &LocalLibraryEntry| -> bool {
+            min_quality_score == 0
+                || audio_quality_score(&e.format, e.bits, e.rate, e.hires) >= min_quality_score
+        };
 
         // Tier 1: Exact file_name (case-insensitive) + exact file_size (> 0)
         if let Some(ref fname) = safe_name {
@@ -1656,17 +1993,18 @@ impl SharedHost {
                     e.file_name.eq_ignore_ascii_case(fname)
                         && e.file_size == file_size
                         && e.path.is_file()
+                        && meets_quality(e)
                 }) {
                     return Some((e.path.clone(), true));
                 }
             }
         }
 
-        // Tier 2: Normalized title + artist (+ compatible duration), ranked by album match -> Hi-Res/lossless -> size
+        // Tier 2: Normalized title + artist (+ compatible duration), ranked by quality -> album match -> size
         if !is_unknown_meta(&norm_title) && !is_unknown_meta(&norm_artist) {
-            let mut best: Option<(&LocalLibraryEntry, (u8, u8, u64))> = None;
+            let mut best: Option<(&LocalLibraryEntry, (u64, u8, u8, u64))> = None;
             for e in &local.library {
-                if !e.path.is_file() || !dur_compat(e.duration_s, 6.0) {
+                if !e.path.is_file() || !dur_compat(e.duration_s, 6.0) || !meets_quality(e) {
                     continue;
                 }
                 if normalize_track_key(&e.title) == norm_title
@@ -1679,7 +2017,8 @@ impl SharedHost {
                     } else {
                         0u8
                     };
-                    let score = (alb_hit, format_quality_rank(&e.format, e.hires), e.file_size);
+                    let q = audio_quality_score(&e.format, e.bits, e.rate, e.hires);
+                    let score = (q, alb_hit, format_quality_rank(&e.format, e.hires), e.file_size);
                     if best.is_none_or(|(_, bscore)| score > bscore) {
                         best = Some((e, score));
                     }
@@ -1696,6 +2035,7 @@ impl SharedHost {
                 e.file_name.eq_ignore_ascii_case(fname)
                     && dur_compat(e.duration_s, 6.0)
                     && e.path.is_file()
+                    && meets_quality(e)
             }) {
                 return Some((e.path.clone(), true));
             }
@@ -1703,9 +2043,9 @@ impl SharedHost {
 
         // Tier 4: Unknown-artist fallback (normalized title + tight ±3.0 s duration match)
         if !is_unknown_meta(&norm_title) && duration_s > 1.0 {
-            let mut best: Option<(&LocalLibraryEntry, (u8, u64))> = None;
+            let mut best: Option<(&LocalLibraryEntry, (u64, u8, u64))> = None;
             for e in &local.library {
-                if !e.path.is_file() || e.duration_s <= 1.0 {
+                if !e.path.is_file() || e.duration_s <= 1.0 || !meets_quality(e) {
                     continue;
                 }
                 let ea = normalize_track_key(&e.artist);
@@ -1713,7 +2053,8 @@ impl SharedHost {
                     && normalize_track_key(&e.title) == norm_title
                     && (e.duration_s - duration_s).abs() <= 3.0
                 {
-                    let score = (format_quality_rank(&e.format, e.hires), e.file_size);
+                    let q = audio_quality_score(&e.format, e.bits, e.rate, e.hires);
+                    let score = (q, format_quality_rank(&e.format, e.hires), e.file_size);
                     if best.is_none_or(|(_, bscore)| score > bscore) {
                         best = Some((e, score));
                     }
@@ -1763,16 +2104,25 @@ impl ConnectHost {
             .map(|a| a.port())
             .unwrap_or(cfg.tcp_port);
 
+        let app_ver = if cfg.app_version.trim().is_empty() {
+            crate::updater::APP_VERSION.to_owned()
+        } else {
+            cfg.app_version
+        };
+
         let shared = Arc::new(SharedHost {
             device_id: cfg.device_id,
             os_tag: local_os_tag().to_owned(),
+            app_version: app_ver,
             tcp_port: AtomicU64::new(bound_port as u64),
             enabled: AtomicBool::new(cfg.enabled),
             stop: AtomicBool::new(false),
+            ui_backgrounded: AtomicBool::new(false),
             local: Mutex::new(LocalSnapshot {
                 state: RemotePlaybackState::default(),
                 cover_path: PathBuf::new(),
                 library: Vec::new(),
+                library_rev: 1,
                 queue: Vec::new(),
                 queue_current_index: 0,
                 save_dir: cfg.save_dir,
@@ -1786,11 +2136,17 @@ impl ConnectHost {
             active_streams: Mutex::new(HashMap::new()),
             next_stream_token: AtomicU64::new(1),
             events: Mutex::new(VecDeque::new()),
+            bg_remote_cmds: Mutex::new(VecDeque::new()),
+            remote_mirror: Mutex::new(ConnectRemoteMirror {
+                cover_cache_path: cfg.remote_cover_path,
+                ..Default::default()
+            }),
             progress: Mutex::new(TransferProgress::default()),
             pending_consents: Mutex::new(HashMap::new()),
             pending_consents_by_peer: Mutex::new(HashMap::new()),
             next_consent_id: AtomicU64::new(1),
-            on_wake,
+            on_wake: Mutex::new(on_wake),
+            media_wake: cfg.media_wake,
         });
 
         // Remove any legacy cast_cache directory from v1.6.0/v1.6.1 so zero storage is wasted!
@@ -1844,6 +2200,102 @@ impl ConnectHost {
         &self.shared.device_id
     }
 
+    pub fn app_version(&self) -> &str {
+        &self.shared.app_version
+    }
+
+    /// Updates the UI wake callback when Android recreates `WmActivity` while reusing a
+    /// process-lifetime `ConnectHost`.
+    #[allow(dead_code)]
+    pub fn set_on_wake(&self, on_wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut g) = self.shared.on_wake.lock() {
+            *g = on_wake;
+        }
+    }
+
+    /// Tells `ConnectHost` whether the UI thread is currently paused/backgrounded so incoming
+    /// remote playback commands route straight to `wm-media-supervisor` without duplicating.
+    pub fn set_ui_backgrounded(&self, bg: bool) {
+        self.shared.ui_backgrounded.store(bg, Ordering::Release);
+    }
+
+    pub fn set_linked_flag(&self, linked: bool) {
+        let mut changed = false;
+        if let Ok(mut m) = self.shared.remote_mirror.lock() {
+            if m.linked != linked {
+                m.linked = linked;
+                changed = true;
+            }
+        }
+        if changed {
+            self.shared.wake_media();
+        }
+    }
+
+    pub fn remote_mirror_snapshot(&self) -> ConnectRemoteMirror {
+        self.shared
+            .remote_mirror
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_remote_mirror_state(
+        &self,
+        peer: Option<DiscoveredPeer>,
+        state: Option<RemotePlaybackState>,
+    ) {
+        if let Ok(mut m) = self.shared.remote_mirror.lock() {
+            let changed_peer = m.active_peer.as_ref().map(|p| p.device_id.as_str())
+                != peer.as_ref().map(|p| p.device_id.as_str());
+            m.active_peer = peer;
+            if m.active_peer.is_some() {
+                m.linked = true;
+            }
+            if changed_peer {
+                m.cover_hash.clear();
+                m.cover_bytes = None;
+            }
+            if let Some(st) = state {
+                m.state = st;
+                m.received_at = Instant::now();
+            } else if m.active_peer.is_none() {
+                m.state = RemotePlaybackState::default();
+                m.cover_hash.clear();
+                m.cover_bytes = None;
+            }
+        }
+        self.shared.wake_media();
+    }
+
+    pub fn apply_optimistic_remote_mirror(&self, f: impl FnOnce(&mut RemotePlaybackState)) {
+        if let Ok(mut m) = self.shared.remote_mirror.lock() {
+            if m.active_peer.is_some() {
+                f(&mut m.state);
+                m.received_at = Instant::now();
+            }
+        }
+        self.shared.wake_media();
+    }
+
+    pub fn drain_bg_remote_cmds(&self) -> Vec<BgIncomingRemoteCmd> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.shared.bg_remote_cmds.lock() {
+            while let Some(c) = q.pop_front() {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    pub fn local_library_rev(&self) -> u64 {
+        self.shared
+            .local
+            .lock()
+            .map(|g| g.library_rev)
+            .unwrap_or(1)
+    }
+
     #[allow(dead_code)]
     pub fn tcp_port(&self) -> u16 {
         self.shared.tcp_port.load(Ordering::Relaxed) as u16
@@ -1860,6 +2312,7 @@ impl ConnectHost {
         crate::android_bt::set_multicast_lock(enabled);
         if !enabled {
             self.set_active_peer(None);
+            self.set_linked_flag(false);
             if let Ok(mut p) = self.shared.peers.lock() {
                 p.clear();
             }
@@ -1872,6 +2325,22 @@ impl ConnectHost {
         if let Ok(mut g) = self.shared.active_peer_id.lock() {
             *g = peer.as_ref().map(|p| p.device_id.clone());
         }
+        if let Ok(mut m) = self.shared.remote_mirror.lock() {
+            let same = m.active_peer.as_ref().map(|p| p.device_id.as_str())
+                == peer.as_ref().map(|p| p.device_id.as_str());
+            m.active_peer = peer.clone();
+            if peer.is_some() {
+                m.linked = true;
+            }
+            if !same {
+                m.cover_hash.clear();
+                m.cover_bytes = None;
+                if peer.is_none() {
+                    m.state = RemotePlaybackState::default();
+                }
+            }
+        }
+        self.shared.wake_media();
         let _ = self.session_tx.send(SessionSignal::SetPeer(peer));
     }
 
@@ -1887,9 +2356,32 @@ impl ConnectHost {
         if let Ok(mut g) = self.shared.active_peer_id.lock() {
             *g = None;
         }
+        let unlink = matches!(cmd, RemoteCmd::UnlinkSession);
+        if let Ok(mut m) = self.shared.remote_mirror.lock() {
+            m.active_peer = None;
+            if unlink {
+                m.linked = false;
+            }
+            m.state = RemotePlaybackState::default();
+            m.cover_hash.clear();
+            m.cover_bytes = None;
+        }
+        self.shared.wake_media();
         let _ = self
             .session_tx
             .send(SessionSignal::SendCmdAndDetach { fallback_peer, cmd });
+    }
+
+    /// Fetches the full partner library catalog in the background for merged A–Z browsing.
+    pub fn fetch_peer_library(&self, peer: DiscoveredPeer) {
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            if let Ok((mut s, ack)) =
+                connect_and_hello(&shared, &peer.ip, peer.tcp_port, "Sync library")
+            {
+                let _ = fetch_library_on_stream(&shared, &mut s, &ack.device_id, &ack.name);
+            }
+        });
     }
 
     /// Triggers an immediate state poll on the persistent control session.
@@ -1900,20 +2392,30 @@ impl ConnectHost {
 
     pub fn update_local_state(
         &self,
-        state: RemotePlaybackState,
+        mut state: RemotePlaybackState,
         cover_path: PathBuf,
         save_dir: PathBuf,
     ) {
         if let Ok(mut g) = self.shared.local.lock() {
+            if state.library_rev == 0 {
+                state.library_rev = g.library_rev;
+            }
             g.state = state;
-            g.cover_path = cover_path;
-            g.save_dir = save_dir;
+            if !cover_path.as_os_str().is_empty() || !g.state.has_session {
+                g.cover_path = cover_path;
+            }
+            if !save_dir.as_os_str().is_empty() {
+                g.save_dir = save_dir;
+            }
         }
     }
 
     pub fn update_local_library(&self, entries: Vec<LocalLibraryEntry>) {
         if let Ok(mut g) = self.shared.local.lock() {
             g.library = entries;
+            g.library_rev = g.library_rev.wrapping_add(1).max(1);
+            g.state.library_rev = g.library_rev;
+            g.state.song_count = g.library.len();
         }
     }
 
@@ -2114,6 +2616,7 @@ impl ConnectHost {
                                 device_id: ack.device_id.clone(),
                                 name: ack.name.clone(),
                                 os: ack.os.clone(),
+                                app_version: ack.app_version.clone(),
                                 ip: ip.clone(),
                                 tcp_port: port,
                                 playing: st.as_ref().is_some_and(|s| s.playing),
@@ -2313,6 +2816,7 @@ fn udp_discovery_loop(shared: Arc<SharedHost>) {
                     device_id: shared.device_id.clone(),
                     name: local.device_name.clone(),
                     os: shared.os_tag.clone(),
+                    app_version: shared.app_version.clone(),
                     tcp_port: shared.tcp_port.load(Ordering::Relaxed) as u16,
                     playing: local.state.playing,
                     title: local.state.title.clone(),
@@ -2376,6 +2880,7 @@ fn udp_discovery_loop(shared: Arc<SharedHost>) {
                                 device_id: beacon.device_id,
                                 name: beacon.name,
                                 os: beacon.os,
+                                app_version: beacon.app_version,
                                 ip,
                                 tcp_port: beacon.tcp_port,
                                 playing: beacon.playing,
@@ -2389,7 +2894,7 @@ fn udp_discovery_loop(shared: Arc<SharedHost>) {
                         changed = is_new;
                     }
                     if changed {
-                        (shared.on_wake)();
+                        shared.wake_ui();
                     }
                 }
             }
@@ -2436,6 +2941,34 @@ fn handle_incoming_tcp(
         return Ok(());
     }
     let peer_ip = addr.ip().to_string();
+    let local_name = shared
+        .local
+        .lock()
+        .map(|g| g.device_name.clone())
+        .unwrap_or_else(|_| "Walkman".into());
+
+    // Strict version compatibility gate: refuse connection if either connector is older!
+    if let Err(reason) = check_connect_version(&shared.app_version, &hello.app_version, &hello.name) {
+        let _ = write_json_frame(
+            &mut stream,
+            &HelloAck {
+                accepted: false,
+                trusted: false,
+                device_id: shared.device_id.clone(),
+                name: local_name,
+                os: shared.os_tag.clone(),
+                app_version: shared.app_version.clone(),
+                pair_secret: String::new(),
+                reason: reason.clone(),
+            },
+        );
+        shared.emit(ConnectEvent::VersionMismatch {
+            peer_id: hello.device_id,
+            peer_name: hello.name,
+            reason,
+        });
+        return Ok(());
+    }
 
     // Check trust store
     let existing_secret = shared
@@ -2456,12 +2989,6 @@ fn handle_incoming_tcp(
             request_user_consent(&shared, &hello, &peer_ip)
         };
 
-    let local_name = shared
-        .local
-        .lock()
-        .map(|g| g.device_name.clone())
-        .unwrap_or_else(|_| "Walkman".into());
-
     write_json_frame(
         &mut stream,
         &HelloAck {
@@ -2470,6 +2997,7 @@ fn handle_incoming_tcp(
             device_id: shared.device_id.clone(),
             name: local_name,
             os: shared.os_tag.clone(),
+            app_version: shared.app_version.clone(),
             pair_secret: reply_secret.clone(),
             reason: deny_reason,
         },
@@ -2487,6 +3015,7 @@ fn handle_incoming_tcp(
                 device_id: hello.device_id.clone(),
                 name: hello.name.clone(),
                 os: hello.os.clone(),
+                app_version: hello.app_version.clone(),
                 ip: peer_ip.clone(),
                 tcp_port: hello.tcp_port,
                 playing: false,
@@ -2498,6 +3027,7 @@ fn handle_incoming_tcp(
             });
         entry.ip = peer_ip.clone();
         entry.tcp_port = hello.tcp_port;
+        entry.app_version = hello.app_version.clone();
         entry.trusted = trusted;
         entry.last_seen = Instant::now();
     }
@@ -2536,6 +3066,36 @@ fn handle_incoming_tcp(
                         current_index,
                     },
                 )?;
+            }
+            WireRequest::GetLibrary => {
+                let (rev, items) = shared
+                    .local
+                    .lock()
+                    .map(|g| {
+                        let list = g
+                            .library
+                            .iter()
+                            .take(10_000)
+                            .map(|e| RemoteLibraryItem {
+                                id: e.id,
+                                title: e.title.clone(),
+                                artist: e.artist.clone(),
+                                album: e.album.clone(),
+                                genre: e.genre.clone(),
+                                format: e.format.clone(),
+                                duration_s: e.duration_s,
+                                hires: e.hires,
+                                year: e.year,
+                                track_number: e.track_number,
+                                disc_number: e.disc_number,
+                                bits: e.bits,
+                                rate: e.rate,
+                            })
+                            .collect();
+                        (g.library_rev, list)
+                    })
+                    .unwrap_or((0, Vec::new()));
+                write_json_frame(&mut stream, &WireResponse::Library { rev, items })?;
             }
             WireRequest::GetCover { cover_hash } => {
                 let cover_bytes = shared
@@ -2592,21 +3152,130 @@ fn handle_incoming_tcp(
                                 title: e.title.clone(),
                                 artist: e.artist.clone(),
                                 album: e.album.clone(),
+                                genre: e.genre.clone(),
                                 format: e.format.clone(),
                                 duration_s: e.duration_s,
                                 hires: e.hires,
+                                year: e.year,
+                                track_number: e.track_number,
+                                disc_number: e.disc_number,
+                                bits: e.bits,
+                                rate: e.rate,
                             })
                             .collect();
                         lib_results = Some(items);
                     }
-                } else {
-                    shared.emit(ConnectEvent::RemoteCommandReceived {
-                        from_id: hello.device_id.clone(),
-                        from_name: hello.name.clone(),
-                        from_ip: peer_ip.clone(),
-                        from_port: hello.tcp_port,
-                        cmd,
+                } else if let RemoteCmd::StreamTrackToCaller {
+                    track_id,
+                    start_position_s,
+                    auto_play,
+                } = cmd
+                {
+                    // Headless zero-UI-thread bit-perfect stream grant! Works even when phone is
+                    // locked/withdrawn in background so PC can play phone-only tracks anytime.
+                    let entry_opt = shared.local.lock().ok().and_then(|local| {
+                        let dev_name = local.device_name.clone();
+                        local
+                            .library
+                            .iter()
+                            .find(|e| e.id == track_id)
+                            .cloned()
+                            .map(|e| (e, dev_name))
                     });
+                    if let Some((entry, dev_name)) = entry_opt {
+                        let caller = DiscoveredPeer {
+                            device_id: hello.device_id.clone(),
+                            name: hello.name.clone(),
+                            os: hello.os.clone(),
+                            app_version: hello.app_version.clone(),
+                            ip: peer_ip.clone(),
+                            tcp_port: hello.tcp_port,
+                            playing: true,
+                            title: String::new(),
+                            artist: String::new(),
+                            trusted: true,
+                            last_seen: Instant::now(),
+                            manual: true,
+                        };
+                        let qscore = audio_quality_score(
+                            &entry.format,
+                            entry.bits,
+                            entry.rate,
+                            entry.hires,
+                        );
+                        let is_dsd = entry.bits == 1
+                            || entry.format.to_ascii_uppercase().contains("DSD");
+                        let meta = CastPlayMeta {
+                            start_position_s: start_position_s.max(0.0),
+                            title: entry.title,
+                            artist: entry.artist,
+                            album: entry.album,
+                            format: entry.format,
+                            duration_s: entry.duration_s,
+                            auto_play,
+                            source_device_id: shared.device_id.clone(),
+                            source_device_name: dev_name,
+                            audio_file_name: entry.file_name,
+                            audio_file_size: entry.file_size,
+                            lyric_file_name: entry
+                                .lyric_path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned()),
+                            min_quality_score: qscore,
+                        };
+                        let sh = shared.clone();
+                        thread::spawn(move || {
+                            let _ = run_outgoing_cast_stream_only(
+                                &sh,
+                                &caller,
+                                entry.path,
+                                entry.cover_path,
+                                entry.lyric_path,
+                                meta,
+                                entry.bits,
+                                entry.hires,
+                                is_dsd,
+                            );
+                        });
+                    }
+                } else {
+                    let bg_ok = matches!(
+                        cmd,
+                        RemoteCmd::Play
+                            | RemoteCmd::Pause
+                            | RemoteCmd::Toggle
+                            | RemoteCmd::Next
+                            | RemoteCmd::Prev
+                            | RemoteCmd::Seek { .. }
+                            | RemoteCmd::SetVolume { .. }
+                            | RemoteCmd::ToggleShuffle
+                            | RemoteCmd::CycleRepeat
+                            | RemoteCmd::PlayTrack { .. }
+                            | RemoteCmd::PlayQueueIndex { .. }
+                            | RemoteCmd::StopCast
+                            | RemoteCmd::HandoffToCaller { .. }
+                    );
+                    if bg_ok && shared.ui_backgrounded.load(Ordering::Acquire) {
+                        if let Ok(mut q) = shared.bg_remote_cmds.lock() {
+                            q.push_back(BgIncomingRemoteCmd {
+                                from_id: hello.device_id.clone(),
+                                from_name: hello.name.clone(),
+                                from_ip: peer_ip.clone(),
+                                from_port: hello.tcp_port,
+                                cmd,
+                            });
+                        }
+                        shared.wake_media();
+                    } else {
+                        shared.emit(ConnectEvent::RemoteCommandReceived {
+                            from_id: hello.device_id.clone(),
+                            from_name: hello.name.clone(),
+                            from_ip: peer_ip.clone(),
+                            from_port: hello.tcp_port,
+                            cmd,
+                        });
+                    }
                 }
                 let st = shared
                     .local
@@ -2629,9 +3298,16 @@ fn handle_incoming_tcp(
                 artist,
                 album,
                 duration_s,
+                min_quality_score,
             } => {
                 let found = shared.find_local_match(
-                    &file_name, file_size, &title, &artist, &album, duration_s,
+                    &file_name,
+                    file_size,
+                    &title,
+                    &artist,
+                    &album,
+                    duration_s,
+                    min_quality_score,
                 );
                 write_json_frame(
                     &mut stream,
@@ -2649,6 +3325,7 @@ fn handle_incoming_tcp(
                     &meta.artist,
                     &meta.album,
                     meta.duration_s,
+                    meta.min_quality_score,
                 ) {
                     let lyric_path = meta
                         .lyric_file_name
@@ -2923,6 +3600,30 @@ fn fetch_cover_on_stream(
         let len = (bytes_len as usize).min(MAX_COVER_LEN);
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf)?;
+        // Mirror cover bytes & reusable cache file so Windows SMTC + Android notifications display
+        // remote album art even when the UI is minimized or withdrawn in the background!
+        let write_path = if let Ok(mut m) = shared.remote_mirror.lock() {
+            if m.active_peer
+                .as_ref()
+                .is_some_and(|p| p.device_id == peer_id)
+            {
+                m.cover_hash = cover_hash.to_owned();
+                m.cover_bytes = Some(buf.clone());
+                let p = m.cover_cache_path.clone();
+                (!p.as_os_str().is_empty()).then_some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(path) = write_path {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&path, &buf);
+        }
+        shared.wake_media();
         shared.emit(ConnectEvent::PeerCoverReceived {
             peer_id: peer_id.to_owned(),
             cover_hash: cover_hash.to_owned(),
@@ -2952,20 +3653,78 @@ fn fetch_queue_on_stream(
     Ok(())
 }
 
+fn fetch_library_on_stream(
+    shared: &Arc<SharedHost>,
+    stream: &mut TcpStream,
+    peer_id: &str,
+    peer_name: &str,
+) -> io::Result<()> {
+    write_json_frame(stream, &WireRequest::GetLibrary)?;
+    if let WireResponse::Library { rev, items } = read_json_frame::<WireResponse>(stream)? {
+        shared.emit(ConnectEvent::PeerLibrarySynced {
+            peer_id: peer_id.to_owned(),
+            peer_name: peer_name.to_owned(),
+            rev,
+            items,
+        });
+    }
+    Ok(())
+}
+
+fn sync_remote_mirror_from_state(
+    shared: &Arc<SharedHost>,
+    peer_id: &str,
+    state: &RemotePlaybackState,
+    received_at: Instant,
+) {
+    let mut woke = false;
+    if let Ok(mut m) = shared.remote_mirror.lock() {
+        if m.active_peer
+            .as_ref()
+            .is_some_and(|p| p.device_id == peer_id)
+        {
+            let cover_changed = m.state.cover_hash != state.cover_hash;
+            let important = m.state.playing != state.playing
+                || m.state.title != state.title
+                || m.state.artist != state.artist
+                || m.state.shuffled != state.shuffled
+                || m.state.repeat != state.repeat
+                || cover_changed
+                || (m.state.position_s - state.position_s).abs() > 0.75;
+            if cover_changed && state.cover_hash.is_empty() {
+                m.cover_hash.clear();
+                m.cover_bytes = None;
+            }
+            m.state = state.clone();
+            m.received_at = received_at;
+            woke = important;
+        }
+    }
+    if woke {
+        shared.wake_media();
+    }
+}
+
 /// Dedicated persistent TCP control loop for the active connected peer.
 /// Holds ONE open socket (`TCP_NODELAY`) for instant `< 2 ms` commands, smooth 350 ms live sync,
-/// cover sync, change-driven shared Play Queue sync, and guaranteed delivery before detach.
+/// cover sync, change-driven shared Play Queue & merged Library sync, and guaranteed delivery before detach.
 fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSignal>) {
     let mut active_peer: Option<DiscoveredPeer> = None;
     let mut stream: Option<TcpStream> = None;
     let mut known_cover_hash = String::new();
     let mut known_queue_rev: Option<u64> = None;
+    let mut known_library_rev: Option<u64> = None;
+    let mut last_remote_playing = true;
     let mut next_reconnect_at = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
 
     while !shared.stop.load(Ordering::Acquire) {
         let wait = if active_peer.is_some() {
-            Duration::from_millis(280)
+            if last_remote_playing {
+                Duration::from_millis(280)
+            } else {
+                Duration::from_millis(450)
+            }
         } else {
             Duration::from_millis(500)
         };
@@ -2988,6 +3747,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                                 stream = None;
                                 known_cover_hash.clear();
                                 known_queue_rev = None;
+                                known_library_rev = None;
                                 next_reconnect_at = Instant::now();
                             }
                             active_peer = Some(new_p);
@@ -2997,6 +3757,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                             stream = None;
                             known_cover_hash.clear();
                             known_queue_rev = None;
+                            known_library_rev = None;
                             active_peer = None;
                             detach_after = false;
                         } else {
@@ -3092,16 +3853,30 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
 
                 let Ok(s) = sock_res else {
                     if let Err(reason) = sock_res {
-                        if reason.to_lowercase().contains("declin") && same_as_active {
-                            shared.emit(ConnectEvent::SessionDeclined {
-                                peer_id: cmd_peer.device_id.clone(),
-                                peer_name: cmd_peer.name.clone(),
-                            });
+                        let lc = reason.to_lowercase();
+                        if (lc.contains("declin") || lc.contains("update ")) && same_as_active {
+                            if lc.contains("update ") {
+                                shared.emit(ConnectEvent::VersionMismatch {
+                                    peer_id: cmd_peer.device_id.clone(),
+                                    peer_name: cmd_peer.name.clone(),
+                                    reason,
+                                });
+                            } else {
+                                shared.emit(ConnectEvent::SessionDeclined {
+                                    peer_id: cmd_peer.device_id.clone(),
+                                    peer_name: cmd_peer.name.clone(),
+                                });
+                            }
                             if let Ok(mut g) = shared.active_peer_id.lock() {
                                 if g.as_deref() == Some(cmd_peer.device_id.as_str()) {
                                     *g = None;
                                 }
                             }
+                            if let Ok(mut m) = shared.remote_mirror.lock() {
+                                m.active_peer = None;
+                                m.linked = false;
+                            }
+                            shared.wake_media();
                             active_peer = None;
                             break;
                         }
@@ -3121,11 +3896,15 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                         if !is_detach_cmd && !detach_after && same_as_active {
                             let chash = state.cover_hash.clone();
                             let qrev = state.queue_rev;
+                            let lrev = state.library_rev;
+                            last_remote_playing = state.playing;
+                            let now = Instant::now();
                             update_peer_presence(&shared, &cmd_peer.device_id, &state);
+                            sync_remote_mirror_from_state(&shared, &cmd_peer.device_id, &state, now);
                             shared.emit(ConnectEvent::PeerStateUpdated {
                                 peer_id: cmd_peer.device_id.clone(),
                                 state,
-                                received_at: Instant::now(),
+                                received_at: now,
                             });
                             if let (Some(q), Some(items)) = (query_copy.clone(), library) {
                                 shared.emit(ConnectEvent::PeerLibraryResults {
@@ -3144,6 +3923,18 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                             if known_queue_rev != Some(qrev) {
                                 if fetch_queue_on_stream(&shared, s, &cmd_peer.device_id).is_ok() {
                                     known_queue_rev = Some(qrev);
+                                }
+                            }
+                            if lrev > 0 && known_library_rev != Some(lrev) {
+                                if fetch_library_on_stream(
+                                    &shared,
+                                    s,
+                                    &cmd_peer.device_id,
+                                    &cmd_peer.name,
+                                )
+                                .is_ok()
+                                {
+                                    known_library_rev = Some(lrev);
                                 }
                             }
                             last_poll = Instant::now();
@@ -3167,6 +3958,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
             stream = None;
             known_cover_hash.clear();
             known_queue_rev = None;
+            known_library_rev = None;
             active_peer = None;
             continue;
         }
@@ -3189,19 +3981,33 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                     force_poll = true;
                 }
                 Err(reason) => {
-                    if reason.to_lowercase().contains("declin") {
-                        shared.emit(ConnectEvent::SessionDeclined {
-                            peer_id: peer.device_id.clone(),
-                            peer_name: peer.name.clone(),
-                        });
+                    let lc = reason.to_lowercase();
+                    if lc.contains("declin") || lc.contains("update ") {
+                        if lc.contains("update ") {
+                            shared.emit(ConnectEvent::VersionMismatch {
+                                peer_id: peer.device_id.clone(),
+                                peer_name: peer.name.clone(),
+                                reason,
+                            });
+                        } else {
+                            shared.emit(ConnectEvent::SessionDeclined {
+                                peer_id: peer.device_id.clone(),
+                                peer_name: peer.name.clone(),
+                            });
+                        }
                         if let Ok(mut g) = shared.active_peer_id.lock() {
                             if g.as_deref() == Some(peer.device_id.as_str()) {
                                 *g = None;
                             }
                         }
+                        if let Ok(mut m) = shared.remote_mirror.lock() {
+                            m.active_peer = None;
+                            m.linked = false;
+                        }
+                        shared.wake_media();
                         active_peer = None;
                     } else {
-                        next_reconnect_at = Instant::now() + Duration::from_millis(700);
+                        next_reconnect_at = Instant::now() + Duration::from_millis(900);
                     }
                     continue;
                 }
@@ -3209,8 +4015,13 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
         }
 
         if let Some(ref mut s) = stream {
-            // 2) Smooth 350 ms live playback heartbeat over the SAME open socket
-            if !drop_stream && (force_poll || last_poll.elapsed() >= Duration::from_millis(350)) {
+            // 2) Smooth 350 ms live playback heartbeat (1.1 s idle keepalive when paused so Wi-Fi stays warm!)
+            let poll_gap = if last_remote_playing {
+                Duration::from_millis(350)
+            } else {
+                Duration::from_millis(1100)
+            };
+            if !drop_stream && (force_poll || last_poll.elapsed() >= poll_gap) {
                 last_poll = Instant::now();
                 if write_json_frame(s, &WireRequest::GetState).is_err() {
                     drop_stream = true;
@@ -3219,11 +4030,15 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                         Ok(WireResponse::State(state)) => {
                             let chash = state.cover_hash.clone();
                             let qrev = state.queue_rev;
+                            let lrev = state.library_rev;
+                            last_remote_playing = state.playing;
+                            let now = Instant::now();
                             update_peer_presence(&shared, &peer.device_id, &state);
+                            sync_remote_mirror_from_state(&shared, &peer.device_id, &state, now);
                             shared.emit(ConnectEvent::PeerStateUpdated {
                                 peer_id: peer.device_id.clone(),
                                 state,
-                                received_at: Instant::now(),
+                                received_at: now,
                             });
                             if !chash.is_empty() && chash != known_cover_hash {
                                 if fetch_cover_on_stream(&shared, s, &peer.device_id, &chash)
@@ -3235,6 +4050,13 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                             if known_queue_rev != Some(qrev) {
                                 if fetch_queue_on_stream(&shared, s, &peer.device_id).is_ok() {
                                     known_queue_rev = Some(qrev);
+                                }
+                            }
+                            if lrev > 0 && known_library_rev != Some(lrev) {
+                                if fetch_library_on_stream(&shared, s, &peer.device_id, &peer.name)
+                                    .is_ok()
+                                {
+                                    known_library_rev = Some(lrev);
                                 }
                             }
                         }
@@ -3467,7 +4289,7 @@ fn connect_and_hello(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
 
-    // Look up existing pair_secret by ip/port or known peer id
+    // Look up existing pair_secret by peer id, (ip, port), active remote mirror peer, or ip
     let peer_secret = {
         let peer_id_opt = shared
             .peers
@@ -3477,6 +4299,14 @@ fn connect_and_hello(
                 m.values()
                     .find(|p| p.ip == ip && p.tcp_port == port)
                     .map(|p| p.device_id.clone())
+            })
+            .or_else(|| {
+                shared.remote_mirror.lock().ok().and_then(|m| {
+                    m.active_peer
+                        .as_ref()
+                        .filter(|p| p.ip == ip && p.tcp_port == port)
+                        .map(|p| p.device_id.clone())
+                })
             });
         let trusted = shared.trusted.lock().ok();
         match (peer_id_opt, trusted) {
@@ -3487,6 +4317,11 @@ fn connect_and_hello(
             (None, Some(t)) => t
                 .values()
                 .find(|tp| tp.last_ip == ip && tp.last_port == port)
+                .or_else(|| {
+                    let mut by_ip = t.values().filter(|tp| tp.last_ip == ip);
+                    let first = by_ip.next()?;
+                    by_ip.next().is_none().then_some(first)
+                })
                 .map(|tp| tp.pair_secret.clone())
                 .unwrap_or_default(),
             _ => String::new(),
@@ -3506,6 +4341,7 @@ fn connect_and_hello(
             device_id: shared.device_id.clone(),
             name: local_name,
             os: shared.os_tag.clone(),
+            app_version: shared.app_version.clone(),
             tcp_port: shared.tcp_port.load(Ordering::Relaxed) as u16,
             pair_secret: peer_secret,
             action_summary: action_summary.to_owned(),
@@ -3520,6 +4356,11 @@ fn connect_and_hello(
         } else {
             ack.reason
         });
+    }
+    // Symmetric caller-side version check: catches older connectors (<= v1.6.3) that accepted
+    // without an app_version field or with a mismatched version!
+    if let Err(reason) = check_connect_version(&shared.app_version, &ack.app_version, &ack.name) {
+        return Err(reason);
     }
 
     if ack.trusted && !ack.pair_secret.is_empty() {
@@ -3708,7 +4549,9 @@ fn run_outgoing_cast(
     let (mut stream, ack) =
         connect_and_hello(shared, &peer.ip, peer.tcp_port, "Play audio on this Walkman")?;
 
-    // Step 1 (< 15 ms): If target already owns this track in its local library, play natively (0 bytes sent!).
+    // Step 1 (< 15 ms): If target already owns this track at EQUAL OR HIGHER quality in its local
+    // library, play natively (0 bytes sent!). If target only has a lower-res copy (e.g. 16-bit vs
+    // our 24-bit/DSD), skip local match and stream our higher-res master bit-perfectly over LAN!
     if write_json_frame(
         &mut stream,
         &WireRequest::CheckTrackMatch {
@@ -3718,6 +4561,7 @@ fn run_outgoing_cast(
             artist: meta.artist.clone(),
             album: meta.album.clone(),
             duration_s: meta.duration_s,
+            min_quality_score: meta.min_quality_score,
         },
     )
     .is_ok()
@@ -3831,6 +4675,85 @@ fn run_outgoing_cast(
             });
             Ok(())
         }
+        WireResponse::Err { message } => Err(message),
+        _ => Err("Unexpected response from peer".into()),
+    }
+}
+
+/// Headless zero-UI-thread bit-perfect stream sender used by `RemoteCmd::StreamTrackToCaller`:
+/// streams the exact requested partner track (or higher-res master) directly to the caller's RAM!
+#[allow(clippy::too_many_arguments)]
+fn run_outgoing_cast_stream_only(
+    shared: &Arc<SharedHost>,
+    peer: &DiscoveredPeer,
+    audio_path: PathBuf,
+    cover_path: PathBuf,
+    lyric_path: Option<PathBuf>,
+    meta: CastPlayMeta,
+    bits: u16,
+    hires: bool,
+    is_dsd: bool,
+) -> Result<(), String> {
+    if !audio_path.is_file() {
+        return Err("Track file unavailable".into());
+    }
+    let (mut stream, ack) =
+        connect_and_hello(shared, &peer.ip, peer.tcp_port, "Stream bit-perfect audio")?;
+    let file_size = fs::metadata(&audio_path)
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())?;
+    let stream_token = shared.register_stream_grant(&ack.device_id, audio_path, file_size);
+
+    let cover_bytes = if cover_path.is_file() {
+        fs::read(&cover_path)
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= MAX_COVER_LEN)
+    } else {
+        None
+    };
+    let lyrics_bytes = lyric_path
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| crate::lyrics::read_text_file(p))
+        .map(|s| s.into_bytes())
+        .filter(|b| !b.is_empty() && b.len() <= MAX_LYRICS_LEN);
+
+    let stream_meta = CastStreamMeta {
+        stream_token,
+        start_position_s: meta.start_position_s,
+        title: meta.title,
+        artist: meta.artist,
+        album: meta.album,
+        format: meta.format,
+        duration_s: meta.duration_s,
+        auto_play: meta.auto_play,
+        hires,
+        is_dsd,
+        bits,
+        file_name: meta.audio_file_name,
+        file_size,
+        source_device_id: meta.source_device_id,
+        source_device_name: meta.source_device_name,
+    };
+
+    write_json_frame(
+        &mut stream,
+        &WireRequest::CastStreamPlay {
+            meta: stream_meta,
+            cover_len: cover_bytes.as_ref().map_or(0, Vec::len) as u32,
+            lyrics_len: lyrics_bytes.as_ref().map_or(0, Vec::len) as u32,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(ref cb) = cover_bytes {
+        stream.write_all(cb).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref lb) = lyrics_bytes {
+        stream.write_all(lb).map_err(|e| e.to_string())?;
+    }
+    stream.flush().map_err(|e| e.to_string())?;
+    match read_json_frame::<WireResponse>(&mut stream).map_err(|e| e.to_string())? {
+        WireResponse::Ok { .. } => Ok(()),
         WireResponse::Err { message } => Err(message),
         _ => Err("Unexpected response from peer".into()),
     }
@@ -4117,13 +5040,16 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-test-pc".into(),
                 device_name: "Aaron PC".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_a.join("saved"),
                 fallback_save_dir: root_a.join("fallback"),
                 cast_cache_dir: root_a.join("cast"),
+                remote_cover_path: root_a.join("remote_cover.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4131,13 +5057,16 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-test-phone".into(),
                 device_name: "Xperia Walkman".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_b.join("saved"),
                 fallback_save_dir: root_b.join("fallback"),
                 cast_cache_dir: root_b.join("cast"),
+                remote_cover_path: root_b.join("remote_cover.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4169,15 +5098,19 @@ mod tests {
             format: "FLAC 96/24".into(),
             duration_s: 477.0,
             hires: true,
+            bits: 24,
+            rate: 96_000,
             path: root_b.join("aja.flac"),
             file_name: "aja.flac".into(),
             file_size: 1234,
+            ..Default::default()
         }]);
 
         let peer_b = DiscoveredPeer {
             device_id: "wm-test-phone".into(),
             name: "Xperia Walkman".into(),
             os: "Android".into(),
+            app_version: crate::updater::APP_VERSION.into(),
             ip: "127.0.0.1".into(),
             tcp_port: host_b.tcp_port(),
             playing: true,
@@ -4294,6 +5227,7 @@ mod tests {
             audio_file_name: "cast_only.flac".into(),
             audio_file_size: cast_bytes.len() as u64,
             lyric_file_name: Some("demo_track.elrc".into()),
+            min_quality_score: 0,
         };
         host_a.cast_track(
             peer_b.clone(),
@@ -4361,9 +5295,12 @@ mod tests {
             format: "FLAC  96 kHz / 24 bit".into(),
             duration_s: 255.0,
             hires: true,
+            bits: 24,
+            rate: 96_000,
             path: local_bib.clone(),
             file_name: "06 - Back In Black (Remaster).flac".into(),
             file_size: 21,
+            ..Default::default()
         }]);
         host_a.cast_track(
             peer_b,
@@ -4427,13 +5364,16 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-coalesce-a".into(),
                 device_name: "PC".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_a.join("saved"),
                 fallback_save_dir: root_a.join("fallback"),
                 cast_cache_dir: root_a.join("cast"),
+                remote_cover_path: root_a.join("rc.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4441,13 +5381,16 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-coalesce-b".into(),
                 device_name: "Phone".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_b.join("saved"),
                 fallback_save_dir: root_b.join("fallback"),
                 cast_cache_dir: root_b.join("cast"),
+                remote_cover_path: root_b.join("rc.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4461,6 +5404,7 @@ mod tests {
                     format: "FLAC  96 kHz / 24 bit".into(),
                     duration_s: 256.0,
                     is_current: true,
+                    ..Default::default()
                 },
                 RemoteQueueItem {
                     queue_index: 1,
@@ -4470,6 +5414,7 @@ mod tests {
                     format: "FLAC  44.1 kHz / 16 bit".into(),
                     duration_s: 256.0,
                     is_current: false,
+                    ..Default::default()
                 },
             ],
             0,
@@ -4495,6 +5440,7 @@ mod tests {
             device_id: "wm-coalesce-b".into(),
             name: "Phone".into(),
             os: "Android".into(),
+            app_version: crate::updater::APP_VERSION.into(),
             ip: "127.0.0.1".into(),
             tcp_port: host_b.tcp_port(),
             playing: true,
@@ -4653,6 +5599,7 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-src".into(),
                 device_name: "PC".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![TrustedPeer {
                     device_id: "wm-dst".into(),
@@ -4665,8 +5612,10 @@ mod tests {
                 save_dir: root_a.join("saved"),
                 fallback_save_dir: root_a.join("fb"),
                 cast_cache_dir: root_a.join("cast"),
+                remote_cover_path: root_a.join("rc.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4674,6 +5623,7 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-dst".into(),
                 device_name: "Phone".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![TrustedPeer {
                     device_id: "wm-src".into(),
@@ -4686,8 +5636,10 @@ mod tests {
                 save_dir: root_b.join("saved"),
                 fallback_save_dir: root_b.join("fb"),
                 cast_cache_dir: root_b.join("cast"),
+                remote_cover_path: root_b.join("rc.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4746,6 +5698,7 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-swap-pc".into(),
                 device_name: "ACCHANJURINA".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![TrustedPeer {
                     device_id: "wm-swap-phone".into(),
@@ -4758,8 +5711,10 @@ mod tests {
                 save_dir: root_pc.join("saved"),
                 fallback_save_dir: root_pc.join("fb"),
                 cast_cache_dir: root_pc.join("cast"),
+                remote_cover_path: root_pc.join("rc.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4767,6 +5722,7 @@ mod tests {
             ConnectConfig {
                 device_id: "wm-swap-phone".into(),
                 device_name: "itel S666LN".into(),
+                app_version: String::new(),
                 enabled: true,
                 trusted_peers: vec![TrustedPeer {
                     device_id: "wm-swap-pc".into(),
@@ -4779,8 +5735,10 @@ mod tests {
                 save_dir: root_phone.join("saved"),
                 fallback_save_dir: root_phone.join("fb"),
                 cast_cache_dir: root_phone.join("cast"),
+                remote_cover_path: root_phone.join("rc.img"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
+                media_wake: None,
             },
             Arc::new(|| {}),
         );
@@ -4789,6 +5747,7 @@ mod tests {
             device_id: "wm-swap-pc".into(),
             name: "ACCHANJURINA".into(),
             os: "Windows".into(),
+            app_version: crate::updater::APP_VERSION.into(),
             ip: "127.0.0.1".into(),
             tcp_port: host_pc.tcp_port(),
             playing: false,
@@ -4802,6 +5761,7 @@ mod tests {
             device_id: "wm-swap-phone".into(),
             name: "itel S666LN".into(),
             os: "Android".into(),
+            app_version: crate::updater::APP_VERSION.into(),
             ip: "127.0.0.1".into(),
             tcp_port: host_phone.tcp_port(),
             playing: false,
@@ -4885,5 +5845,338 @@ mod tests {
         drop(host_phone);
         let _ = fs::remove_dir_all(&root_pc);
         let _ = fs::remove_dir_all(&root_phone);
+    }
+
+    #[test]
+    fn strict_version_gate_rejects_older_and_newer_connectors() {
+        assert!(check_connect_version("1.6.4", "1.6.4", "Phone").is_ok());
+        assert!(check_connect_version("1.6.4", "1.6.3", "Phone")
+            .unwrap_err()
+            .contains("Update Phone to v1.6.4"));
+        assert!(check_connect_version("1.6.3", "1.6.4", "PC")
+            .unwrap_err()
+            .contains("Update Walkman to v1.6.4"));
+        assert!(check_connect_version("1.6.4", "", "OldPhone").is_err());
+
+        let root_new = test_temp_dir("ver-new");
+        let root_old = test_temp_dir("ver-old");
+        let host_new = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-ver-new".into(),
+                device_name: "New PC".into(),
+                app_version: "1.6.4".into(),
+                enabled: true,
+                trusted_peers: vec![],
+                save_dir: root_new.join("s"),
+                fallback_save_dir: root_new.join("f"),
+                cast_cache_dir: root_new.join("c"),
+                remote_cover_path: root_new.join("r.img"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+                media_wake: None,
+            },
+            Arc::new(|| {}),
+        );
+        let host_old = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-ver-old".into(),
+                device_name: "Old Phone".into(),
+                app_version: "1.6.3".into(),
+                enabled: true,
+                trusted_peers: vec![],
+                save_dir: root_old.join("s"),
+                fallback_save_dir: root_old.join("f"),
+                cast_cache_dir: root_old.join("c"),
+                remote_cover_path: root_old.join("r.img"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+                media_wake: None,
+            },
+            Arc::new(|| {}),
+        );
+        let peer_old = DiscoveredPeer {
+            device_id: "wm-ver-old".into(),
+            name: "Old Phone".into(),
+            os: "Android".into(),
+            app_version: "1.6.3".into(),
+            ip: "127.0.0.1".into(),
+            tcp_port: host_old.tcp_port(),
+            playing: false,
+            title: String::new(),
+            artist: String::new(),
+            trusted: false,
+            last_seen: Instant::now(),
+            manual: true,
+        };
+        host_new.set_active_peer(Some(peer_old));
+        let mut mismatch_seen = false;
+        for _ in 0..60 {
+            for ev in host_old.drain_events() {
+                if matches!(ev, ConnectEvent::ConsentNeeded(_)) {
+                    panic!("Version mismatch must be rejected BEFORE consent modal!");
+                }
+            }
+            for ev in host_new.drain_events() {
+                if matches!(ev, ConnectEvent::VersionMismatch { .. }) {
+                    mismatch_seen = true;
+                }
+            }
+            if mismatch_seen {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mismatch_seen, "Newer connector must reject older connector cleanly");
+        drop(host_new);
+        drop(host_old);
+        let _ = fs::remove_dir_all(&root_new);
+        let _ = fs::remove_dir_all(&root_old);
+    }
+
+    #[test]
+    fn remote_mirror_background_cmds_and_quality_first_stream_work() {
+        // 1) Audiophile quality ranking: DSD > 24-bit > 16-bit > MP3
+        let dsd = audio_quality_score("DSD128  5.6 MHz / 1 bit", 1, 5_644_800, true);
+        let flac24 = audio_quality_score("FLAC  96 kHz / 24 bit", 24, 96_000, true);
+        let flac16 = audio_quality_score("FLAC  44.1 kHz / 16 bit", 16, 44_100, false);
+        let mp3 = audio_quality_score("MP3  320 kbps", 0, 44_100, false);
+        assert!(dsd > flac24 && flac24 > flac16 && flac16 > mp3);
+
+        let root_pc = test_temp_dir("bg-pc");
+        let root_ph = test_temp_dir("bg-ph");
+        let secret = "bg-secret-v164".to_owned();
+        let wake_pc = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let wake_ph = Arc::new((Mutex::new(0u64), Condvar::new()));
+
+        let pc_24bit = root_pc.join("back_in_black_24.flac");
+        let ph_16bit = root_ph.join("back_in_black_16.flac");
+        let ph_only = root_ph.join("phone_only.flac");
+        fs::write(&pc_24bit, vec![0xAAu8; 4096]).unwrap();
+        fs::write(&ph_16bit, vec![0xBBu8; 2048]).unwrap();
+        fs::write(&ph_only, vec![0xCCu8; 4096]).unwrap();
+
+        let host_pc = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-bg-pc".into(),
+                device_name: "PC".into(),
+                app_version: "1.6.4".into(),
+                enabled: true,
+                trusted_peers: vec![TrustedPeer {
+                    device_id: "wm-bg-ph".into(),
+                    name: "Phone".into(),
+                    os: "Android".into(),
+                    pair_secret: secret.clone(),
+                    last_ip: "127.0.0.1".into(),
+                    last_port: 0,
+                }],
+                save_dir: root_pc.join("s"),
+                fallback_save_dir: root_pc.join("f"),
+                cast_cache_dir: root_pc.join("c"),
+                remote_cover_path: root_pc.join("rc.img"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+                media_wake: Some(wake_pc.clone()),
+            },
+            Arc::new(|| {}),
+        );
+        let host_ph = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-bg-ph".into(),
+                device_name: "Phone".into(),
+                app_version: "1.6.4".into(),
+                enabled: true,
+                trusted_peers: vec![TrustedPeer {
+                    device_id: "wm-bg-pc".into(),
+                    name: "PC".into(),
+                    os: "Windows".into(),
+                    pair_secret: secret,
+                    last_ip: "127.0.0.1".into(),
+                    last_port: host_pc.tcp_port(),
+                }],
+                save_dir: root_ph.join("s"),
+                fallback_save_dir: root_ph.join("f"),
+                cast_cache_dir: root_ph.join("c"),
+                remote_cover_path: root_ph.join("rc.img"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+                media_wake: Some(wake_ph.clone()),
+            },
+            Arc::new(|| {}),
+        );
+
+        host_ph.update_local_library(vec![
+            LocalLibraryEntry {
+                id: 0,
+                title: "Back In Black".into(),
+                artist: "AC/DC".into(),
+                album: "Back In Black".into(),
+                format: "FLAC  44.1 kHz / 16 bit".into(),
+                duration_s: 256.0,
+                hires: false,
+                bits: 16,
+                rate: 44_100,
+                path: ph_16bit.clone(),
+                file_name: "back_in_black_16.flac".into(),
+                file_size: 2048,
+                ..Default::default()
+            },
+            LocalLibraryEntry {
+                id: 1,
+                title: "Everyday, Kachusha".into(),
+                artist: "AKB48".into(),
+                album: "1830m".into(),
+                format: "FLAC  44.1 kHz / 16 bit".into(),
+                duration_s: 313.0,
+                hires: false,
+                bits: 16,
+                rate: 44_100,
+                path: ph_only.clone(),
+                file_name: "phone_only.flac".into(),
+                file_size: 4096,
+                ..Default::default()
+            },
+        ]);
+        host_ph.update_local_state(
+            RemotePlaybackState {
+                has_session: true,
+                playing: true,
+                title: "Everyday, Kachusha".into(),
+                artist: "AKB48".into(),
+                position_s: 30.0,
+                duration_s: 313.0,
+                ..Default::default()
+            },
+            PathBuf::new(),
+            root_ph.join("s"),
+        );
+
+        let peer_ph = DiscoveredPeer {
+            device_id: "wm-bg-ph".into(),
+            name: "Phone".into(),
+            os: "Android".into(),
+            app_version: "1.6.4".into(),
+            ip: "127.0.0.1".into(),
+            tcp_port: host_ph.tcp_port(),
+            playing: true,
+            title: String::new(),
+            artist: String::new(),
+            trusted: true,
+            last_seen: Instant::now(),
+            manual: true,
+        };
+
+        // 2) Background phone receives transport cmd directly in bg_remote_cmds (NOT UI events!)
+        host_ph.set_ui_backgrounded(true);
+        host_pc.set_active_peer(Some(peer_ph.clone()));
+        host_pc.send_session_cmd(RemoteCmd::Next);
+        let mut bg_got_next = false;
+        let mut pc_synced_lib = false;
+        let mut pc_mirror_ok = false;
+        for _ in 0..80 {
+            for c in host_ph.drain_bg_remote_cmds() {
+                if matches!(c.cmd, RemoteCmd::Next) {
+                    bg_got_next = true;
+                }
+            }
+            for ev in host_ph.drain_events() {
+                if matches!(ev, ConnectEvent::RemoteCommandReceived { cmd: RemoteCmd::Next, .. }) {
+                    panic!("Background command must NOT duplicate into foreground UI events!");
+                }
+            }
+            for ev in host_pc.drain_events() {
+                if let ConnectEvent::PeerLibrarySynced { items, .. } = ev {
+                    if items.len() == 2 {
+                        pc_synced_lib = true;
+                    }
+                }
+            }
+            if host_pc.remote_mirror_snapshot().state.title == "Everyday, Kachusha" {
+                pc_mirror_ok = true;
+            }
+            if bg_got_next && pc_synced_lib && pc_mirror_ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(bg_got_next, "Backgrounded Phone must receive Next in bg_remote_cmds");
+        assert!(pc_synced_lib, "Persistent session must auto-sync partner full library");
+        assert!(pc_mirror_ok, "ConnectRemoteMirror must mirror live state for OS controls");
+
+        // 3) Casting 24-bit PC track to Phone holding only 16-bit MUST stream 24-bit (not downgrade!)
+        host_pc.cast_track(
+            peer_ph.clone(),
+            pc_24bit,
+            PathBuf::new(),
+            None,
+            CastPlayMeta {
+                start_position_s: 12.0,
+                title: "Back In Black".into(),
+                artist: "AC/DC".into(),
+                album: "Back In Black".into(),
+                format: "FLAC  96 kHz / 24 bit".into(),
+                duration_s: 256.0,
+                auto_play: true,
+                source_device_id: "wm-bg-pc".into(),
+                source_device_name: "PC".into(),
+                audio_file_name: "back_in_black_24.flac".into(),
+                audio_file_size: 4096,
+                lyric_file_name: None,
+                min_quality_score: flac24,
+            },
+            24,
+            true,
+            false,
+            TransferPurpose::CastPlay,
+            1,
+        );
+        let mut streamed_24bit = false;
+        for _ in 0..80 {
+            for ev in host_ph.drain_events() {
+                match ev {
+                    ConnectEvent::CastPlayReceived { .. } => {
+                        panic!("16-bit local Phone copy must NOT replace 24-bit PC master!");
+                    }
+                    ConnectEvent::CastStreamReceived { meta, .. } if meta.bits == 24 => {
+                        streamed_24bit = true;
+                    }
+                    _ => {}
+                }
+            }
+            if streamed_24bit {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(streamed_24bit, "24-bit PC master must stream over 16-bit Phone copy");
+
+        // 4) Headless StreamTrackToCaller works even while Phone is backgrounded!
+        host_pc.send_session_cmd(RemoteCmd::StreamTrackToCaller {
+            track_id: 1,
+            start_position_s: 4.5,
+            auto_play: true,
+        });
+        let mut got_phone_stream = false;
+        for _ in 0..80 {
+            for ev in host_pc.drain_events() {
+                if let ConnectEvent::CastStreamReceived { meta, .. } = ev {
+                    if meta.title == "Everyday, Kachusha" {
+                        got_phone_stream = true;
+                    }
+                }
+            }
+            if got_phone_stream {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            got_phone_stream,
+            "Headless StreamTrackToCaller must stream phone-only track even when phone is backgrounded"
+        );
+
+        drop(host_pc);
+        drop(host_ph);
+        let _ = fs::remove_dir_all(&root_pc);
+        let _ = fs::remove_dir_all(&root_ph);
     }
 }
