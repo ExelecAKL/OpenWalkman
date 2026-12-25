@@ -1,6 +1,6 @@
 // Unified Walkman Connect: Bit-perfect zero-storage local LAN streaming,
-// smart local matching, symmetric bidirectional mid-playback handoff,
-// shared live Play Queue & minimal containerless Walkman UI.
+// smart local matching, race-free continuous bidirectional handoff,
+// shared live Play Queue & minimal Walkman handover switcher.
 
 #[derive(Clone)]
 struct IncomingLiveStream {
@@ -22,6 +22,7 @@ struct IncomingLiveStream {
     cover_tex: Option<(TextureHandle, [Color32; 2])>,
     lyrics: Vec<Line>,
     ended: bool,
+    cancel: crate::connect::RemoteStreamCancel,
 }
 
 impl App {
@@ -35,7 +36,48 @@ impl App {
         base.join("Walkman Connect")
     }
 
-    /// Returns live interpolated playback state of the active remote Walkman when connected.
+    fn bump_swap_gen(&mut self) -> u64 {
+        self.shell.connect_swap_gen = self.shell.connect_swap_gen.wrapping_add(1).max(1);
+        self.shell.connect_swap_gen
+    }
+
+    /// Cancels any active zero-storage LAN stream socket in `< 1 ms` and stops the player cleanly.
+    fn cancel_incoming_stream(&mut self) {
+        if let Some(stream) = self.shell.connect_incoming_stream.take() {
+            stream.cancel.cancel();
+        }
+        self.stop_player();
+    }
+
+    /// Returns the active session's partner device (controlling, streaming, or linked across swaps).
+    fn active_handover_partner(&self) -> Option<(String, String, String, u16)> {
+        if let Some(ref out) = self.shell.connect_active_output {
+            return Some(out.clone());
+        }
+        if let Some(ref ls) = self.shell.connect_incoming_stream {
+            return Some((
+                ls.from_id.clone(),
+                ls.from_name.clone(),
+                ls.from_ip.clone(),
+                ls.from_port,
+            ));
+        }
+        if let Some(ref linked) = self.shell.connect_linked_peer {
+            if std::env::var_os("WM_PREVIEW").is_some()
+                || self
+                    .shell
+                    .connect
+                    .peers()
+                    .iter()
+                    .any(|p| p.device_id == linked.0)
+            {
+                return Some(linked.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns live interpolated playback state of the active remote Walkman when in Controller Mode.
     fn active_remote_state(&self) -> Option<(String, String, crate::connect::RemotePlaybackState, f64)> {
         let (peer_id, peer_name, _, _) = self.shell.connect_active_output.as_ref()?;
         let (st, at) = self
@@ -333,6 +375,7 @@ impl App {
         let Some(stream) = self.shell.connect_incoming_stream.clone() else {
             return;
         };
+        stream.cancel.cancel();
         self.shell.tail = None;
         self.stop_player();
         if self.opts.exclusive && !self.can_exclusive() {
@@ -343,12 +386,16 @@ impl App {
         let clamped = start_sec.clamp(0.0, stream.duration_s.max(0.0));
         self.position = clamped;
 
-        let opener = self.shell.connect.build_remote_stream_opener(
+        let (opener, new_cancel) = self.shell.connect.build_remote_stream_opener(
             stream.from_ip.clone(),
             stream.from_port,
             stream.stream_token,
             stream.file_size,
         );
+        if let Some(s) = self.shell.connect_incoming_stream.as_mut() {
+            s.cancel = new_cancel;
+            s.ended = false;
+        }
         let mut play_opts = self.opts.clone();
         play_opts.iem_limited = self.shell.ceiling < 120;
         play_opts.track_id = usize::MAX - 1;
@@ -364,9 +411,6 @@ impl App {
         );
         self.set_player(p);
         self.route.clear();
-        if let Some(s) = self.shell.connect_incoming_stream.as_mut() {
-            s.ended = false;
-        }
     }
 
     fn collect_song_with_lyrics(&self, song_id: usize) -> Vec<PathBuf> {
@@ -416,30 +460,96 @@ impl App {
 
     /// Cleanly detaches remote control without stopping or interrupting the other Walkman's playback.
     fn disconnect_remote(&mut self) {
-        self.shell.connect_active_output = None;
+        self.bump_swap_gen();
+        let peer = self
+            .shell
+            .connect_active_output
+            .take()
+            .or_else(|| self.shell.connect_linked_peer.take())
+            .map(|(id, name, ip, port)| crate::connect::DiscoveredPeer {
+                device_id: id,
+                name,
+                os: String::new(),
+                ip,
+                tcp_port: port,
+                playing: false,
+                title: String::new(),
+                artist: String::new(),
+                trusted: true,
+                last_seen: std::time::Instant::now(),
+                manual: true,
+            });
+        self.shell.connect_linked_peer = None;
+        self.shell.connect_swap_grace = None;
         self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
-        self.shell.connect.set_active_peer(None);
+        if let Some(p) = peer {
+            self.shell
+                .connect
+                .send_session_cmd_and_detach(Some(p), crate::connect::RemoteCmd::UnlinkSession);
+        } else {
+            self.shell.connect.set_active_peer(None);
+        }
     }
 
-    /// Connects or swaps playback mid-song cleanly:
-    /// - If playing an incoming live stream *from* `peer` -> returns playback right back to `peer`
-    ///   at the exact timestamp (`TakeBackStream`) and seamlessly mirrors `peer` live!
-    /// - If playing a local song -> swaps mid-playback to `peer` at exact timestamp (local match
-    ///   when both devices have it, or zero-storage bit-perfect LAN stream otherwise).
-    /// - If `peer` is already playing and this device is idle/paused -> mirrors `peer` live!
+    /// Connects or swaps playback mid-song deterministically (supports unlimited rapid swaps!):
+    /// 1) Playing an incoming live stream from `peer` -> returns playback right back to `peer`
+    ///    at exact timestamp (`TakeBackStream`) with seeded live state and zero stall.
+    /// 2) Actively playing a local song -> ALWAYS hands off mid-playback to `peer` at exact timestamp.
+    /// 3) Not playing locally while `peer.playing` -> enters Controller Mode mirroring `peer` live.
+    /// 4) Paused local session -> hands off to `peer` preserving paused/loaded state.
+    /// 5) Both idle -> connects & mirrors `peer` live.
     fn connect_or_handoff_to_peer(&mut self, peer: crate::connect::DiscoveredPeer) {
         if let Some(stream) = self.shell.connect_incoming_stream.clone() {
             if stream.from_id == peer.device_id {
+                self.bump_swap_gen();
                 let pos = self.position;
                 let was_playing = self.is_playing();
-                self.stop_player();
-                self.shell.connect_incoming_stream = None;
-                self.shell.connect_active_output = Some((
+                self.cancel_incoming_stream();
+                let seeded = crate::connect::RemotePlaybackState {
+                    has_session: true,
+                    playing: was_playing,
+                    title: stream.title.clone(),
+                    artist: stream.artist.clone(),
+                    album: stream.album.clone(),
+                    format: stream.format.clone(),
+                    position_s: pos,
+                    duration_s: stream.duration_s,
+                    volume: self
+                        .shell
+                        .connect_peer_states
+                        .get(&peer.device_id)
+                        .map(|(s, _)| s.volume)
+                        .unwrap_or(120),
+                    ceiling: 120,
+                    shuffled: self.q["shuffled"] == true,
+                    repeat: self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8,
+                    cover_hash: String::new(),
+                    track_file_name: stream.file_name.clone(),
+                    track_file_size: stream.file_size,
+                    cast_from_device_id: None,
+                    cast_from_name: None,
+                    cast_is_cached_only: false,
+                    song_count: self.lib.songs.len(),
+                    queue_rev: 0,
+                    live_stream_ended: false,
+                };
+                self.shell
+                    .connect_peer_states
+                    .insert(peer.device_id.clone(), (seeded, std::time::Instant::now()));
+                self.shell.connect_swap_grace = Some((
+                    peer.device_id.clone(),
+                    std::time::Instant::now() + std::time::Duration::from_millis(850),
+                    stream.title.clone(),
+                    was_playing,
+                ));
+                let tup = (
                     peer.device_id.clone(),
                     peer.name.clone(),
                     peer.ip.clone(),
                     peer.tcp_port,
-                ));
+                );
+                self.shell.connect_active_output = Some(tup.clone());
+                self.shell.connect_linked_peer = Some(tup);
                 self.shell.connect_selected_peer = Some(peer.device_id.clone());
                 self.shell.connect.set_active_peer(Some(peer));
                 self.shell
@@ -447,46 +557,61 @@ impl App {
                     .send_session_cmd(crate::connect::RemoteCmd::TakeBackStream {
                         position_s: pos,
                         auto_play: was_playing,
+                        file_name: stream.file_name,
+                        title: stream.title,
+                        artist: stream.artist,
                     });
                 return;
             }
         }
 
-        if self.is_playing() && !self.lib.songs.is_empty() && self.shell.connect_incoming_stream.is_none() {
+        if self.is_playing()
+            && !self.lib.songs.is_empty()
+            && self.shell.connect_incoming_stream.is_none()
+        {
             let pos = self.position;
             self.cast_song_to_peer(
                 peer,
                 self.id,
                 pos,
+                true,
                 crate::connect::TransferPurpose::CastPlay,
             );
         } else if peer.playing {
-            // Peer is already playing -> adapt our Now Playing immediately without interrupting it!
-            self.stop_player();
-            self.shell.connect_incoming_stream = None;
-            self.shell.connect_active_output = Some((
+            self.bump_swap_gen();
+            self.cancel_incoming_stream();
+            let tup = (
                 peer.device_id.clone(),
                 peer.name.clone(),
                 peer.ip.clone(),
                 peer.tcp_port,
-            ));
+            );
+            self.shell.connect_active_output = Some(tup.clone());
+            self.shell.connect_linked_peer = Some(tup);
             self.shell.connect_selected_peer = Some(peer.device_id.clone());
             self.shell.connect.set_active_peer(Some(peer));
-        } else if !self.idle_session() && !self.lib.songs.is_empty() && self.shell.connect_incoming_stream.is_none() {
+        } else if !self.idle_session()
+            && !self.lib.songs.is_empty()
+            && self.shell.connect_incoming_stream.is_none()
+        {
             let pos = self.position;
             self.cast_song_to_peer(
                 peer,
                 self.id,
                 pos,
+                false,
                 crate::connect::TransferPurpose::CastPlay,
             );
         } else {
-            self.shell.connect_active_output = Some((
+            self.bump_swap_gen();
+            let tup = (
                 peer.device_id.clone(),
                 peer.name.clone(),
                 peer.ip.clone(),
                 peer.tcp_port,
-            ));
+            );
+            self.shell.connect_active_output = Some(tup.clone());
+            self.shell.connect_linked_peer = Some(tup);
             self.shell.connect_selected_peer = Some(peer.device_id.clone());
             self.shell.connect.set_active_peer(Some(peer));
         }
@@ -497,6 +622,7 @@ impl App {
         peer: crate::connect::DiscoveredPeer,
         song_id: usize,
         start_pos_s: f64,
+        auto_play: bool,
         purpose: crate::connect::TransferPurpose,
     ) {
         let Some(song) = self.lib.songs.get(song_id) else {
@@ -534,24 +660,39 @@ impl App {
             album: song.text("album").to_owned(),
             format: song.label().to_owned(),
             duration_s: song.duration(),
-            auto_play: true,
+            auto_play,
             source_device_id: self.shell.connect.device_id().to_owned(),
             source_device_name: self.shell.connect.device_name(),
             audio_file_name: audio_file_name.clone(),
             audio_file_size,
             lyric_file_name,
         };
+        let swap_gen = self.bump_swap_gen();
         if purpose == crate::connect::TransferPurpose::CastPlay {
-            // Pause local output immediately and seed optimistic state so Now Playing never stalls at 00:00!
-            self.stop_player();
-            self.shell.connect_incoming_stream = None;
+            // Immediately transition into Controller Mode with seeded state & stale-poll guard
+            // so rapid back-and-forth swaps never see a limbo state or 00:00 flicker!
+            self.cancel_incoming_stream();
             self.sync_bg_deck();
             self.sync_os_media(true);
+            let tup = (
+                peer.device_id.clone(),
+                peer.name.clone(),
+                peer.ip.clone(),
+                peer.tcp_port,
+            );
+            self.shell.connect_active_output = Some(tup.clone());
+            self.shell.connect_linked_peer = Some(tup);
             self.shell.connect_selected_peer = Some(peer.device_id.clone());
             self.shell.connect_stream_end_handled = 0;
+            self.shell.connect_swap_grace = Some((
+                peer.device_id.clone(),
+                std::time::Instant::now() + std::time::Duration::from_millis(850),
+                meta.title.clone(),
+                auto_play,
+            ));
             let seeded = crate::connect::RemotePlaybackState {
                 has_session: true,
-                playing: true,
+                playing: auto_play,
                 title: meta.title.clone(),
                 artist: meta.artist.clone(),
                 album: meta.album.clone(),
@@ -591,15 +732,18 @@ impl App {
             hires,
             is_dsd,
             purpose,
+            swap_gen,
         );
     }
 
-    /// Takes playback back onto THIS device mid-song AND flips the other device into live sync
-    /// (`HandoffToCaller`) so BOTH gadgets stay 100% synced no matter how many times you swap!
+    /// Takes playback back onto THIS device mid-song using guaranteed ordered `SendCmdAndDetach`,
+    /// flipping the partner cleanly into Controller Mode with an atomic live state snapshot!
     fn return_cast_to_this_device(&mut self) {
         let Some((peer_id, peer_name, ip, port)) = self.shell.connect_active_output.take() else {
             return;
         };
+        self.bump_swap_gen();
+        self.shell.connect_swap_grace = None;
         let (resume_pos, was_playing, matched_id, remote_has_track) = self
             .shell
             .connect_peer_states
@@ -627,10 +771,10 @@ impl App {
             .into_iter()
             .find(|p| p.device_id == peer_id)
             .unwrap_or_else(|| crate::connect::DiscoveredPeer {
-                device_id: peer_id,
-                name: peer_name,
+                device_id: peer_id.clone(),
+                name: peer_name.clone(),
                 os: String::new(),
-                ip,
+                ip: ip.clone(),
                 tcp_port: port,
                 playing: false,
                 title: String::new(),
@@ -640,21 +784,24 @@ impl App {
                 manual: true,
             });
 
+        // Keep `connect_linked_peer` set so the Now Playing handover switcher stays available for
+        // instant continuous swapping back to the partner!
+        self.shell.connect_linked_peer = Some((peer_id, peer_name, ip, port));
         self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
 
-        // If the remote device is playing a song that THIS device does NOT own locally,
-        // pull a zero-storage bit-perfect live LAN stream at its exact timestamp!
-        // (The remote device automatically enters `Controlling ThisDevice` on CastOutputActive!)
+        // Case A: Remote is playing a song THIS device doesn't own locally -> pull a zero-storage
+        // bit-perfect LAN stream at exact timestamp via guaranteed `send_session_cmd_and_detach`!
         if matched_id.is_none() && remote_has_track {
-            self.shell
-                .connect
-                .send_session_cmd(crate::connect::RemoteCmd::PushCurrentToCaller);
-            self.shell.connect.set_active_peer(None);
+            self.shell.connect.send_session_cmd_and_detach(
+                Some(peer),
+                crate::connect::RemoteCmd::PushCurrentToCaller,
+            );
             return;
         }
 
-        // Otherwise resume our own local copy immediately AND tell the remote device to
-        // switch seamlessly into live sync (`HandoffToCaller`) so BOTH devices stay synced!
+        // Case B: THIS device owns the track -> start locally immediately AND send ONE atomic
+        // `HandoffToCaller { state }` via `send_session_cmd_and_detach` so the partner immediately
+        // enters Controller Mode with exact song/position/playing state (0 ms stale window!).
         if let Some(sid) = matched_id {
             if sid != self.id && sid < self.lib.songs.len() {
                 self.id = sid;
@@ -667,19 +814,23 @@ impl App {
                 self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
             }
         }
-        self.shell.connect_incoming_stream = None;
+        if let Some(old_stream) = self.shell.connect_incoming_stream.take() {
+            old_stream.cancel.cancel();
+        }
         if !self.lib.songs.is_empty() {
             self.has_session = true;
             self.position = resume_pos.clamp(0.0, self.song().duration().max(0.0));
             if was_playing {
                 self.start();
             } else {
+                self.stop_player();
                 self.sync_bg_deck();
                 self.sync_os_media(true);
             }
         }
-        // Push our fresh local playback state BEFORE sending HandoffToCaller so the peer immediately sees it!
-        let st = self.build_local_connect_state();
+        let mut live_state = self.build_local_connect_state();
+        live_state.playing = was_playing && !self.lib.songs.is_empty();
+        live_state.position_s = self.position;
         let cover = if self.idle_session() || self.lib.songs.is_empty() {
             PathBuf::new()
         } else {
@@ -687,16 +838,13 @@ impl App {
         };
         self.shell
             .connect
-            .update_local_state(st, cover, self.connect_save_dir());
+            .update_local_state(live_state.clone(), cover, self.connect_save_dir());
         self.sync_connect_queue_snapshot();
 
-        self.shell
-            .connect
-            .send_session_cmd(crate::connect::RemoteCmd::HandoffToCaller);
-        self.shell
-            .connect
-            .send_remote_cmd(peer, crate::connect::RemoteCmd::HandoffToCaller);
-        self.shell.connect.set_active_peer(None);
+        self.shell.connect.send_session_cmd_and_detach(
+            Some(peer),
+            crate::connect::RemoteCmd::HandoffToCaller { state: live_state },
+        );
     }
 
     fn pump_connect(&mut self, ctx: &Context) {
@@ -769,6 +917,7 @@ impl App {
                             peer,
                             next_id,
                             0.0,
+                            true,
                             crate::connect::TransferPurpose::CastPlay,
                         );
                     }
@@ -813,6 +962,23 @@ impl App {
                     state,
                     received_at,
                 } => {
+                    // Stale-poll guard: right after initiating a swap, ignore pre-swap GetState
+                    // replies that haven't reflected the new track/play state yet!
+                    if let Some((ref g_peer, until, ref exp_title, exp_playing)) =
+                        self.shell.connect_swap_grace.clone()
+                    {
+                        if g_peer == &peer_id && std::time::Instant::now() < until {
+                            let title_matches = exp_title.is_empty()
+                                || crate::connect::normalize_track_key(&state.title)
+                                    == crate::connect::normalize_track_key(exp_title);
+                            if !title_matches || (exp_playing && !state.playing) {
+                                continue;
+                            }
+                            self.shell.connect_swap_grace = None;
+                        } else if std::time::Instant::now() >= until {
+                            self.shell.connect_swap_grace = None;
+                        }
+                    }
                     if self
                         .shell
                         .connect_active_output
@@ -871,6 +1037,7 @@ impl App {
                         .is_some_and(|(id, _, _, _)| id == &peer_id)
                     {
                         self.shell.connect_active_output = None;
+                        self.shell.connect_linked_peer = None;
                     }
                     self.notice(format!("{peer_name} declined connection"));
                 }
@@ -956,27 +1123,49 @@ impl App {
                             }
                         }
                         RemoteCmd::StopCast => {
-                            if self.is_playing() {
-                                self.stop_player();
-                                self.sync_bg_deck();
-                                self.sync_os_media(true);
-                            }
-                            self.shell.connect_incoming_stream = None;
+                            self.cancel_incoming_stream();
+                            self.sync_bg_deck();
+                            self.sync_os_media(true);
                         }
-                        RemoteCmd::HandoffToCaller => {
-                            // Symmetric session sync: stop local playback AND immediately switch
-                            // into live control of the caller so BOTH devices remain 100% synced!
-                            self.stop_player();
-                            self.shell.connect_incoming_stream = None;
+                        RemoteCmd::UnlinkSession => {
+                            if self
+                                .shell
+                                .connect_linked_peer
+                                .as_ref()
+                                .is_some_and(|(id, _, _, _)| id == &from_id)
+                            {
+                                self.shell.connect_linked_peer = None;
+                            }
+                        }
+                        RemoteCmd::HandoffToCaller { state } => {
+                            // Symmetric session sync: cancel/stop local playback AND immediately
+                            // enter Controller Mode with the atomic live state snapshot!
+                            self.bump_swap_gen();
+                            self.cancel_incoming_stream();
                             self.sync_bg_deck();
                             self.sync_os_media(true);
                             let caller = resolve_caller(&self.shell.connect);
-                            self.shell.connect_active_output = Some((
+                            if state.has_session && !state.title.is_empty() {
+                                self.shell.connect_swap_grace = Some((
+                                    caller.device_id.clone(),
+                                    std::time::Instant::now() + std::time::Duration::from_millis(850),
+                                    state.title.clone(),
+                                    state.playing,
+                                ));
+                                self.position = state.position_s;
+                                self.shell.connect_peer_states.insert(
+                                    caller.device_id.clone(),
+                                    (state, std::time::Instant::now()),
+                                );
+                            }
+                            let tup = (
                                 caller.device_id.clone(),
                                 caller.name.clone(),
                                 caller.ip.clone(),
                                 caller.tcp_port,
-                            ));
+                            );
+                            self.shell.connect_active_output = Some(tup.clone());
+                            self.shell.connect_linked_peer = Some(tup);
                             self.shell.connect_selected_peer = Some(caller.device_id.clone());
                             self.shell.connect.set_active_peer(Some(caller));
                             ctx.request_repaint();
@@ -984,19 +1173,60 @@ impl App {
                         RemoteCmd::TakeBackStream {
                             position_s,
                             auto_play,
+                            file_name,
+                            title,
+                            artist,
                         } => {
                             // Peer returned our live-streamed song right back to us mid-playback!
+                            self.bump_swap_gen();
                             self.shell.connect_active_output = None;
+                            self.shell.connect_swap_grace = None;
                             self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
                             self.shell.connect.set_active_peer(None);
-                            self.shell.connect_incoming_stream = None;
+                            if let Some(old_stream) = self.shell.connect_incoming_stream.take() {
+                                old_stream.cancel.cancel();
+                            }
+                            let caller = resolve_caller(&self.shell.connect);
+                            self.shell.connect_linked_peer = Some((
+                                caller.device_id,
+                                caller.name,
+                                caller.ip,
+                                caller.tcp_port,
+                            ));
                             if !self.lib.songs.is_empty() {
+                                // Resolve exact track if self.id drifted while peer was streaming!
+                                let probe = crate::connect::RemotePlaybackState {
+                                    title,
+                                    artist,
+                                    track_file_name: file_name,
+                                    ..Default::default()
+                                };
+                                let cur_matches = self.lib.songs.get(self.id).is_some_and(|s| {
+                                    !probe.title.is_empty()
+                                        && crate::connect::normalize_track_key(s.text("title"))
+                                            == crate::connect::normalize_track_key(&probe.title)
+                                });
+                                if !cur_matches {
+                                    if let Some(matched) = self.match_remote_local_song(&probe) {
+                                        self.id = matched;
+                                        self.prev = matched;
+                                        self.lines = self.song().lyrics();
+                                        let all: Vec<usize> = (0..self.lib.songs.len()).collect();
+                                        self.q = self.queue.update(&json!({
+                                            "op": "load",
+                                            "id": matched,
+                                            "items": all,
+                                        }));
+                                        self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                                    }
+                                }
                                 self.has_session = true;
                                 self.position =
                                     position_s.clamp(0.0, self.song().duration().max(0.0));
                                 if auto_play {
                                     self.start();
                                 } else {
+                                    self.stop_player();
                                     self.sync_bg_deck();
                                     self.sync_os_media(true);
                                 }
@@ -1004,7 +1234,6 @@ impl App {
                             ctx.request_repaint();
                         }
                         RemoteCmd::StreamStep { next } => {
-                            // Receiver pressed Next/Prev while playing our live stream -> advance & cast next!
                             if !self.lib.songs.is_empty() {
                                 let op = if next { "next" } else { "prev" };
                                 self.command(json!({"op": op, "seconds": 0.0}), false);
@@ -1013,6 +1242,7 @@ impl App {
                                     caller,
                                     self.id,
                                     0.0,
+                                    true,
                                     TransferPurpose::CastPlay,
                                 );
                             }
@@ -1022,10 +1252,12 @@ impl App {
                             if !self.lib.songs.is_empty() && !self.idle_session() {
                                 let caller = resolve_caller(&self.shell.connect);
                                 let pos = self.position;
+                                let playing_now = self.is_playing();
                                 self.cast_song_to_peer(
                                     caller,
                                     self.id,
                                     pos,
+                                    playing_now,
                                     TransferPurpose::CastPlay,
                                 );
                             }
@@ -1051,7 +1283,6 @@ impl App {
                     from_name,
                     saved_paths,
                 } => {
-                    // Register whichever writable folder was used (primary Music OR Android fallback)
                     for p in &saved_paths {
                         if let Some(dir) = p.parent() {
                             let covered = self.shell.folders.iter().any(|f| dir.starts_with(f));
@@ -1098,13 +1329,17 @@ impl App {
                     ));
                 }
                 ConnectEvent::CastPlayReceived {
+                    from_id,
+                    from_name,
+                    from_ip,
+                    from_port,
                     audio_path,
                     lyric_path,
                     meta,
-                    from_name,
                     ..
                 } => {
                     // Local library match (< 15 ms, 0 bytes transferred, 0 storage added!)
+                    self.bump_swap_gen();
                     let song_idx = self
                         .lib
                         .songs
@@ -1117,10 +1352,15 @@ impl App {
                                 s.words = Some(lp.clone());
                             }
                         }
-                        self.shell.connect_incoming_stream = None;
+                        if let Some(old_stream) = self.shell.connect_incoming_stream.take() {
+                            old_stream.cancel.cancel();
+                        }
                         if self.shell.connect_active_output.take().is_some() {
                             self.shell.connect.set_active_peer(None);
                         }
+                        self.shell.connect_swap_grace = None;
+                        self.shell.connect_linked_peer =
+                            Some((from_id, from_name, from_ip, from_port));
                         self.has_session = true;
                         self.id = sid;
                         self.prev = sid;
@@ -1138,6 +1378,10 @@ impl App {
                         self.change = self.time;
                         if meta.auto_play {
                             self.start();
+                        } else {
+                            self.stop_player();
+                            self.sync_bg_deck();
+                            self.sync_os_media(true);
                         }
                         let st = self.build_local_connect_state();
                         let cover = self.song().cover.clone();
@@ -1159,6 +1403,7 @@ impl App {
                     lyrics_text,
                 } => {
                     // Bit-perfect zero-storage LAN stream (100% RAM, NEVER written to disk or library!)
+                    self.bump_swap_gen();
                     let cover_tex = cover_bytes.and_then(|bytes| {
                         let raw = image::load_from_memory(&bytes).ok()?;
                         let im = crate::library::crop_square_cover(raw);
@@ -1192,9 +1437,19 @@ impl App {
                         .map(|raw| crate::lyrics::parse(&raw, meta.duration_s))
                         .unwrap_or_default();
 
+                    if let Some(old_stream) = self.shell.connect_incoming_stream.take() {
+                        old_stream.cancel.cancel();
+                    }
                     if self.shell.connect_active_output.take().is_some() {
                         self.shell.connect.set_active_peer(None);
                     }
+                    self.shell.connect_swap_grace = None;
+                    self.shell.connect_linked_peer = Some((
+                        from_id.clone(),
+                        from_name.clone(),
+                        from_ip.clone(),
+                        from_port,
+                    ));
                     self.shell.connect_incoming_stream = Some(IncomingLiveStream {
                         from_id,
                         from_name,
@@ -1214,6 +1469,7 @@ impl App {
                         cover_tex,
                         lyrics,
                         ended: false,
+                        cancel: crate::connect::RemoteStreamCancel::default(),
                     });
                     self.change = self.time;
                     if meta.auto_play {
@@ -1235,13 +1491,20 @@ impl App {
                     peer_name,
                     peer_ip,
                     peer_port,
+                    swap_gen,
                 } => {
-                    self.shell.connect_active_output = Some((
+                    // Ignore stale async results from superseded swaps!
+                    if swap_gen != 0 && swap_gen != self.shell.connect_swap_gen {
+                        continue;
+                    }
+                    let tup = (
                         peer_id.clone(),
                         peer_name.clone(),
                         peer_ip.clone(),
                         peer_port,
-                    ));
+                    );
+                    self.shell.connect_active_output = Some(tup.clone());
+                    self.shell.connect_linked_peer = Some(tup);
                     self.shell.connect_selected_peer = Some(peer_id.clone());
                     let peer = self
                         .shell
@@ -1272,8 +1535,18 @@ impl App {
                     count,
                     ok,
                     message,
+                    swap_gen,
                 } => {
                     if !ok {
+                        if outgoing
+                            && purpose == TransferPurpose::CastPlay
+                            && swap_gen != 0
+                            && swap_gen == self.shell.connect_swap_gen
+                        {
+                            self.shell.connect_active_output = None;
+                            self.shell.connect_swap_grace = None;
+                            self.shell.connect.set_active_peer(None);
+                        }
                         self.notice(message);
                     } else if outgoing && purpose == TransferPurpose::LibrarySave {
                         self.shell.connect_send_picker = None;
@@ -1361,86 +1634,201 @@ impl App {
         }
     }
 
-    /// Clear, single-line Walkman status strip distinguishing remote control vs local streaming.
+    /// Compact 0.72x scaled icons for the borderless Now Playing handover switcher.
+    fn draw_mini_device_icon(&self, c: &Canvas, x: f32, y: f32, col: Color32) {
+        let sw = 1.25 * c.s;
+        if cfg!(target_os = "android") || cfg!(target_os = "ios") {
+            c.p.rect_stroke(
+                c.rect(x - 4.2, y - 6.6, 8.4, 13.2),
+                1.8 * c.s,
+                Stroke::new(sw, col),
+                StrokeKind::Inside,
+            );
+            c.circle(x, y + 4.1, 0.85, col);
+        } else {
+            c.p.rect_stroke(
+                c.rect(x - 6.6, y - 4.9, 13.2, 8.8),
+                1.5 * c.s,
+                Stroke::new(sw, col),
+                StrokeKind::Inside,
+            );
+            c.p.line_segment(
+                [c.at(x - 3.3, y + 5.6), c.at(x + 3.3, y + 5.6)],
+                Stroke::new(sw, col),
+            );
+            c.p.line_segment(
+                [c.at(x, y + 3.9), c.at(x, y + 5.6)],
+                Stroke::new(sw, col),
+            );
+        }
+    }
+
+    fn draw_mini_wave_icon(&self, c: &Canvas, x: f32, y: f32, col: Color32) {
+        let sw = 1.25 * c.s;
+        c.circle(x, y + 2.8, 1.5, col);
+        for (rad, a_start, a_end) in [
+            (4.5f32, -138.0f32, -42.0f32),
+            (7.4f32, -142.0f32, -38.0f32),
+        ] {
+            let steps = 10;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let deg = a_start + (a_end - a_start) * (i as f32 / steps as f32);
+                let v = Vec2::angled(deg.to_radians()) * (rad * c.s);
+                pts.push(c.at(x, y + 2.8) + v);
+            }
+            c.p.add(Shape::line(pts, Stroke::new(sw, col)));
+        }
+    }
+
+    /// Sleek borderless Walkman output switcher right on Now Playing (`This device  ·  Partner`)
+    /// with a smoothly gliding luminous gold underline for 1-tap continuous mid-playback swaps!
     fn render_cast_banner(&mut self, c: &Canvas, y: f32) -> bool {
-        if let Some((_, ref peer_name, _, _)) = self.shell.connect_active_output.clone() {
-            let bf = c.feel(Id::new("cast-out-banner"), 20., y, 224., 26., GOLD);
-            c.circle(32., y + 13., 3.2, GOLD);
-            c.weight("SST Medium").glow_label(
-                42.,
-                y + 13.,
-                198.,
-                12.0,
-                GOLD,
-                GOLD,
-                bf.glow.max(0.2),
-                &format!("Controlling {peer_name}"),
-                false,
-            );
-            let sf = c.feel(Id::new("cast-switch-back"), 248., y, 92., 26., GOLD);
-            c.weight("SST Bold").glow_label(
-                248.,
-                y + 13.,
-                92.,
-                11.8,
-                mix(rgba(215), GOLD, sf.glow),
-                GOLD,
-                sf.glow,
-                "Play here",
-                true,
-            );
-            if sf.clicked {
+        let Some((peer_id, peer_name, peer_ip, peer_port)) = self.active_handover_partner() else {
+            return false;
+        };
+        let remote_active = self.shell.connect_active_output.is_some();
+        let my_name = self.shell.connect.device_name();
+
+        let row_h = 30.;
+        let cy = y + 12.;
+        let left_x = 18.;
+        let seg_w = 152.;
+        let right_x = 190.;
+
+        let lf = c.feel(
+            Id::new(("handover-local", c.start.x as i32)),
+            left_x,
+            y,
+            seg_w,
+            row_h,
+            GOLD,
+        );
+        let rf = c.feel(
+            Id::new(("handover-remote", c.start.x as i32)),
+            right_x,
+            y,
+            seg_w,
+            row_h,
+            GOLD,
+        );
+
+        let slide_t = c.p.ctx().animate_value_with_time(
+            Id::new(("handover-slide", c.start.x as i32)),
+            if remote_active { 1.0 } else { 0.0 },
+            0.24,
+        );
+
+        let local_col = if !remote_active {
+            mix(GOLD, WHITE, lf.glow * 0.28)
+        } else {
+            mix(rgba(148), GOLD, lf.glow * 0.85)
+        };
+        let remote_col = if remote_active {
+            mix(GOLD, WHITE, rf.glow * 0.28)
+        } else {
+            mix(rgba(148), GOLD, rf.glow * 0.85)
+        };
+
+        // Measure both labels cleanly so each segment centers tightly around the midline
+        let font = FontId::new(12.2 * c.s, FontFamily::Name("SST Medium".into()));
+        let max_lbl_w = 114.;
+        let lw = (c
+            .p
+            .layout_no_wrap(my_name.clone(), font.clone(), WHITE)
+            .size()
+            .x
+            / c.s)
+            .min(max_lbl_w);
+        let rw = (c
+            .p
+            .layout_no_wrap(peer_name.clone(), font, WHITE)
+            .size()
+            .x
+            / c.s)
+            .min(max_lbl_w);
+
+        let left_group_w = 18. + lw;
+        let left_start = (168. - left_group_w).max(left_x + 4.);
+        let right_start = right_x + 2.;
+
+        // Left segment: This device
+        self.draw_mini_device_icon(c, left_start + 7., cy, local_col);
+        c.weight("SST Medium").glow_label(
+            left_start + 18.,
+            cy,
+            max_lbl_w,
+            12.2,
+            local_col,
+            GOLD,
+            lf.glow.max(if !remote_active { 0.22 } else { 0. }),
+            &my_name,
+            false,
+        );
+
+        // Whisper-clean center separator dot
+        c.circle(180., cy, 1.5, rgba(96));
+
+        // Right segment: Partner Walkman
+        self.draw_mini_wave_icon(c, right_start + 7., cy, remote_col);
+        c.weight("SST Medium").glow_label(
+            right_start + 18.,
+            cy,
+            max_lbl_w,
+            12.2,
+            remote_col,
+            GOLD,
+            rf.glow.max(if remote_active { 0.22 } else { 0. }),
+            &peer_name,
+            false,
+        );
+
+        // Fluidly gliding luminous gold underline beneath the active output device
+        let left_bar_cx = left_start + left_group_w * 0.5;
+        let right_bar_cx = right_start + (18. + rw) * 0.5;
+        let st_eased = ease(slide_t);
+        let bar_cx = left_bar_cx + (right_bar_cx - left_bar_cx) * st_eased;
+        let left_bar_w = (left_group_w * 0.52).clamp(24., 62.);
+        let right_bar_w = ((18. + rw) * 0.52).clamp(24., 62.);
+        let bar_w = left_bar_w + (right_bar_w - left_bar_w) * st_eased;
+        let bar_y = cy + 12.5;
+        c.ambient_glow(c.at(bar_cx, bar_y), 18. * c.s, GOLD, 0.24);
+        c.fill(bar_cx - bar_w * 0.5, bar_y, bar_w, 1.8, 0.9, GOLD);
+
+        // 1-tap continuous handover right from Now Playing!
+        if lf.clicked {
+            if remote_active {
                 self.return_cast_to_this_device();
-            } else if bf.clicked {
+            } else {
                 self.goto(Connect);
             }
-            return true;
-        }
-        if let Some(stream) = self.shell.connect_incoming_stream.clone() {
-            let bf = c.feel(Id::new("cast-in-banner"), 20., y, 210., 26., GOLD);
-            c.circle(32., y + 13., 3.0, GOLD);
-            c.weight("SST Medium").label(
-                42.,
-                y + 13.,
-                188.,
-                11.8,
-                rgba(195),
-                &format!("Streaming from {}", stream.from_name),
-                false,
-            );
-            let sf = c.feel(Id::new("cast-return-src"), 234., y, 106., 26., GOLD);
-            c.weight("SST Bold").glow_label(
-                234.,
-                y + 13.,
-                106.,
-                11.8,
-                mix(rgba(215), GOLD, sf.glow),
-                GOLD,
-                sf.glow,
-                &format!("Play on {}", stream.from_name),
-                true,
-            );
-            if sf.clicked {
-                let peer = crate::connect::DiscoveredPeer {
-                    device_id: stream.from_id,
-                    name: stream.from_name,
-                    os: String::new(),
-                    ip: stream.from_ip,
-                    tcp_port: stream.from_port,
-                    playing: false,
-                    title: String::new(),
-                    artist: String::new(),
-                    trusted: true,
-                    last_seen: std::time::Instant::now(),
-                    manual: true,
-                };
+        } else if rf.clicked {
+            if !remote_active {
+                let peer = self
+                    .shell
+                    .connect
+                    .peers()
+                    .into_iter()
+                    .find(|p| p.device_id == peer_id)
+                    .unwrap_or_else(|| crate::connect::DiscoveredPeer {
+                        device_id: peer_id,
+                        name: peer_name,
+                        os: String::new(),
+                        ip: peer_ip,
+                        tcp_port: peer_port,
+                        playing: false,
+                        title: String::new(),
+                        artist: String::new(),
+                        trusted: true,
+                        last_seen: std::time::Instant::now(),
+                        manual: true,
+                    });
                 self.connect_or_handoff_to_peer(peer);
-            } else if bf.clicked {
+            } else {
                 self.goto(Connect);
             }
-            return true;
         }
-        false
+        true
     }
 
     /// Renders the active remote device's live shared Play Queue seamlessly inside `Page::Queue`
@@ -1554,7 +1942,24 @@ impl App {
 
         let mut y = 8.;
         let enabled = self.shell.connect_enabled;
-        let peers = self.shell.connect.peers();
+        let mut peers = self.shell.connect.peers();
+        if peers.is_empty() && std::env::var_os("WM_PREVIEW").is_some() {
+            if let Some((ref id, ref name, ref ip, port)) = self.shell.connect_linked_peer {
+                peers.push(crate::connect::DiscoveredPeer {
+                    device_id: id.clone(),
+                    name: name.clone(),
+                    os: "android".into(),
+                    ip: ip.clone(),
+                    tcp_port: port,
+                    playing: true,
+                    title: String::new(),
+                    artist: String::new(),
+                    trusted: true,
+                    last_seen: std::time::Instant::now(),
+                    manual: false,
+                });
+            }
+        }
         let progress = self.shell.connect.progress();
 
         // Slim borderless transfer progress strip (only while sending/receiving a song from ⋮)
@@ -1700,7 +2105,12 @@ impl App {
                     .connect_active_output
                     .as_ref()
                     .is_some_and(|(id, _, _, _)| id == &peer.device_id);
-                let show_disconnect = is_active && !picking_send;
+                let is_linked = self
+                    .shell
+                    .connect_linked_peer
+                    .as_ref()
+                    .is_some_and(|(id, _, _, _)| id == &peer.device_id);
+                let show_disconnect = (is_active || is_linked) && !picking_send;
                 let row_w = if show_disconnect { 244. } else { 336. };
                 let row_f = b.feel(Id::new(("conn-peer-row", idx)), 12., y, row_w, row_h, GOLD);
                 b.surface_glow(12., y + row_h * 0.5, 336., row_h - 2., row_f, is_active, GOLD);
@@ -1731,8 +2141,10 @@ impl App {
 
                 let mut disconnected = false;
                 if show_disconnect {
-                    b.ambient_glow(b.at(254., y + row_h * 0.5), 14. * b.s, GOLD, 0.25);
-                    b.circle(254., y + row_h * 0.5, 3.6, GOLD);
+                    if is_active {
+                        b.ambient_glow(b.at(254., y + row_h * 0.5), 14. * b.s, GOLD, 0.25);
+                        b.circle(254., y + row_h * 0.5, 3.6, GOLD);
+                    }
                     let dc_f = b.feel(
                         Id::new(("conn-peer-dc", idx)),
                         266.,

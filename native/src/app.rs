@@ -612,13 +612,85 @@ impl App {
                     app.route = "Shared PCM · 48000 Hz · DSD64 Remastering · Kaiser FIR".into();
                     app.codec = "LDAC".into();
                 }
+                "wide-connect-remote" | "connect-remote" => {
+                    let partner_id = "wm-preview-partner".to_owned();
+                    let partner_name = if target == "wide-connect-remote" {
+                        "itel S666LN".to_owned()
+                    } else {
+                        "ACCHANJURINA (PC)".to_owned()
+                    };
+                    let (title, artist, album, format, dur) = if !app.lib.songs.is_empty() {
+                        let s = &app.lib.songs[app.id];
+                        (
+                            s.text("title").to_owned(),
+                            s.text("artist").to_owned(),
+                            s.text("album").to_owned(),
+                            s.label().to_owned(),
+                            s.duration().max(210.0),
+                        )
+                    } else {
+                        (
+                            "Back In Black".into(),
+                            "AC/DC".into(),
+                            "Back In Black".into(),
+                            "FLAC 96 kHz / 24 bit".into(),
+                            256.0,
+                        )
+                    };
+                    let peer_tuple = (
+                        partner_id.clone(),
+                        partner_name.clone(),
+                        "192.168.18.4".to_owned(),
+                        41721u16,
+                    );
+                    app.shell.connect_active_output = Some(peer_tuple.clone());
+                    app.shell.connect_linked_peer = Some(peer_tuple);
+                    app.shell.connect_peer_states.insert(
+                        partner_id,
+                        (
+                            crate::connect::RemotePlaybackState {
+                                has_session: true,
+                                playing: true,
+                                title,
+                                artist,
+                                album,
+                                format,
+                                position_s: 84.0,
+                                duration_s: dur,
+                                volume: 96,
+                                ceiling: 120,
+                                shuffled: false,
+                                repeat: 1,
+                                ..Default::default()
+                            },
+                            std::time::Instant::now(),
+                        ),
+                    );
+                    app.has_session = true;
+                }
+                #[cfg(windows)]
+                "wide-gamepad" => {
+                    app.shell.gamepad_mode = true;
+                    app.shell.gamepad_snap = crate::win_gamepad::GamepadSnapshot {
+                        connected: true,
+                        model: Some(crate::win_gamepad::ControllerModel::DualSense),
+                        transport: Some(crate::win_gamepad::TransportKind::Bluetooth),
+                        battery_pct: Some(84),
+                        charging: false,
+                        ..Default::default()
+                    };
+                    app.has_session = true;
+                    app.position = 68.0;
+                }
                 _ => {}
             }
             app.page = match target.as_str() {
                 "lyrics" => Lyrics,
                 "settings" | "settings-bottom" => Settings,
                 "wide-control" => Sound,
-                "idle" | "now-peek" => Now,
+                "idle" | "now-peek" | "connect-remote" => Now,
+                "wide-connect-remote" => Connect,
+                "wide-gamepad" => Home,
                 "wide-settings" => Settings,
                 "sound" => Sound,
                 "queue" => Queue,
@@ -1666,7 +1738,9 @@ impl App {
         self.manual_until = 0.;
     }
     fn command(&mut self, msg: Value, play: bool) {
-        self.shell.connect_incoming_stream = None;
+        if let Some(old_stream) = self.shell.connect_incoming_stream.take() {
+            old_stream.cancel.cancel();
+        }
         if self.lib.songs.is_empty() {
             return;
         }
@@ -1731,7 +1805,13 @@ impl App {
                         last_seen: std::time::Instant::now(),
                         manual: true,
                     });
-                self.cast_song_to_peer(peer, target_id, 0.0, crate::connect::TransferPurpose::CastPlay);
+                self.cast_song_to_peer(
+                    peer,
+                    target_id,
+                    0.0,
+                    true,
+                    crate::connect::TransferPurpose::CastPlay,
+                );
             } else {
                 let cmd = if op == "prev" {
                     crate::connect::RemoteCmd::Prev
@@ -1800,7 +1880,13 @@ impl App {
                     last_seen: std::time::Instant::now(),
                     manual: true,
                 });
-            self.cast_song_to_peer(peer, id, 0.0, crate::connect::TransferPurpose::CastPlay);
+            self.cast_song_to_peer(
+                peer,
+                id,
+                0.0,
+                true,
+                crate::connect::TransferPurpose::CastPlay,
+            );
             self.goto(Now);
             return;
         }
@@ -2136,7 +2222,13 @@ impl App {
             .then(|| self.shell.connect_incoming_stream.clone())
             .flatten();
         let idle = remote.is_none() && live_stream.is_none() && self.idle_session();
-        let (cover, base) = Self::cover_layout(c.h);
+        let has_handover = self.active_handover_partner().is_some();
+        let (raw_cover, raw_base) = Self::cover_layout(c.h);
+        let (cover, base) = if has_handover && c.h < 630. {
+            ((raw_cover - 16.).max(198.), (raw_base - 4.).max(54.))
+        } else {
+            (raw_cover, raw_base)
+        };
         let top = base + ((c.h - cover - 86.) * 0.5 - base) * ease(self.shell.idle);
         let meta = top + cover;
         let t = ((self.time - self.change) / 0.56).clamp(0., 1.) as f32;
@@ -2578,9 +2670,15 @@ impl App {
                 self.save();
             }
         }
-        // Slim gold active-output banner on Now Playing when casting to/from another Walkman
-        let banner_y = (meta + 92.).min(c.h - 156.);
-        if banner_y > meta + 84. {
+        // Sleek borderless Walkman handover switcher centered cleanly between Album & Seek bar
+        if has_handover {
+            let slot_top = meta + 84.;
+            let slot_bot = c.h - 138.;
+            let banner_y = if slot_bot > slot_top + 28. {
+                (slot_top + slot_bot - 30.) * 0.5
+            } else {
+                (slot_bot - 28.).max(meta + 82.)
+            };
             self.render_cast_banner(c, banner_y);
         }
     }

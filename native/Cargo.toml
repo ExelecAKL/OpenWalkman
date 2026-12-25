@@ -1,7 +1,7 @@
 [package]
 name="wm-native"
 edition="2021"
-version="1.6.2"
+version="1.6.3"
 license="MIT"
 publish=false
 

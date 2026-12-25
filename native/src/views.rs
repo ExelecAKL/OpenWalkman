@@ -1349,7 +1349,6 @@ impl eframe::App for App {
                 }
             }
             render_gamepad_focus_ring(ctx, self.shell.fx.id());
-            self.render_gamepad_hud(ctx, r);
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.render_quit_outro(ctx, r);

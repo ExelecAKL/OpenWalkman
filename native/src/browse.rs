@@ -16,8 +16,9 @@ impl App {
             nav.push((Disc, "Discman"));
         }
         nav.extend([(Connect, "Connect"), (Sound, "Sound"), (Settings, "Settings")]);
+        let nav_len = nav.len();
         let footer_reserve = if PC { 132. } else { 86. };
-        let height = ((c.h - footer_reserve) / nav.len() as f32).clamp(42., 52.);
+        let height = ((c.h - footer_reserve) / nav_len as f32).clamp(42., 52.);
         let row_y = |i: usize| 28. + i as f32 * height + if i >= split_at { 18. } else { 0. };
         let active_idx = nav
             .iter()
@@ -101,6 +102,135 @@ impl App {
                     self.open_sound(self.shell.sound_tab);
                 } else {
                     self.goto(page);
+                }
+            }
+        }
+        // PlayStation DualShock / DualSense controls legend tucked seamlessly in the lower-left rail
+        // below Settings (containerless Walkman style, zero floating bottom toast overlap).
+        #[cfg(windows)]
+        {
+            let gp_visible = self.shell.gamepad_mode
+                && self.shell.gamepad_snap.connected
+                && self.shell.intro.is_none()
+                && self.shell.quit_outro.is_none();
+            let gp_alpha = c.p.ctx().animate_bool_with_time(
+                Id::new("rail-gp-legend-vis"),
+                gp_visible,
+                0.22,
+            );
+            if gp_alpha > 0.01 {
+                use crate::win_gamepad::btn;
+                let snap = self.shell.gamepad_snap;
+                let nav_bottom = row_y(nav_len.saturating_sub(1)) + height;
+                let footer_top = c.h - 58.;
+                let avail_h = footer_top - nav_bottom;
+                if avail_h >= 104. {
+                    let mut gc = self.entrance(c, w * 0.5, (nav_bottom + footer_top) * 0.5);
+                    gc.fade(gp_alpha);
+                    let div_y = nav_bottom + 10.;
+                    gc.hairline_h(16., div_y, w - 40., 24);
+
+                    let model_tag = match (snap.model, snap.battery_pct) {
+                        (Some(m), Some(pct)) => format!(
+                            "{} · {}%{}",
+                            m.display_name(),
+                            pct,
+                            if snap.charging { " ⚡" } else { "" }
+                        ),
+                        (Some(m), None) => m.display_name().to_owned(),
+                        _ => "Controller".to_owned(),
+                    };
+                    gc.weight("SST Bold").label(
+                        18.,
+                        div_y + 18.,
+                        w - 30.,
+                        10.6,
+                        GOLD,
+                        &model_tag,
+                        false,
+                    );
+
+                    // (glyph_kind, text_key, label, active_now)
+                    let items: Vec<(Option<u8>, &str, &str, bool)> = if self.has_modal() {
+                        vec![
+                            (Some(0), "", "Select", (snap.buttons & btn::CROSS) != 0),
+                            (Some(1), "", "Close", (snap.buttons & btn::CIRCLE) != 0),
+                            (None, "R-Stick", "Scroll", snap.ry.abs() > 0.16),
+                        ]
+                    } else {
+                        vec![
+                            (Some(0), "", "Select", (snap.buttons & btn::CROSS) != 0),
+                            (
+                                Some(1),
+                                "",
+                                if self.page == Home { "Hold Quit" } else { "Back" },
+                                (snap.buttons & btn::CIRCLE) != 0,
+                            ),
+                            (
+                                Some(2),
+                                "",
+                                "Play / Pause",
+                                (snap.buttons & btn::TRIANGLE) != 0,
+                            ),
+                            (Some(3), "", "Favorite", (snap.buttons & btn::SQUARE) != 0),
+                            (
+                                None,
+                                "L1 / R1",
+                                "Track",
+                                (snap.buttons & (btn::L1 | btn::R1)) != 0,
+                            ),
+                            (
+                                None,
+                                "L2 / R2",
+                                "Volume",
+                                snap.l2 > 0.12 || snap.r2 > 0.12,
+                            ),
+                            (
+                                None,
+                                "R-Stick",
+                                "Scroll",
+                                snap.ry.abs() > 0.16 || snap.rx.abs() > 0.55,
+                            ),
+                        ]
+                    };
+
+                    let list_top = div_y + 39.;
+                    let row_step = ((footer_top - list_top - 4.) / items.len() as f32)
+                        .clamp(17.5, 24.5);
+                    let lbl_x = 68.;
+                    for (idx, (glyph, key_txt, lbl, lit)) in items.into_iter().enumerate() {
+                        let ry = list_top + idx as f32 * row_step;
+                        if ry + 8. > footer_top {
+                            break;
+                        }
+                        if let Some(gkind) = glyph {
+                            if lit {
+                                gc.ambient_glow(gc.at(25., ry), 13. * gc.s, GOLD, 0.28);
+                            }
+                            draw_ps_glyph(&gc.p, gc.at(25., ry), 7.2 * gc.s, gkind);
+                        } else {
+                            let kcol = if lit { GOLD } else { rgba(176) };
+                            gc.weight("SST Bold").label(
+                                18.,
+                                ry,
+                                46.,
+                                10.2,
+                                kcol,
+                                key_txt,
+                                false,
+                            );
+                        }
+                        let lcol = if lit { GOLD } else { rgba(196) };
+                        gc.weight("SST Medium").label(
+                            lbl_x,
+                            ry,
+                            w - lbl_x - 14.,
+                            11.5,
+                            lcol,
+                            lbl,
+                            false,
+                        );
+                    }
                 }
             }
         }

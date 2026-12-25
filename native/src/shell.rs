@@ -884,12 +884,15 @@ struct Shell {
     connect_manual_open: bool,
     connect_consent_queue: std::collections::VecDeque<crate::connect::IncomingConsent>,
     connect_active_output: Option<(String, String, String, u16)>,
+    connect_linked_peer: Option<(String, String, String, u16)>,
     connect_incoming_stream: Option<IncomingLiveStream>,
     connect_send_picker: Option<(Vec<usize>, String)>,
     connect_last_state_push: f64,
     connect_last_lib_rev: u64,
     connect_last_queue_rev: u64,
     connect_stream_end_handled: u64,
+    connect_swap_gen: u64,
+    connect_swap_grace: Option<(String, std::time::Instant, String, bool)>,
     connect_end: f32,
 }
 impl Shell {
@@ -1337,12 +1340,15 @@ impl Shell {
             connect_manual_open: false,
             connect_consent_queue: Default::default(),
             connect_active_output: None,
+            connect_linked_peer: None,
             connect_incoming_stream: None,
             connect_send_picker: None,
             connect_last_state_push: -10.0,
             connect_last_lib_rev: 0,
             connect_last_queue_rev: 0,
             connect_stream_end_handled: 0,
+            connect_swap_gen: 0,
+            connect_swap_grace: None,
             connect_end: 620.0,
         }
     }
@@ -2931,9 +2937,9 @@ impl App {
             let label_col = mix(rgba(229), GOLD, info_feel.glow * 0.65);
             let spec_label = if let Some((_, ref pname, ref rst, _)) = remote {
                 if rst.format.is_empty() {
-                    pname.clone()
+                    format!("Remote  ·  {pname}")
                 } else {
-                    rst.format.clone()
+                    format!("Remote  ·  {}", rst.format)
                 }
             } else if has_live_stream {
                 ls_format
@@ -2942,14 +2948,19 @@ impl App {
             } else {
                 self.song().label().to_owned()
             };
+            let head_col = if remote.is_some() {
+                mix(GOLD, WHITE, 0.35 + info_feel.glow * 0.25)
+            } else {
+                label_col
+            };
             c.weight("SST Medium").glow_label(
                 55.,
                 29.,
                 w,
                 11.7,
-                label_col,
+                head_col,
                 GOLD,
-                info_feel.glow,
+                info_feel.glow.max(if remote.is_some() { 0.18 } else { 0. }),
                 &spec_label,
                 false,
             );
@@ -3091,6 +3102,12 @@ impl App {
     #[cfg(windows)]
     fn pump_gamepad(&mut self, ctx: &Context) {
         use crate::win_gamepad::btn;
+
+        if std::env::var("WM_PREVIEW").as_deref() == Ok("wide-gamepad") {
+            self.shell.gamepad_mode = true;
+            gamepad_begin_frame(ctx, true, false);
+            return;
+        }
 
         let preview = std::env::var_os("WM_PREVIEW").is_some();
         let focused = !preview
@@ -3448,128 +3465,5 @@ impl App {
                 }
             }
         }
-    }
-
-    #[cfg(windows)]
-    fn render_gamepad_hud(&self, ctx: &Context, screen: Rect) {
-        if !self.shell.gamepad_mode
-            || !self.shell.gamepad_snap.connected
-            || self.shell.intro.is_some()
-            || self.shell.quit_outro.is_some()
-            || screen.width() < 460.0
-        {
-            return;
-        }
-        let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("wm-gp-hud")));
-        let snap = self.shell.gamepad_snap;
-        let model_tag = match (snap.model, snap.battery_pct) {
-            (Some(m), Some(pct)) => format!(
-                "{} · {}%{}",
-                m.display_name(),
-                pct,
-                if snap.charging { " ⚡" } else { "" }
-            ),
-            (Some(m), None) => m.display_name().to_owned(),
-            _ => "Controller".to_owned(),
-        };
-
-        let items: &[(Option<u8>, &str, &str)] = if self.has_modal() {
-            &[
-                (Some(0), "", "Select"),
-                (Some(1), "", "Close"),
-                (None, "R-Stick", "Scroll"),
-            ]
-        } else {
-            &[
-                (Some(0), "", "Select"),
-                (Some(1), "", if self.page == Home { "Hold Quit" } else { "Back" }),
-                (Some(2), "", "Play/Pause"),
-                (Some(3), "", "Fav"),
-                (None, "L1/R1", "Track"),
-                (None, "L2/R2", "Vol"),
-                (None, "R-Stick", "Scroll"),
-            ]
-        };
-
-        let font_lbl = FontId::new(11.5, FontFamily::Name("SST Medium".into()));
-        let font_key = FontId::new(10.5, FontFamily::Name("SST Bold".into()));
-        let badge_g = painter.layout_no_wrap(model_tag, font_key.clone(), GOLD);
-
-        // Measure total capsule width
-        let mut total_w = 18.0f32;
-        let mut layouts = Vec::with_capacity(items.len());
-        for &(glyph, key_txt, lbl) in items {
-            let kg = if glyph.is_none() {
-                Some(painter.layout_no_wrap(key_txt.to_owned(), font_key.clone(), WHITE))
-            } else {
-                None
-            };
-            let lg = painter.layout_no_wrap(lbl.to_owned(), font_lbl.clone(), rgba(215));
-            let iw = if let Some(ref k) = kg {
-                k.size().x + 12.0 + 6.0 + lg.size().x + 14.0
-            } else {
-                18.0 + 6.0 + lg.size().x + 14.0
-            };
-            total_w += iw;
-            layouts.push((glyph, kg, lg, iw));
-        }
-        total_w += 10.0 + badge_g.size().x + 18.0;
-        let cap_h = 30.0;
-        let cap_w = total_w.min(screen.width() - 24.0);
-        let cap_rect = Rect::from_center_size(
-            pos2(screen.center().x, screen.bottom() - 22.0),
-            vec2(cap_w, cap_h),
-        );
-
-        painter.rect_filled(
-            cap_rect.expand(2.0).translate(vec2(0.0, 2.0)),
-            17.0,
-            Color32::from_black_alpha(115),
-        );
-        painter.rect_filled(cap_rect, 15.0, Color32::from_rgba_unmultiplied(14, 15, 20, 232));
-        painter.rect_stroke(
-            cap_rect,
-            15.0,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 206, 121, 92)),
-            StrokeKind::Inside,
-        );
-
-        let cy = cap_rect.center().y;
-        let mut x = cap_rect.left() + 14.0;
-        for (glyph, kg, lg, iw) in layouts {
-            if x + iw > cap_rect.right() - badge_g.size().x - 24.0 {
-                break;
-            }
-            if let Some(gkind) = glyph {
-                draw_ps_glyph(&painter, pos2(x + 9.0, cy), 8.5, gkind);
-                let tx = x + 23.0;
-                painter.galley(pos2(tx, cy - lg.size().y * 0.5), lg, WHITE);
-            } else if let Some(k) = kg {
-                let kw = k.size().x + 10.0;
-                let kr = Rect::from_min_size(pos2(x, cy - 8.5), vec2(kw, 17.0));
-                painter.rect_filled(kr, 5.0, Color32::from_rgb(32, 34, 42));
-                painter.rect_stroke(kr, 5.0, Stroke::new(0.8_f32, rgba(56)), StrokeKind::Inside);
-                painter.galley(
-                    pos2(kr.center().x - k.size().x * 0.5, cy - k.size().y * 0.5),
-                    k,
-                    WHITE,
-                );
-                let tx = x + kw + 6.0;
-                painter.galley(pos2(tx, cy - lg.size().y * 0.5), lg, WHITE);
-            }
-            x += iw;
-        }
-
-        // Right-aligned model + battery pill separator & status
-        let sep_x = cap_rect.right() - badge_g.size().x - 22.0;
-        painter.line_segment(
-            [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
-            Stroke::new(1.0_f32, rgba(46)),
-        );
-        painter.galley(
-            pos2(sep_x + 10.0, cy - badge_g.size().y * 0.5),
-            badge_g,
-            GOLD,
-        );
     }
 }

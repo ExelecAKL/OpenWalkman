@@ -1607,14 +1607,14 @@ pub fn gamepad_was_confirm_consumed(ctx: &Context) -> bool {
 pub fn render_gamepad_focus_ring(ctx: &Context, fx: TextureId) {
     let dt = ctx.input(|i| i.stable_dt.clamp(0.001, 0.05));
     let time = ctx.input(|i| i.time);
-    let draw_rect = ctx.data_mut(|d| {
+    let (draw_rect, need_repaint) = ctx.data_mut(|d| {
         let st = d.get_temp_mut_or_default::<GamepadFocusState>(Id::new(GP_STATE_KEY));
         if !st.active {
             st.anim_rect = None;
-            return None;
+            return (None, false);
         }
         // If focus was newly auto-picked this frame after layout, grab its current rect too.
-        let target = st.focused_rect.or_else(|| {
+        let Some(target) = st.focused_rect.or_else(|| {
             if st.cur_candidates.is_empty() {
                 return None;
             }
@@ -1627,7 +1627,10 @@ pub fn render_gamepad_focus_ring(ctx: &Context, fx: TextureId) {
             } else {
                 None
             }
-        })?;
+        }) else {
+            return (None, false);
+        };
+        let mut animating = false;
         let cur = match st.anim_rect {
             Some(prev) => {
                 let k = 1.0 - (-22.0 * dt).exp();
@@ -1638,15 +1641,18 @@ pub fn render_gamepad_focus_ring(ctx: &Context, fx: TextureId) {
                 if (next.min - target.min).length() > 0.35
                     || (next.max - target.max).length() > 0.35
                 {
-                    ctx.request_repaint();
+                    animating = true;
                 }
                 next
             }
             None => target,
         };
         st.anim_rect = Some(cur);
-        Some(cur)
+        (Some(cur), animating)
     });
+    if need_repaint {
+        ctx.request_repaint();
+    }
 
     let Some(rect) = draw_rect else {
         return;
