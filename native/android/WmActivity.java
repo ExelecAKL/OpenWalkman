@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
@@ -17,8 +18,12 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 public class WmActivity extends NativeActivity {
@@ -42,6 +47,8 @@ public class WmActivity extends NativeActivity {
     private static volatile int UPDATE_PHASE = 0; // 0=idle, 1=downloading, 2=launched, 3=error
     private static volatile String UPDATE_ERROR = "";
     private static volatile String PENDING_APK_NAME = null;
+    private static WifiManager.MulticastLock MULTICAST_LOCK = null;
+    private static final Object MULTICAST_GUARD = new Object();
 
     private static native void nativeWakeMediaController();
 
@@ -600,5 +607,77 @@ public class WmActivity extends NativeActivity {
             UPDATE_ERROR = "Installer failed: " + t.getMessage();
             UPDATE_PHASE = 3;
         }
+    }
+
+    /** Acquires or releases Android Wi-Fi MulticastLock for offline Walkman Connect LAN discovery. */
+    public static void setMulticastLock(Context ctx, boolean enabled) {
+        synchronized (MULTICAST_GUARD) {
+            try {
+                if (enabled) {
+                    if (MULTICAST_LOCK == null && ctx != null) {
+                        WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                        if (wm != null) {
+                            MULTICAST_LOCK = wm.createMulticastLock("walkman_connect_discovery");
+                            MULTICAST_LOCK.setReferenceCounted(false);
+                        }
+                    }
+                    if (MULTICAST_LOCK != null && !MULTICAST_LOCK.isHeld()) {
+                        MULTICAST_LOCK.acquire();
+                    }
+                } else if (MULTICAST_LOCK != null && MULTICAST_LOCK.isHeld()) {
+                    MULTICAST_LOCK.release();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Returns a friendly Android phone/tablet model name (e.g. "Sony Xperia 1 VI"). */
+    public static String getDeviceModelName() {
+        String mfr = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
+        String mdl = Build.MODEL != null ? Build.MODEL.trim() : "";
+        if (mdl.isEmpty()) {
+            return mfr.isEmpty() ? "Walkman Android" : mfr;
+        }
+        if (!mfr.isEmpty() && !mdl.toLowerCase().startsWith(mfr.toLowerCase())) {
+            String capMfr = mfr.length() > 1
+                ? Character.toUpperCase(mfr.charAt(0)) + mfr.substring(1)
+                : mfr.toUpperCase();
+            return capMfr + " " + mdl;
+        }
+        return mdl;
+    }
+
+    /** Returns the active Wi-Fi or Personal Hotspot IPv4 address for Walkman Connect manual pairing. */
+    public static String getLocalIpv4() {
+        String fallback = "";
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback()) {
+                    continue;
+                }
+                String n = nif.getName() != null ? nif.getName().toLowerCase() : "";
+                boolean preferred = n.startsWith("wlan") || n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("eth");
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && addr.isSiteLocalAddress()) {
+                        String host = addr.getHostAddress();
+                        if (host != null && !host.isEmpty()) {
+                            if (preferred) {
+                                return host;
+                            }
+                            if (fallback.isEmpty()) {
+                                fallback = host;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
     }
 }

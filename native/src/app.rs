@@ -17,6 +17,7 @@ include!("panels.rs");
 include!("control.rs");
 include!("pulse.rs");
 include!("tape.rs");
+include!("connect_ui.rs");
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Page {
     Now,
@@ -47,6 +48,7 @@ enum Page {
     Tape,
     HiRes,
     Output,
+    Connect,
 }
 use Page::*;
 
@@ -831,6 +833,21 @@ impl App {
         });
         self.lib.settings["tape_skin"] = self.shell.tape_skin.as_key().into();
         self.lib.settings["tape_vol_keys"] = self.shell.tape_vol_keys.into();
+        self.lib.settings["connect_enabled"] = self.shell.connect_enabled.into();
+        self.lib.settings["connect_device_id"] = self.shell.connect_device_id.clone().into();
+        self.lib.settings["connect_device_name"] = self.shell.connect_device_name.clone().into();
+        self.lib.settings["connect_trusted"] = Value::Array(
+            self.shell
+                .connect_trusted
+                .iter()
+                .map(crate::connect::TrustedPeer::to_json)
+                .collect(),
+        );
+        #[cfg(windows)]
+        {
+            self.lib.settings["gamepad_lightbar_sync"] = self.shell.gamepad_lightbar_sync.into();
+            self.lib.settings["gamepad_haptics"] = self.shell.gamepad_haptics.into();
+        }
         self.lib.save();
     }
     fn empty_song() -> &'static Song {
@@ -2327,6 +2344,11 @@ impl App {
                 self.save();
             }
         }
+        // Slim gold active-output banner on Now Playing when casting to/from another Walkman
+        let banner_y = (meta + 92.).min(c.h - 156.);
+        if banner_y > meta + 84. {
+            self.render_cast_banner(c, banner_y);
+        }
     }
     fn transport(&mut self, c: &Canvas, playing: bool) {
         let idle = self.idle_session();
@@ -2511,6 +2533,9 @@ impl App {
         }
         let idle = self.idle_session();
         let y = c.h - 34.;
+        if self.page != Connect && self.shell.connect_active_output.is_some() {
+            self.render_cast_banner(c, y - 66.);
+        }
         let c = &self.entrance(c, 180., y);
         let bar_feel = c.lens(180., y - 1., 344., 29., false);
         let cover_path = if idle {
@@ -2807,5 +2832,48 @@ mod polish_tests {
         let near_end = encode_last_played(true, &songs, 1, 184.7, false, 0);
         let (_, pos_end, _, _) = parse_last_played(&json!({"last_played": near_end}), &songs).unwrap();
         assert_eq!(pos_end, 0.0);
+    }
+    #[test]
+    fn default_sort_mode_is_a_to_z_across_library_while_preserving_album_and_transfers() {
+        assert_eq!(SortMode::default(), SortMode::Title);
+        assert!(!SortMode::Title.default_desc());
+        assert_eq!(SortMode::Title.pill_label(Library, false), "A–Z");
+        assert_eq!(SortMode::Title.pill_label(Library, true), "Z–A");
+        for page in [Library, Albums, Artists, Genres, Favorites, HiRes] {
+            assert_eq!(SortMode::for_page(page, "")[0], SortMode::Title);
+        }
+        assert_eq!(SortMode::for_page(Collection, "album")[0], SortMode::TrackNo);
+        assert_eq!(SortMode::for_page(Transfers, "")[0], SortMode::Added);
+    }
+    #[test]
+    fn crop_square_cover_fixes_16_9_and_4_3_youtube_thumbnails_without_distorting_squares() {
+        use image::{DynamicImage, Rgb, RgbImage};
+        // 1) 16:9 1280x720 YouTube cover with teal pillarboxes & white 720x720 center cover
+        let mut img16 = RgbImage::from_pixel(160, 90, Rgb([10, 60, 88]));
+        for y in 0..90 {
+            for x in 35..125 {
+                img16.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let sq16 = crate::library::crop_square_cover(DynamicImage::ImageRgb8(img16));
+        assert_eq!((sq16.width(), sq16.height()), (90, 90));
+        assert_eq!(sq16.to_rgb8().get_pixel(45, 45).0, [250, 250, 250]);
+        assert_eq!(sq16.to_rgb8().get_pixel(2, 45).0, [250, 250, 250]);
+
+        // 2) 4:3 480x360 YouTube hqdefault with 45 px black bars top/bottom & center 270x270 art
+        let mut img43 = RgbImage::from_pixel(160, 120, Rgb([2, 2, 2]));
+        for y in 15..105 {
+            for x in 35..125 {
+                img43.put_pixel(x, y, Rgb([220, 180, 90]));
+            }
+        }
+        let sq43 = crate::library::crop_square_cover(DynamicImage::ImageRgb8(img43));
+        assert_eq!((sq43.width(), sq43.height()), (90, 90));
+        assert_eq!(sq43.to_rgb8().get_pixel(45, 45).0, [220, 180, 90]);
+
+        // 3) Already-square cover stays 100% untouched
+        let sq = RgbImage::from_pixel(100, 100, Rgb([12, 34, 56]));
+        let out = crate::library::crop_square_cover(DynamicImage::ImageRgb8(sq));
+        assert_eq!((out.width(), out.height()), (100, 100));
     }
 }

@@ -201,7 +201,8 @@ impl App {
             }
             self.more(top_c, w - 29., Home);
             let toolbar = 87.;
-            for (i, x) in [left + 24., left + 85., edge - 83., edge - 23.]
+            let tb_mid = (left + edge) * 0.5;
+            for (i, x) in [left + 24., left + 82., tb_mid, edge - 82., edge - 24.]
                 .into_iter()
                 .enumerate()
             {
@@ -225,7 +226,18 @@ impl App {
                         GOLD,
                         feel.glow,
                     ),
-                    2 => self.glow_icon(
+                    2 => {
+                        let active = self.shell.connect_active_output.is_some();
+                        self.draw_connect_icon(
+                            c,
+                            x,
+                            toolbar,
+                            if active { GOLD } else { col },
+                            feel.glow,
+                            active,
+                        );
+                    }
+                    3 => self.glow_icon(
                         c,
                         "btn_music_library_filter_favorite_normal",
                         x,
@@ -252,7 +264,8 @@ impl App {
                     match i {
                         0 => self.goto(Devices),
                         1 => self.open_sound(2),
-                        2 => self.open_group(Favorites),
+                        2 => self.goto(Connect),
+                        3 => self.open_group(Favorites),
                         _ => {
                             self.open_group(Library);
                             self.shell.searching = true
@@ -735,8 +748,13 @@ impl App {
             }
             if !more_clicked && feel.clicked && !self.shell.hold_consumed {
                 if dest == Collection {
-                    self.shell.sort = SortMode::Added;
-                    self.shell.sort_desc = true;
+                    if lists {
+                        self.shell.sort = SortMode::Added;
+                        self.shell.sort_desc = false;
+                    } else {
+                        self.shell.sort = SortMode::Title;
+                        self.shell.sort_desc = false;
+                    }
                     self.collection(if lists { "list" } else { "directory" }, name)
                 } else {
                     self.open_group(dest)

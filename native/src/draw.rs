@@ -306,18 +306,41 @@ impl Canvas {
         let inside = self.inside(x, y, w, h) && self.p.clip_rect().contains(ptr_screen);
         let ctx = self.p.ctx();
         let hover_ok = can_hover(ctx);
+
+        // Universal 2D Spatial Gamepad Focus registration & activation
+        let screen_rect = self.rect(x, y, w, h);
+        let vis_rect = screen_rect.intersect(self.p.clip_rect());
+        let is_modal = self.p.layer_id().order == Order::Foreground;
+        let (gp_focused, gp_clicked) = if vis_rect.width() > 4.0
+            && vis_rect.height() > 4.0
+            && self.opacity > 0.15
+        {
+            gamepad_register_and_check(ctx, id, vis_rect, is_modal, tint, false)
+        } else {
+            (false, false)
+        };
+
         if inside && hover_ok {
             self.attract(x, y, w, h, tint);
             ctx.set_cursor_icon(CursorIcon::PointingHand);
+        } else if gp_focused {
+            ctx.data_mut(|data| {
+                data.insert_temp(Id::new("hover-target"), (vis_rect, tint));
+            });
         }
-        let hover = smooth(ctx.animate_bool_with_time(id.with("h"), inside && hover_ok, 0.21));
+        let hover = smooth(ctx.animate_bool_with_time(
+            id.with("h"),
+            (inside && hover_ok) || gp_focused,
+            0.21,
+        ));
         let press = ctx.animate_bool_with_time(id.with("p"), inside && self.held, 0.09);
-        let clicked = inside && self.clicked;
+        let clicked = (inside && self.clicked) || gp_clicked;
         if clicked {
             let now = ctx.input(|i| i.time);
+            let wave_pos = if gp_clicked { vis_rect.center() } else { ptr_screen };
             ctx.data_mut(|d| {
                 d.insert_temp(id.with("tap"), now);
-                d.insert_temp(Id::new("tap-wave-pos"), ptr_screen);
+                d.insert_temp(Id::new("tap-wave-pos"), wave_pos);
             });
         }
         let stamp = ctx
@@ -348,14 +371,43 @@ impl Canvas {
     }
 
     pub fn hit(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let ctx = self.p.ctx();
         let ptr_screen = self.at(self.pointer.x, self.pointer.y);
+        let screen_rect = self.rect(x, y, w, h);
+        let vis_rect = screen_rect.intersect(self.p.clip_rect());
+        let is_modal = self.p.layer_id().order == Order::Foreground;
+        let gp_clicked = if vis_rect.width() > 6.0
+            && vis_rect.height() > 6.0
+            && self.opacity > 0.15
+        {
+            let hit_id = Id::new((
+                "gp-hit",
+                is_modal,
+                (self.start.x * 2.0).round() as i32,
+                x.round() as i32,
+                y.round() as i32,
+                w.round() as i32,
+                h.round() as i32,
+            ));
+            let (_, clicked) =
+                gamepad_register_and_check(ctx, hit_id, vis_rect, is_modal, GOLD, true);
+            if clicked {
+                ctx.data_mut(|d| d.insert_temp(Id::new("tap-wave-pos"), vis_rect.center()));
+            }
+            clicked
+        } else {
+            false
+        };
+        if gp_clicked {
+            return true;
+        }
         if self.inside(x, y, w, h) && self.p.clip_rect().contains(ptr_screen) {
             self.attract(x, y, w, h, GOLD);
-            if can_hover(self.p.ctx()) {
-                self.p.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            if can_hover(ctx) {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
             if self.clicked {
-                self.p.ctx().data_mut(|d| d.insert_temp(Id::new("tap-wave-pos"), ptr_screen));
+                ctx.data_mut(|d| d.insert_temp(Id::new("tap-wave-pos"), ptr_screen));
             }
             self.clicked
         } else {
@@ -554,10 +606,23 @@ impl Canvas {
     pub fn art(&self, tex: &TextureHandle, x: f32, y: f32, sz: f32, r: f32) {
         self.attract(x - sz / 2., y - sz / 2., sz, sz, GOLD);
         let rect = self.rect(x - sz / 2., y - sz / 2., sz, sz);
-        self.p.add(
-            epaint::RectShape::filled(rect, r * self.s, WHITE)
-                .with_texture(tex.id(), Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))),
-        );
+        // Aspect-preserving center-square UV crop so non-square artwork/portraits never squish or stretch.
+        let [tw, th] = tex.size();
+        let uv = if tw > 0 && th > 0 && tw != th {
+            if tw > th {
+                let span = th as f32 / tw as f32;
+                let u0 = (1.0 - span) * 0.5;
+                Rect::from_min_max(pos2(u0, 0.0), pos2(u0 + span, 1.0))
+            } else {
+                let span = tw as f32 / th as f32;
+                let v0 = (1.0 - span) * 0.5;
+                Rect::from_min_max(pos2(0.0, v0), pos2(1.0, v0 + span))
+            }
+        } else {
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
+        };
+        self.p
+            .add(epaint::RectShape::filled(rect, r * self.s, WHITE).with_texture(tex.id(), uv));
     }
 
     /// Batched cursor-focused luminous edge rim drawn directly on an album cover's rounded border.
@@ -1297,9 +1362,426 @@ impl Canvas {
     }
 }
 
+/// 2D spatial focus navigation direction (DualShock / DualSense D-Pad & Left Stick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamepadDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+pub struct GamepadCandidate {
+    pub id: Id,
+    pub rect: Rect,
+    pub is_modal: bool,
+    #[allow(dead_code)]
+    pub tint: Color32,
+}
+
+#[derive(Clone, Default)]
+struct GamepadFocusState {
+    active: bool,
+    focused: Option<Id>,
+    focused_rect: Option<Rect>,
+    focused_modal: bool,
+    confirm_this_frame: bool,
+    confirm_consumed: bool,
+    prev_has_modal: bool,
+    prev_candidates: Vec<GamepadCandidate>,
+    cur_candidates: Vec<GamepadCandidate>,
+    anim_rect: Option<Rect>,
+}
+
+const GP_STATE_KEY: &str = "wm-gamepad-focus-state";
+
+/// Pure 2D spatial neighbor resolver with strict modal focus trapping.
+/// Returns the index in `candidates` of the next focused widget.
+pub fn resolve_spatial_focus(
+    current: Option<Id>,
+    candidates: &[GamepadCandidate],
+    dir: GamepadDir,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let has_modal = candidates.iter().any(|c| c.is_modal);
+    let pool: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !has_modal || c.is_modal)
+        .map(|(i, _)| i)
+        .collect();
+    if pool.is_empty() {
+        return None;
+    }
+
+    let cur_idx = current.and_then(|cid| pool.iter().copied().find(|&i| candidates[i].id == cid));
+    let Some(ci) = cur_idx else {
+        // Default focus: top-most, left-most item in the active pool
+        return pool.into_iter().min_by(|&a, &b| {
+            let ra = candidates[a].rect;
+            let rb = candidates[b].rect;
+            let row_cmp = (ra.center().y / 20.0)
+                .round()
+                .total_cmp(&(rb.center().y / 20.0).round());
+            row_cmp.then_with(|| ra.center().x.total_cmp(&rb.center().x))
+        });
+    };
+
+    let cur_r = candidates[ci].rect;
+    let cur_c = cur_r.center();
+    let mut best: Option<(usize, f32)> = None;
+
+    for &idx in &pool {
+        if idx == ci {
+            continue;
+        }
+        let r = candidates[idx].rect;
+        if r.width() < 2.0 || r.height() < 2.0 {
+            continue;
+        }
+        let c = r.center();
+        let (dp, dc, cross_overlap) = match dir {
+            GamepadDir::Up => {
+                let dp = cur_c.y - c.y;
+                let dc = (c.x - cur_c.x).abs();
+                let ov = (cur_r.right().min(r.right()) - cur_r.left().max(r.left())).max(0.0);
+                (dp, dc, ov)
+            }
+            GamepadDir::Down => {
+                let dp = c.y - cur_c.y;
+                let dc = (c.x - cur_c.x).abs();
+                let ov = (cur_r.right().min(r.right()) - cur_r.left().max(r.left())).max(0.0);
+                (dp, dc, ov)
+            }
+            GamepadDir::Left => {
+                let dp = cur_c.x - c.x;
+                let dc = (c.y - cur_c.y).abs();
+                let ov = (cur_r.bottom().min(r.bottom()) - cur_r.top().max(r.top())).max(0.0);
+                (dp, dc, ov)
+            }
+            GamepadDir::Right => {
+                let dp = c.x - cur_c.x;
+                let dc = (c.y - cur_c.y).abs();
+                let ov = (cur_r.bottom().min(r.bottom()) - cur_r.top().max(r.top())).max(0.0);
+                (dp, dc, ov)
+            }
+        };
+        if dp <= 2.0 {
+            continue;
+        }
+        // Generous directional cone; items overlapping along the cross axis always qualify!
+        if cross_overlap <= 1.0 && dc > dp * 2.4 + 54.0 {
+            continue;
+        }
+        let overlap_bonus = if cross_overlap > 2.0 {
+            (cross_overlap * 0.35).min(60.0)
+        } else {
+            0.0
+        };
+        let score = dp + dc * 2.15 - overlap_bonus;
+        if best.is_none_or(|(_, bs)| score < bs) {
+            best = Some((idx, score));
+        }
+    }
+
+    best.map(|(idx, _)| idx)
+}
+
+fn gamepad_register_and_check(
+    ctx: &Context,
+    id: Id,
+    rect: Rect,
+    is_modal: bool,
+    tint: Color32,
+    fallback_hit_only: bool,
+) -> (bool, bool) {
+    ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<GamepadFocusState>(Id::new(GP_STATE_KEY));
+        if !st.active {
+            return (false, false);
+        }
+        if fallback_hit_only {
+            let area = rect.area().max(1.0);
+            let duplicated = st.cur_candidates.iter().any(|c| {
+                c.is_modal == is_modal && c.rect.intersect(rect).area() / area > 0.55
+            });
+            if duplicated {
+                return (false, false);
+            }
+        }
+        if !st.cur_candidates.iter().any(|c| c.id == id) {
+            st.cur_candidates.push(GamepadCandidate {
+                id,
+                rect,
+                is_modal,
+                tint,
+            });
+        }
+        if st.prev_has_modal && !is_modal {
+            return (false, false);
+        }
+        let is_focused = st.focused == Some(id);
+        if is_focused {
+            st.focused_rect = Some(rect);
+            st.focused_modal = is_modal;
+            if st.confirm_this_frame && !st.confirm_consumed {
+                st.confirm_consumed = true;
+                return (true, true);
+            }
+        }
+        (is_focused, false)
+    })
+}
+
+/// Begins a UI frame for the universal 2D gamepad focus system.
+#[allow(dead_code)]
+pub fn gamepad_begin_frame(ctx: &Context, active: bool, confirm: bool) {
+    ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<GamepadFocusState>(Id::new(GP_STATE_KEY));
+        let prev = std::mem::take(&mut st.cur_candidates);
+        st.prev_has_modal = prev.iter().any(|c| c.is_modal);
+        st.prev_candidates = prev;
+        st.active = active;
+        st.confirm_this_frame = active && confirm;
+        st.confirm_consumed = false;
+        st.focused_rect = None;
+        if !active {
+            st.anim_rect = None;
+            return;
+        }
+        // Validate existing focus against active modal layer & visible candidates
+        let valid = st.focused.is_some_and(|fid| {
+            st.prev_candidates
+                .iter()
+                .any(|c| c.id == fid && (!st.prev_has_modal || c.is_modal))
+        });
+        if !valid && !st.prev_candidates.is_empty() {
+            if let Some(idx) = resolve_spatial_focus(None, &st.prev_candidates, GamepadDir::Down) {
+                st.focused = Some(st.prev_candidates[idx].id);
+            }
+        }
+    });
+}
+
+/// Moves 2D spatial focus in `dir` and returns the newly focused screen `Rect` (for auto-scrolling).
+#[allow(dead_code)]
+pub fn gamepad_step_focus(ctx: &Context, dir: GamepadDir) -> Option<Rect> {
+    ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<GamepadFocusState>(Id::new(GP_STATE_KEY));
+        if !st.active || st.prev_candidates.is_empty() {
+            return None;
+        }
+        if let Some(idx) = resolve_spatial_focus(st.focused, &st.prev_candidates, dir) {
+            let cand = &st.prev_candidates[idx];
+            st.focused = Some(cand.id);
+            return Some(cand.rect);
+        }
+        None
+    })
+}
+
+/// Clears current focus (e.g., on page transition so the new page picks its top-most control).
+#[allow(dead_code)]
+pub fn gamepad_clear_focus(ctx: &Context) {
+    ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<GamepadFocusState>(Id::new(GP_STATE_KEY));
+        st.focused = None;
+        st.focused_rect = None;
+        st.anim_rect = None;
+    });
+}
+
+#[allow(dead_code)]
+pub fn gamepad_was_confirm_consumed(ctx: &Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<GamepadFocusState>(Id::new(GP_STATE_KEY))
+            .is_some_and(|st| st.confirm_consumed)
+    })
+}
+
+/// Renders the silky spring-gliding Walkman Luminous Gold focus halo around the focused widget.
+#[allow(dead_code)]
+pub fn render_gamepad_focus_ring(ctx: &Context, fx: TextureId) {
+    let dt = ctx.input(|i| i.stable_dt.clamp(0.001, 0.05));
+    let time = ctx.input(|i| i.time);
+    let draw_rect = ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<GamepadFocusState>(Id::new(GP_STATE_KEY));
+        if !st.active {
+            st.anim_rect = None;
+            return None;
+        }
+        // If focus was newly auto-picked this frame after layout, grab its current rect too.
+        let target = st.focused_rect.or_else(|| {
+            if st.cur_candidates.is_empty() {
+                return None;
+            }
+            let has_modal = st.cur_candidates.iter().any(|c| c.is_modal);
+            let idx = resolve_spatial_focus(st.focused, &st.cur_candidates, GamepadDir::Down)?;
+            let c = &st.cur_candidates[idx];
+            if !has_modal || c.is_modal {
+                st.focused = Some(c.id);
+                Some(c.rect)
+            } else {
+                None
+            }
+        })?;
+        let cur = match st.anim_rect {
+            Some(prev) => {
+                let k = 1.0 - (-22.0 * dt).exp();
+                let next = Rect::from_min_max(
+                    prev.min.lerp(target.min, k),
+                    prev.max.lerp(target.max, k),
+                );
+                if (next.min - target.min).length() > 0.35
+                    || (next.max - target.max).length() > 0.35
+                {
+                    ctx.request_repaint();
+                }
+                next
+            }
+            None => target,
+        };
+        st.anim_rect = Some(cur);
+        Some(cur)
+    });
+
+    let Some(rect) = draw_rect else {
+        return;
+    };
+    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("wm-gp-focus-ring")));
+    let pulse = 0.86 + 0.14 * ((time * 3.8).sin() as f32);
+    let pad = 2.5;
+    let ring = rect.expand(pad);
+    let radius = (ring.height().min(ring.width()) * 0.24).clamp(6.0, 20.0);
+
+    // Subtle luminous Walkman Gold bloom + crisp dual-stroke rim
+    let mut bloom = Mesh::with_texture(fx);
+    sprite_glow(
+        &mut bloom,
+        ring.center(),
+        ring.width() * 0.62,
+        ring.height() * 0.78,
+        add_glow(GOLD, 0.08 * pulse),
+    );
+    painter.add(bloom);
+
+    painter.rect_stroke(
+        ring.expand(1.2),
+        radius + 1.0,
+        Stroke::new(3.2_f32, add_glow(GOLD, 0.22 * pulse)),
+        StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        ring,
+        radius,
+        Stroke::new(1.75_f32, mix(GOLD, WHITE, 0.24 * pulse)),
+        StrokeKind::Outside,
+    );
+}
+
+/// Draws a crisp PlayStation button glyph (`0` = × Cross, `1` = ○ Circle, `2` = △ Triangle, `3` = □ Square).
+#[allow(dead_code)]
+pub fn draw_ps_glyph(p: &Painter, center: Pos2, radius: f32, kind: u8) {
+    let bg = Color32::from_rgb(26, 28, 36);
+    let rim = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
+    p.circle_filled(center, radius, bg);
+    p.circle_stroke(center, radius, Stroke::new(1.0_f32, rim));
+    let sw = (radius * 0.20).max(1.3);
+    let r = radius * 0.46;
+    match kind {
+        0 => {
+            // Cross (PlayStation Blue)
+            let col = Color32::from_rgb(138, 188, 255);
+            p.line_segment([center + vec2(-r, -r), center + vec2(r, r)], Stroke::new(sw, col));
+            p.line_segment([center + vec2(r, -r), center + vec2(-r, r)], Stroke::new(sw, col));
+        }
+        1 => {
+            // Circle (PlayStation Coral Red)
+            let col = Color32::from_rgb(255, 130, 146);
+            p.circle_stroke(center, r * 1.08, Stroke::new(sw, col));
+        }
+        2 => {
+            // Triangle (PlayStation Emerald)
+            let col = Color32::from_rgb(112, 224, 174);
+            let pts = vec![
+                center + vec2(0.0, -r * 1.12),
+                center + vec2(r * 1.05, r * 0.82),
+                center + vec2(-r * 1.05, r * 0.82),
+            ];
+            p.add(Shape::closed_line(pts, Stroke::new(sw, col)));
+        }
+        _ => {
+            // Square (PlayStation Soft Violet)
+            let col = Color32::from_rgb(214, 162, 246);
+            p.rect_stroke(
+                Rect::from_center_size(center, vec2(r * 1.85, r * 1.85)),
+                1.0,
+                Stroke::new(sw, col),
+                StrokeKind::Middle,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_focus_navigates_grid_and_traps_modals() {
+        let mk = |name: &str, x: f32, y: f32, w: f32, h: f32, is_modal: bool| GamepadCandidate {
+            id: Id::new(name),
+            rect: Rect::from_min_size(pos2(x, y), vec2(w, h)),
+            is_modal,
+            tint: GOLD,
+        };
+        let grid = vec![
+            mk("a", 10., 10., 100., 60., false),
+            mk("b", 120., 10., 100., 60., false),
+            mk("c", 10., 80., 100., 60., false),
+            mk("d", 120., 80., 100., 60., false),
+        ];
+        // Right from a -> b
+        assert_eq!(
+            resolve_spatial_focus(Some(Id::new("a")), &grid, GamepadDir::Right),
+            Some(1)
+        );
+        // Down from a -> c
+        assert_eq!(
+            resolve_spatial_focus(Some(Id::new("a")), &grid, GamepadDir::Down),
+            Some(2)
+        );
+        // Down from b -> d
+        assert_eq!(
+            resolve_spatial_focus(Some(Id::new("b")), &grid, GamepadDir::Down),
+            Some(3)
+        );
+        // Left from d -> c
+        assert_eq!(
+            resolve_spatial_focus(Some(Id::new("d")), &grid, GamepadDir::Left),
+            Some(2)
+        );
+        // Modal trapping: background items must NEVER be selected while a modal is open!
+        let mut with_modal = grid;
+        with_modal.push(mk("m_cancel", 40., 200., 90., 36., true));
+        with_modal.push(mk("m_ok", 140., 200., 90., 36., true));
+        // Current focus on background "a" jumps strictly into modal pool
+        let next = resolve_spatial_focus(Some(Id::new("a")), &with_modal, GamepadDir::Down).unwrap();
+        assert!(with_modal[next].is_modal);
+        // Pressing Up from modal button cannot escape back to background "a".."d"
+        assert_eq!(
+            resolve_spatial_focus(Some(Id::new("m_cancel")), &with_modal, GamepadDir::Up),
+            None
+        );
+        // Pressing Right moves cleanly between modal buttons
+        assert_eq!(
+            resolve_spatial_focus(Some(Id::new("m_cancel")), &with_modal, GamepadDir::Right),
+            Some(5)
+        );
+    }
 
     #[test]
     fn fx_atlas_cells_are_centered_and_guttered() {

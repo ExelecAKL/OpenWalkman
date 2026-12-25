@@ -15,7 +15,7 @@ impl App {
         if PC {
             nav.push((Disc, "Discman"));
         }
-        nav.extend([(Sound, "Sound"), (Settings, "Settings")]);
+        nav.extend([(Connect, "Connect"), (Sound, "Sound"), (Settings, "Settings")]);
         let footer_reserve = if PC { 132. } else { 86. };
         let height = ((c.h - footer_reserve) / nav.len() as f32).clamp(42., 52.);
         let row_y = |i: usize| 28. + i as f32 * height + if i >= split_at { 18. } else { 0. };
@@ -38,6 +38,7 @@ impl App {
                 Favorites => self.page == Favorites,
                 Queue => self.page == Queue,
                 Disc => self.page == Disc,
+                Connect => self.page == Connect,
                 Sound => matches!(self.page, Sound | Effects | Headphones | Devices | Volume),
                 Settings => matches!(self.page, Settings | Folder),
                 _ => self.page == *page,
@@ -216,6 +217,12 @@ impl App {
                     [c.at(x + 2., y - 2.), c.at(x + 4.3, y - 4.3)],
                     Stroke::new(c.s * 1.3, col),
                 );
+                return;
+            }
+            Connect => {
+                let casting = self.shell.connect_active_output.is_some();
+                let ink = if casting { GOLD } else { col };
+                self.draw_connect_icon(c, x, y, ink, glow, casting);
                 return;
             }
             _ => {

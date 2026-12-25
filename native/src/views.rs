@@ -1263,6 +1263,10 @@ impl eframe::App for App {
             let minimized = std::env::var_os("WM_PREVIEW").is_none()
                 && ctx.input(|i| i.viewport().minimized == Some(true));
             crate::playback::set_app_backgrounded(minimized);
+            #[cfg(windows)]
+            if minimized {
+                self.shell.gamepad.set_window_focused(false);
+            }
             if minimized && !self.shell.quit_ready && self.shell.quit_outro.is_none() {
                 self.tick();
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -1333,6 +1337,20 @@ impl eframe::App for App {
         let r = ctx.screen_rect();
         self.navigation(ctx);
         let c = self.desktop(ctx, r);
+        #[cfg(windows)]
+        {
+            if self.shell.gamepad_confirm_pending {
+                self.shell.gamepad_confirm_pending = false;
+                if !gamepad_was_confirm_consumed(ctx)
+                    && !self.has_modal()
+                    && matches!(self.page, Now | Lyrics)
+                {
+                    self.toggle();
+                }
+            }
+            render_gamepad_focus_ring(ctx, self.shell.fx.id());
+            self.render_gamepad_hud(ctx, r);
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.render_quit_outro(ctx, r);
         if std::env::var("WM_PREVIEW").as_deref() == Ok("intro") {
@@ -1529,6 +1547,7 @@ impl eframe::App for App {
         {
             self.shell.headset_session = None;
         }
+        self.shell.connect.clean_cast_cache();
         self.save();
         #[cfg(target_os = "android")]
         super::clear_android_ui_ctx();

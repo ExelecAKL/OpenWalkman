@@ -1268,6 +1268,199 @@ impl App {
             y += 52.;
         }
 
+        // Section 3b: Walkman Connect (Offline Audio Handoff, Remote & Quick Share)
+        {
+            y += 8.;
+            b.hairline_h(20., y, 320., 26);
+            y += 18.;
+            b.weight("SST Bold")
+                .label(22., y, 316., 11.5, GOLD, "WALKMAN CONNECT", false);
+            y += 18.;
+            if self.choice(b, y + 18., "Offline Walkman Connect", self.shell.connect_enabled) {
+                self.shell.connect_enabled = !self.shell.connect_enabled;
+                self.shell.connect.set_enabled(self.shell.connect_enabled);
+                self.save();
+            }
+            y += 42.;
+            let peer_n = self.shell.connect.peers().len();
+            let conn_hint = if !self.shell.connect_enabled {
+                "Off".to_owned()
+            } else if let Some((_, ref name, _, _)) = self.shell.connect_active_output {
+                format!("On {name}")
+            } else if peer_n > 0 {
+                format!("{peer_n} nearby")
+            } else {
+                crate::connect::local_ipv4()
+            };
+            let cf = b.feel(Id::new("set-open-connect"), 16., y, 328., 46., GOLD);
+            b.surface_glow(16., y + 23., 328., 44., cf, false, GOLD);
+            self.draw_connect_icon(
+                b,
+                34.,
+                y + 23.,
+                mix(WHITE, GOLD, cf.glow * 0.8),
+                cf.glow,
+                self.shell.connect_active_output.is_some(),
+            );
+            b.weight("SST Medium").glow_label(
+                52. + cf.hover * 1.5,
+                y + 23.,
+                160.,
+                14.5,
+                mix(WHITE, GOLD, cf.glow * 0.82),
+                GOLD,
+                cf.glow,
+                "Open Walkman Connect",
+                false,
+            );
+            b.label(
+                212.,
+                y + 23.,
+                102.,
+                11.8,
+                mix(DIM, GOLD, cf.glow * 0.7),
+                &conn_hint,
+                false,
+            );
+            b.glow_text(
+                326. + cf.hover * 1.5,
+                y + 23.,
+                18.,
+                mix(DIM, GOLD, cf.glow * 0.88),
+                GOLD,
+                cf.glow,
+                "›",
+            );
+            if cf.clicked {
+                self.goto(Connect);
+            }
+            y += 48.;
+
+            let trusted_list = self.shell.connect_trusted.clone();
+            if !trusted_list.is_empty() {
+                b.label(22., y + 8., 316., 11., DIM, "Trusted devices", false);
+                y += 20.;
+                let mut remove_id: Option<String> = None;
+                for (ti, tp) in trusted_list.iter().enumerate() {
+                    b.fill(16., y, 328., 40., 12., rgba(12));
+                    b.weight("SST Medium")
+                        .label(28., y + 14., 210., 13., WHITE, &tp.name, false);
+                    b.label(
+                        28.,
+                        y + 29.,
+                        210.,
+                        10.5,
+                        DIM,
+                        &format!("{} · {}", tp.os, tp.last_ip),
+                        false,
+                    );
+                    let rf = b.feel(Id::new(("set-trust-rm", ti)), 256., y + 7., 76., 26., GOLD);
+                    b.fill(256., y + 7., 76., 26., 13., mix(rgba(26), rgba(44), rf.hover));
+                    b.weight("SST Medium").text(294., y + 20., 11., rgba(235), "Remove");
+                    if rf.clicked {
+                        remove_id = Some(tp.device_id.clone());
+                    }
+                    y += 44.;
+                }
+                if let Some(did) = remove_id {
+                    self.shell.connect_trusted.retain(|p| p.device_id != did);
+                    self.shell.connect.remove_trusted_peer(&did);
+                    self.save();
+                    self.notice("Removed trusted device");
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            y += 8.;
+            b.hairline_h(20., y, 320., 26);
+            y += 18.;
+            b.weight("SST Bold").label(
+                22.,
+                y,
+                316.,
+                11.5,
+                GOLD,
+                "CONTROLLER (DUALSHOCK / DUALSENSE)",
+                false,
+            );
+            y += 18.;
+            let snap = self.shell.gamepad_snap;
+            let status_txt = snap.status_line();
+            let card_h = 54.;
+            b.fill(16., y, 328., card_h, 14., rgba(12));
+            b.p.rect_stroke(
+                b.rect(16., y, 328., card_h),
+                14. * b.s,
+                Stroke::new(
+                    0.8 * b.s,
+                    if snap.connected {
+                        GOLD.gamma_multiply(0.45)
+                    } else {
+                        rgba(26)
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            b.circle(
+                32.,
+                y + 27.,
+                4.2,
+                if snap.connected { GOLD } else { rgba(74) },
+            );
+            b.weight("SST Medium").label(
+                46.,
+                y + 18.,
+                286.,
+                13.5,
+                if snap.connected { WHITE } else { rgba(188) },
+                if snap.connected {
+                    "PlayStation Controller Active"
+                } else {
+                    "DualShock 4 / DualSense Ready"
+                },
+                false,
+            );
+            b.label(
+                46.,
+                y + 37.,
+                286.,
+                11.2,
+                if snap.connected { GOLD } else { DIM },
+                &status_txt,
+                false,
+            );
+            y += card_h + 12.;
+
+            if self.choice(
+                b,
+                y + 18.,
+                "Lightbar album color sync",
+                self.shell.gamepad_lightbar_sync,
+            ) {
+                self.shell.gamepad_lightbar_sync = !self.shell.gamepad_lightbar_sync;
+                self.shell.gamepad.set_preferences(
+                    self.shell.gamepad_lightbar_sync,
+                    self.shell.gamepad_haptics,
+                );
+                self.save();
+            }
+            y += 42.;
+            if self.choice(b, y + 18., "Controller micro-haptics", self.shell.gamepad_haptics) {
+                self.shell.gamepad_haptics = !self.shell.gamepad_haptics;
+                self.shell.gamepad.set_preferences(
+                    self.shell.gamepad_lightbar_sync,
+                    self.shell.gamepad_haptics,
+                );
+                if self.shell.gamepad_haptics {
+                    self.shell.gamepad.trigger_haptic_tick(44);
+                }
+                self.save();
+            }
+            y += 44.;
+        }
+
         // Section 4: Software Updates (GitHub Releases — OpenWalkman)
         y += 8.;
         b.hairline_h(20., y, 320., 26);

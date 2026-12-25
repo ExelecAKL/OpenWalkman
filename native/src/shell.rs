@@ -30,8 +30,8 @@ struct Intro {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum SortMode {
     #[default]
-    Added,
     Title,
+    Added,
     Artist,
     Album,
     TrackNo,
@@ -45,14 +45,23 @@ impl SortMode {
     fn for_page(page: Page, group_kind: &str) -> &'static [Self] {
         match page {
             Albums => &[
-                Self::Added,
                 Self::Title,
+                Self::Added,
                 Self::Artist,
                 Self::Year,
                 Self::Tracks,
                 Self::Quality,
             ],
-            Artists | Genres => &[Self::Added, Self::Title, Self::Tracks],
+            Artists | Genres => &[Self::Title, Self::Added, Self::Tracks],
+            Transfers => &[
+                Self::Added,
+                Self::Title,
+                Self::Artist,
+                Self::Album,
+                Self::Year,
+                Self::Duration,
+                Self::Quality,
+            ],
             Collection if group_kind == "album" => &[
                 Self::TrackNo,
                 Self::Title,
@@ -62,8 +71,8 @@ impl SortMode {
                 Self::Added,
             ],
             _ => &[
-                Self::Added,
                 Self::Title,
+                Self::Added,
                 Self::Artist,
                 Self::Album,
                 Self::Year,
@@ -90,10 +99,10 @@ impl SortMode {
         match self {
             Self::Added => "Recently added",
             Self::Title => match page {
-                Albums => "Album name",
-                Artists => "Artist name",
-                Genres => "Genre name",
-                _ => "Title",
+                Albums => "Album name (A–Z)",
+                Artists => "Artist name (A–Z)",
+                Genres => "Genre name (A–Z)",
+                _ => "Title (A–Z)",
             },
             Self::Artist => "Artist",
             Self::Album => "Album",
@@ -104,14 +113,11 @@ impl SortMode {
             Self::Quality => "Audio quality",
         }
     }
-    fn pill_label(self, page: Page, desc: bool) -> String {
+    fn pill_label(self, _page: Page, desc: bool) -> String {
         let arrow = if desc { "↓" } else { "↑" };
         match self {
             Self::Added => if desc { "Added ↓".into() } else { "Added ↑".into() },
-            Self::Title => match page {
-                Albums | Artists | Genres => if desc { "Z–A".into() } else { "A–Z".into() },
-                _ => if desc { "Title ↓".into() } else { "Title ↑".into() },
-            },
+            Self::Title => if desc { "Z–A".into() } else { "A–Z".into() },
             Self::Artist => format!("Artist {arrow}"),
             Self::Album => format!("Album {arrow}"),
             Self::TrackNo => format!("Track {arrow}"),
@@ -837,6 +843,59 @@ struct Shell {
     tape_scrub_haptic_accum: f32,
     tape_scrub_streaming: bool,
     tape_vol_dragging: bool,
+    #[cfg(windows)]
+    gamepad: crate::win_gamepad::GamepadHost,
+    #[cfg(windows)]
+    gamepad_snap: crate::win_gamepad::GamepadSnapshot,
+    #[cfg(windows)]
+    gamepad_mode: bool,
+    #[cfg(windows)]
+    gamepad_prev_buttons: u32,
+    #[cfg(windows)]
+    gamepad_nav_dir: Option<GamepadDir>,
+    #[cfg(windows)]
+    gamepad_nav_next: f64,
+    #[cfg(windows)]
+    gamepad_vol_accum: f32,
+    #[cfg(windows)]
+    gamepad_seek_cooldown: f64,
+    #[cfg(windows)]
+    gamepad_circle_hold: f32,
+    #[cfg(windows)]
+    gamepad_circle_consumed: bool,
+    #[cfg(windows)]
+    gamepad_lightbar_sync: bool,
+    #[cfg(windows)]
+    gamepad_haptics: bool,
+    #[cfg(windows)]
+    gamepad_confirm_pending: bool,
+    #[cfg(windows)]
+    gamepad_clear_focus_next: bool,
+    connect: crate::connect::ConnectHost,
+    connect_enabled: bool,
+    connect_device_id: String,
+    connect_device_name: String,
+    connect_trusted: Vec<crate::connect::TrustedPeer>,
+    connect_selected_peer: Option<String>,
+    connect_sub_tab: usize,
+    connect_peer_states: HashMap<String, crate::connect::RemotePlaybackState>,
+    connect_peer_covers: HashMap<String, (String, TextureHandle)>,
+    connect_peer_lib: Vec<crate::connect::RemoteLibraryItem>,
+    connect_peer_lib_query: String,
+    connect_peer_lib_loaded_for: Option<(String, String)>,
+    connect_manual_ip: String,
+    connect_manual_open: bool,
+    connect_consent_queue: std::collections::VecDeque<crate::connect::IncomingConsent>,
+    connect_active_output: Option<(String, String, String, u16)>,
+    connect_incoming_cast: Option<IncomingCastSession>,
+    connect_send_picker: Option<(Vec<usize>, String)>,
+    connect_quick_share_filter: String,
+    connect_quick_share_mode: usize,
+    connect_last_poll: f64,
+    connect_last_state_push: f64,
+    connect_last_lib_rev: u64,
+    connect_precast_sent: Option<(usize, usize)>,
+    connect_end: f32,
 }
 impl Shell {
     fn new(ctx: &Context, lib: &Library, opts: &mut Options) -> Self {
@@ -965,6 +1024,56 @@ impl Shell {
         );
         #[cfg(windows)]
         let win_media = crate::win_media::MediaBridge::start(media_wake.clone());
+        #[cfg(windows)]
+        let gamepad_lightbar_sync = saved["gamepad_lightbar_sync"].as_bool().unwrap_or(true);
+        #[cfg(windows)]
+        let gamepad_haptics = saved["gamepad_haptics"].as_bool().unwrap_or(true);
+        #[cfg(windows)]
+        let gamepad =
+            crate::win_gamepad::GamepadHost::start(gamepad_lightbar_sync, gamepad_haptics);
+        let connect_enabled = saved["connect_enabled"].as_bool().unwrap_or(true);
+        let connect_device_id = saved["connect_device_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(crate::connect::generate_device_id);
+        let connect_device_name = saved["connect_device_name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(crate::connect::local_device_name);
+        let connect_trusted: Vec<crate::connect::TrustedPeer> = saved["connect_trusted"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(crate::connect::TrustedPeer::from_json)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let preview_mode = std::env::var_os("WM_PREVIEW").is_some();
+        let connect_save_dir = saved_folders
+            .first()
+            .cloned()
+            .unwrap_or_else(|| lib.folder.join("Music"))
+            .join("Walkman Connect");
+        let connect_wake_ctx = ctx.clone();
+        let connect = crate::connect::ConnectHost::start(
+            crate::connect::ConnectConfig {
+                device_id: connect_device_id.clone(),
+                device_name: connect_device_name.clone(),
+                enabled: connect_enabled && !preview_mode,
+                trusted_peers: connect_trusted.clone(),
+                save_dir: connect_save_dir,
+                cast_cache_dir: lib.folder.join("cast_cache"),
+                tcp_port: if preview_mode {
+                    0
+                } else {
+                    crate::connect::DEFAULT_TCP_PORT
+                },
+                enable_udp_discovery: !preview_mode,
+            },
+            Arc::new(move || connect_wake_ctx.request_repaint()),
+        );
         Self {
             ready: saved["setup"].as_bool().unwrap_or(false),
             wide: false,
@@ -1100,8 +1209,8 @@ impl Shell {
             group: ("album", String::new()),
             lists: serde_json::from_value(saved["lists"].clone()).unwrap_or_default(),
             counts: None,
-            sort: SortMode::Added,
-            sort_desc: true,
+            sort: SortMode::Title,
+            sort_desc: false,
             audio_filter: AudioFilter::All,
             search: String::new(),
             searching: false,
@@ -1180,6 +1289,59 @@ impl Shell {
             tape_scrub_haptic_accum: 0.0,
             tape_scrub_streaming: false,
             tape_vol_dragging: false,
+            #[cfg(windows)]
+            gamepad,
+            #[cfg(windows)]
+            gamepad_snap: Default::default(),
+            #[cfg(windows)]
+            gamepad_mode: false,
+            #[cfg(windows)]
+            gamepad_prev_buttons: 0,
+            #[cfg(windows)]
+            gamepad_nav_dir: None,
+            #[cfg(windows)]
+            gamepad_nav_next: 0.0,
+            #[cfg(windows)]
+            gamepad_vol_accum: 0.0,
+            #[cfg(windows)]
+            gamepad_seek_cooldown: 0.0,
+            #[cfg(windows)]
+            gamepad_circle_hold: 0.0,
+            #[cfg(windows)]
+            gamepad_circle_consumed: false,
+            #[cfg(windows)]
+            gamepad_lightbar_sync,
+            #[cfg(windows)]
+            gamepad_haptics,
+            #[cfg(windows)]
+            gamepad_confirm_pending: false,
+            #[cfg(windows)]
+            gamepad_clear_focus_next: false,
+            connect,
+            connect_enabled,
+            connect_device_id,
+            connect_device_name,
+            connect_trusted,
+            connect_selected_peer: None,
+            connect_sub_tab: 0,
+            connect_peer_states: HashMap::new(),
+            connect_peer_covers: HashMap::new(),
+            connect_peer_lib: Vec::new(),
+            connect_peer_lib_query: String::new(),
+            connect_peer_lib_loaded_for: None,
+            connect_manual_ip: String::new(),
+            connect_manual_open: false,
+            connect_consent_queue: Default::default(),
+            connect_active_output: None,
+            connect_incoming_cast: None,
+            connect_send_picker: None,
+            connect_quick_share_filter: String::new(),
+            connect_quick_share_mode: 0,
+            connect_last_poll: -10.0,
+            connect_last_state_push: -10.0,
+            connect_last_lib_rev: 0,
+            connect_precast_sent: None,
+            connect_end: 620.0,
         }
     }
 }
@@ -1230,6 +1392,10 @@ impl App {
         self.manual_until = 0.;
         self.shell.drag = false;
         self.shell.searching = false;
+        #[cfg(windows)]
+        {
+            self.shell.gamepad_clear_focus_next = true;
+        }
         self.entered();
     }
     fn open_sound(&mut self, tab: usize) {
@@ -1413,6 +1579,7 @@ impl App {
     }
     fn tasks(&mut self, ctx: &Context) {
         self.pump_fonts(ctx);
+        self.pump_connect(ctx);
         if self.shell.artist_art.poll() {
             ctx.request_repaint();
         }
@@ -1851,6 +2018,8 @@ impl App {
     fn navigation(&mut self, ctx: &Context) {
         self.tasks(ctx);
         self.tape_handle_keys(ctx);
+        #[cfg(windows)]
+        self.pump_gamepad(ctx);
         if PC {
             if self.shell.pending_fullscreen_frames == 0 {
                 if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
@@ -2062,6 +2231,7 @@ impl App {
             || self.shell.artist_picker.is_some()
             || self.shell.sort_modal.is_some()
             || self.shell.update_modal
+            || !self.shell.connect_consent_queue.is_empty()
             || quit_m
             || nc_opt
     }
@@ -2197,6 +2367,16 @@ impl App {
         self.shell.modal_t = 0.0;
     }
     fn dismiss_modal(&mut self) {
+        if let Some(req) = self.shell.connect_consent_queue.pop_front() {
+            self.shell
+                .connect
+                .respond_consent(req.request_id, crate::connect::ConsentDecision::Decline);
+            if self.shell.connect_consent_queue.is_empty() && !self.has_modal() {
+                self.shell.modal_closing = false;
+                self.shell.modal_t = 0.0;
+            }
+            return;
+        }
         if self.has_modal() {
             #[cfg(any(windows, target_os = "android"))]
             if self.shell.nc_opt_modal && self.shell.nc_opt_running {
@@ -2499,6 +2679,7 @@ impl App {
                     Sound => self.sound(&body),
                     Output => self.choose_output(&body),
                     Tape => self.tape(&body),
+                    Connect => self.connect_page(&body),
                     _ => {}
                 }
             }
@@ -2814,6 +2995,7 @@ impl App {
                 Headphones | Effects | Sound => "Sound",
                 Info => "Song information",
                 Output => "Choose output",
+                Connect => "Walkman Connect",
                 Menu => {
                     if self.shell.menu == Lyrics {
                         "Lyrics options"
@@ -2854,5 +3036,471 @@ impl App {
         } else if matches!(page, Lyrics | Info | Spectrum) {
             self.more(c, 330., page)
         }
+    }
+
+    #[cfg(windows)]
+    fn pump_gamepad(&mut self, ctx: &Context) {
+        use crate::win_gamepad::btn;
+
+        let preview = std::env::var_os("WM_PREVIEW").is_some();
+        let focused = !preview
+            && ctx.input(|i| {
+                i.viewport().focused == Some(true) && i.viewport().minimized != Some(true)
+            });
+        self.shell.gamepad.set_window_focused(focused);
+        self.shell.gamepad.set_preferences(
+            self.shell.gamepad_lightbar_sync,
+            self.shell.gamepad_haptics,
+        );
+
+        let snap = self.shell.gamepad.snapshot();
+        self.shell.gamepad_snap = snap;
+
+        if self.shell.gamepad_clear_focus_next {
+            self.shell.gamepad_clear_focus_next = false;
+            gamepad_clear_focus(ctx);
+        }
+
+        // Strict game-safe guard: ignore controller completely when unfocused, minimized, or disconnected.
+        if !focused || !snap.connected {
+            self.shell.gamepad_prev_buttons = 0;
+            self.shell.gamepad_nav_dir = None;
+            self.shell.gamepad_circle_hold = 0.0;
+            self.shell.gamepad_circle_consumed = false;
+            self.shell.gamepad_confirm_pending = false;
+            if !snap.connected {
+                self.shell.gamepad_mode = false;
+            }
+            gamepad_begin_frame(ctx, false, false);
+            return;
+        }
+
+        // Auto-hide focus ring & PlayStation HUD immediately when user moves or clicks the mouse.
+        let mouse_used = ctx.input(|i| {
+            i.pointer.delta().length() > 6.0 || i.pointer.primary_pressed()
+        });
+        if mouse_used {
+            self.shell.gamepad_mode = false;
+        }
+        if snap.any_active_input() {
+            self.shell.gamepad_mode = true;
+            self.shell.last_input = self.time;
+        }
+
+        // Dynamic album-art LED lightbar sync (subtle Walkman luxury glow)
+        if self.shell.gamepad_lightbar_sync {
+            let rgb = if self.has_session && !self.lib.songs.is_empty() {
+                let cp = self.song().cover.clone();
+                let (_, cols) = self.lib.cover(ctx, &cp);
+                let c = cols[0];
+                let scale = if self.is_playing() { 0.85f32 } else { 0.42f32 };
+                [
+                    ((c.r() as f32 * scale).clamp(18.0, 255.0)) as u8,
+                    ((c.g() as f32 * scale).clamp(14.0, 255.0)) as u8,
+                    ((c.b() as f32 * scale).clamp(10.0, 255.0)) as u8,
+                ]
+            } else {
+                // Walkman Signature Gold
+                [215, 178, 108]
+            };
+            self.shell.gamepad.set_lightbar_rgb(rgb);
+        }
+
+        let dt = ctx.input(|i| i.stable_dt.clamp(0.001, 0.05));
+        let prev = self.shell.gamepad_prev_buttons;
+        let pressed = snap.buttons & !prev;
+        let released = prev & !snap.buttons;
+        self.shell.gamepad_prev_buttons = snap.buttons;
+
+        // Keep polling smoothly while focused with a connected controller.
+        ctx.request_repaint_after(Duration::from_millis(if self.shell.gamepad_mode {
+            16
+        } else {
+            64
+        }));
+
+        if self.shell.quit_outro.is_some() || self.shell.intro.is_some() {
+            gamepad_begin_frame(ctx, false, false);
+            return;
+        }
+
+        // CREATE / SHARE: Toggle Fullscreen / Windowed (F11)
+        if (pressed & btn::SHARE) != 0 {
+            self.shell.pending_fullscreen_frames = 0;
+            let next = !self.shell.fullscreen;
+            self.shell.fullscreen = next;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(next));
+            self.shell.gamepad.trigger_haptic_tick(34);
+        }
+
+        // OPTIONS: Toggle Settings
+        if (pressed & btn::OPTIONS) != 0 && self.page != Welcome {
+            if self.has_modal() {
+                self.dismiss_modal();
+            } else if self.page == Settings {
+                self.back();
+            } else {
+                self.goto(Settings);
+            }
+            self.shell.gamepad.trigger_haptic_tick(36);
+        }
+
+        // Global Media Controls (Triangle = Play/Pause, Square = Favorite, L1/R1 = Prev/Next,
+        // Touchpad = Lyrics/Now Playing, L3 = Shuffle, R3 = Repeat)
+        if self.page != Welcome {
+            if (pressed & btn::TRIANGLE) != 0 {
+                self.toggle();
+                self.shell.gamepad.trigger_haptic_tick(52);
+            }
+            if (pressed & btn::SQUARE) != 0 && !self.lib.songs.is_empty() {
+                let fav = !self.lib.songs[self.id].favorite;
+                self.lib.songs[self.id].favorite = fav;
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                self.save();
+                self.notice(if fav {
+                    "Added to Favorites"
+                } else {
+                    "Removed from Favorites"
+                });
+                self.shell.gamepad.trigger_haptic_tick(42);
+            }
+            if (pressed & btn::L1) != 0 {
+                self.step("prev");
+                self.shell.gamepad.trigger_haptic_tick(44);
+            }
+            if (pressed & btn::R1) != 0 {
+                self.step("next");
+                self.shell.gamepad.trigger_haptic_tick(44);
+            }
+            if (pressed & btn::TOUCHPAD) != 0 {
+                if self.has_modal() {
+                    self.dismiss_modal();
+                } else if matches!(self.page, Now | Lyrics) {
+                    self.toggle_lyrics();
+                } else {
+                    self.goto(Now);
+                }
+                self.shell.gamepad.trigger_haptic_tick(34);
+            }
+            if (pressed & btn::L3) != 0 && !self.lib.songs.is_empty() {
+                self.q = self.queue.update(&json!({"op": "shuffle"}));
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+                self.notice(if self.q["shuffled"] == true {
+                    "Shuffle: On"
+                } else {
+                    "Shuffle: Off"
+                });
+                self.shell.gamepad.trigger_haptic_tick(34);
+            }
+            if (pressed & btn::R3) != 0 && !self.lib.songs.is_empty() {
+                self.q = self.queue.update(&json!({"op": "repeat"}));
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+                let mode = match self.q["repeat"].as_u64().unwrap_or(0) {
+                    1 => "Repeat: All",
+                    2 => "Repeat: One",
+                    _ => "Repeat: Off",
+                };
+                self.notice(mode);
+                self.shell.gamepad.trigger_haptic_tick(34);
+            }
+
+            // Analog L2 / R2 smooth progressive Volume control
+            let vol_delta = (snap.r2 * snap.r2 - snap.l2 * snap.l2) * 64.0 * dt;
+            if vol_delta.abs() > 0.001 {
+                self.shell.gamepad_vol_accum += vol_delta;
+                let steps = self.shell.gamepad_vol_accum.trunc() as i32;
+                if steps != 0 {
+                    self.shell.gamepad_vol_accum -= steps as f32;
+                    let cur = self.volume() as i32;
+                    let next = (cur + steps).clamp(0, self.shell.ceiling as i32) as u8;
+                    if next != self.volume() {
+                        self.set_volume(next);
+                    }
+                }
+            } else {
+                self.shell.gamepad_vol_accum = 0.0;
+            }
+
+            // Right Stick Up / Down: smooth analog scrolling
+            if snap.ry.abs() > 0.16 {
+                let scroll_step = snap.ry * snap.ry.abs() * 540.0 * dt;
+                if self.has_modal() {
+                    let base = self
+                        .shell
+                        .scroll_dev
+                        .target
+                        .unwrap_or(self.shell.scroll_dev.offset);
+                    self.shell.scroll_dev.target = Some((base + scroll_step).max(0.0));
+                } else if self.page == Lyrics {
+                    self.manual_until = self.time + 3.2;
+                    let base = self
+                        .shell
+                        .scroll_lyric
+                        .target
+                        .unwrap_or(self.lyric_scroll);
+                    self.shell.scroll_lyric.target = Some((base + scroll_step).max(0.0));
+                } else {
+                    let base = self.shell.scroll_main.target.unwrap_or(self.scroll);
+                    self.shell.scroll_main.target = Some((base + scroll_step).max(0.0));
+                }
+            }
+
+            // Right Stick Left / Right: Seek ±5 s
+            if snap.rx.abs() > 0.62
+                && !self.idle_session()
+                && !self.lib.songs.is_empty()
+                && self.time >= self.shell.gamepad_seek_cooldown
+            {
+                let step_s = if snap.rx > 0.0 { 5.0 } else { -5.0 };
+                self.jump(self.position + step_s);
+                self.shell.gamepad_seek_cooldown = self.time + 0.30;
+                self.shell.gamepad.trigger_haptic_tick(28);
+            }
+        }
+
+        // Circle (○): Tap = Back / Close Modal; Hold ≥ 0.65 s on Home = Quit Walkman? modal
+        let circle_down = (snap.buttons & btn::CIRCLE) != 0;
+        if (pressed & btn::CIRCLE) != 0 {
+            self.shell.gamepad_circle_hold = 0.0;
+            self.shell.gamepad_circle_consumed = false;
+        }
+        if circle_down && !self.shell.gamepad_circle_consumed {
+            self.shell.gamepad_circle_hold += dt;
+            if self.page == Home
+                && !self.has_modal()
+                && !self.shell.searching
+                && self.shell.gamepad_circle_hold >= 0.65
+            {
+                self.shell.gamepad_circle_consumed = true;
+                self.open_quit_modal();
+                self.shell.gamepad.trigger_haptic_tick(62);
+            }
+        }
+        if (released & btn::CIRCLE) != 0 {
+            if !self.shell.gamepad_circle_consumed && self.shell.gamepad_circle_hold < 0.45 {
+                if self.shell.searching {
+                    self.shell.searching = false;
+                    self.shell.search.clear();
+                    ctx.memory_mut(|m| m.stop_text_input());
+                } else if self.has_modal() {
+                    if !matches!(
+                        self.shell.update_status,
+                        crate::updater::UpdateState::Downloading { .. }
+                    ) {
+                        self.dismiss_modal();
+                    }
+                } else if self.shell.preset_renaming.is_some() {
+                    self.shell.preset_renaming = None;
+                    ctx.memory_mut(|m| m.stop_text_input());
+                } else if self.shell.preset_detail.is_some() {
+                    self.shell.preset_detail = None;
+                } else if self.shell.preset_modal {
+                    self.shell.preset_modal = false;
+                } else if !matches!(self.page, Home | Welcome) {
+                    self.back();
+                }
+                self.shell.gamepad.trigger_haptic_tick(30);
+            }
+            self.shell.gamepad_circle_hold = 0.0;
+            self.shell.gamepad_circle_consumed = false;
+        }
+
+        // 2D Spatial Navigation via D-Pad & Left Stick with ergonomic repeat
+        let raw_dir = if (snap.buttons & btn::DPAD_UP) != 0 || snap.ly < -0.55 {
+            Some(GamepadDir::Up)
+        } else if (snap.buttons & btn::DPAD_DOWN) != 0 || snap.ly > 0.55 {
+            Some(GamepadDir::Down)
+        } else if (snap.buttons & btn::DPAD_LEFT) != 0 || snap.lx < -0.55 {
+            Some(GamepadDir::Left)
+        } else if (snap.buttons & btn::DPAD_RIGHT) != 0 || snap.lx > 0.55 {
+            Some(GamepadDir::Right)
+        } else {
+            None
+        };
+
+        let mut step_dir = None;
+        if let Some(d) = raw_dir {
+            if self.shell.gamepad_nav_dir != Some(d) {
+                self.shell.gamepad_nav_dir = Some(d);
+                self.shell.gamepad_nav_next = self.time + 0.34;
+                step_dir = Some(d);
+            } else if self.time >= self.shell.gamepad_nav_next {
+                self.shell.gamepad_nav_next = self.time + 0.11;
+                step_dir = Some(d);
+            }
+        } else {
+            self.shell.gamepad_nav_dir = None;
+        }
+
+        let cross_pressed = (pressed & btn::CROSS) != 0;
+        if cross_pressed {
+            self.shell.gamepad.trigger_haptic_tick(46);
+            self.shell.gamepad_confirm_pending = true;
+        }
+
+        gamepad_begin_frame(ctx, self.shell.gamepad_mode, cross_pressed);
+
+        if let Some(d) = step_dir {
+            if let Some(rect) = gamepad_step_focus(ctx, d) {
+                self.shell.gamepad.trigger_haptic_tick(22);
+                // Auto-scroll focused lists when stepping near top/bottom viewport edges
+                let sr = ctx.screen_rect();
+                if d == GamepadDir::Down && rect.bottom() > sr.bottom() - 120.0 {
+                    let nudge = (rect.bottom() - (sr.bottom() - 120.0)).max(56.0);
+                    if self.has_modal() {
+                        let base = self.shell.scroll_dev.target.unwrap_or(self.shell.scroll_dev.offset);
+                        self.shell.scroll_dev.target = Some(base + nudge);
+                    } else {
+                        let base = self.shell.scroll_main.target.unwrap_or(self.scroll);
+                        self.shell.scroll_main.target = Some(base + nudge);
+                    }
+                } else if d == GamepadDir::Up && rect.top() < sr.top() + 135.0 {
+                    let nudge = ((sr.top() + 135.0) - rect.top()).max(56.0);
+                    if self.has_modal() {
+                        let base = self.shell.scroll_dev.target.unwrap_or(self.shell.scroll_dev.offset);
+                        self.shell.scroll_dev.target = Some((base - nudge).max(0.0));
+                    } else {
+                        let base = self.shell.scroll_main.target.unwrap_or(self.scroll);
+                        self.shell.scroll_main.target = Some((base - nudge).max(0.0));
+                    }
+                }
+            } else if matches!(d, GamepadDir::Up | GamepadDir::Down) {
+                // At top/bottom edge of visible items: scroll smoothly so off-screen rows enter focus!
+                let nudge = if d == GamepadDir::Down { 110.0 } else { -110.0 };
+                if self.has_modal() {
+                    let base = self.shell.scroll_dev.target.unwrap_or(self.shell.scroll_dev.offset);
+                    self.shell.scroll_dev.target = Some((base + nudge).max(0.0));
+                } else {
+                    let base = self.shell.scroll_main.target.unwrap_or(self.scroll);
+                    self.shell.scroll_main.target = Some((base + nudge).max(0.0));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn render_gamepad_hud(&self, ctx: &Context, screen: Rect) {
+        if !self.shell.gamepad_mode
+            || !self.shell.gamepad_snap.connected
+            || self.shell.intro.is_some()
+            || self.shell.quit_outro.is_some()
+            || screen.width() < 460.0
+        {
+            return;
+        }
+        let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("wm-gp-hud")));
+        let snap = self.shell.gamepad_snap;
+        let model_tag = match (snap.model, snap.battery_pct) {
+            (Some(m), Some(pct)) => format!(
+                "{} · {}%{}",
+                m.display_name(),
+                pct,
+                if snap.charging { " ⚡" } else { "" }
+            ),
+            (Some(m), None) => m.display_name().to_owned(),
+            _ => "Controller".to_owned(),
+        };
+
+        let items: &[(Option<u8>, &str, &str)] = if self.has_modal() {
+            &[
+                (Some(0), "", "Select"),
+                (Some(1), "", "Close"),
+                (None, "R-Stick", "Scroll"),
+            ]
+        } else {
+            &[
+                (Some(0), "", "Select"),
+                (Some(1), "", if self.page == Home { "Hold Quit" } else { "Back" }),
+                (Some(2), "", "Play/Pause"),
+                (Some(3), "", "Fav"),
+                (None, "L1/R1", "Track"),
+                (None, "L2/R2", "Vol"),
+                (None, "R-Stick", "Scroll"),
+            ]
+        };
+
+        let font_lbl = FontId::new(11.5, FontFamily::Name("SST Medium".into()));
+        let font_key = FontId::new(10.5, FontFamily::Name("SST Bold".into()));
+        let badge_g = painter.layout_no_wrap(model_tag, font_key.clone(), GOLD);
+
+        // Measure total capsule width
+        let mut total_w = 18.0f32;
+        let mut layouts = Vec::with_capacity(items.len());
+        for &(glyph, key_txt, lbl) in items {
+            let kg = if glyph.is_none() {
+                Some(painter.layout_no_wrap(key_txt.to_owned(), font_key.clone(), WHITE))
+            } else {
+                None
+            };
+            let lg = painter.layout_no_wrap(lbl.to_owned(), font_lbl.clone(), rgba(215));
+            let iw = if let Some(ref k) = kg {
+                k.size().x + 12.0 + 6.0 + lg.size().x + 14.0
+            } else {
+                18.0 + 6.0 + lg.size().x + 14.0
+            };
+            total_w += iw;
+            layouts.push((glyph, kg, lg, iw));
+        }
+        total_w += 10.0 + badge_g.size().x + 18.0;
+        let cap_h = 30.0;
+        let cap_w = total_w.min(screen.width() - 24.0);
+        let cap_rect = Rect::from_center_size(
+            pos2(screen.center().x, screen.bottom() - 22.0),
+            vec2(cap_w, cap_h),
+        );
+
+        painter.rect_filled(
+            cap_rect.expand(2.0).translate(vec2(0.0, 2.0)),
+            17.0,
+            Color32::from_black_alpha(115),
+        );
+        painter.rect_filled(cap_rect, 15.0, Color32::from_rgba_unmultiplied(14, 15, 20, 232));
+        painter.rect_stroke(
+            cap_rect,
+            15.0,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 206, 121, 92)),
+            StrokeKind::Inside,
+        );
+
+        let cy = cap_rect.center().y;
+        let mut x = cap_rect.left() + 14.0;
+        for (glyph, kg, lg, iw) in layouts {
+            if x + iw > cap_rect.right() - badge_g.size().x - 24.0 {
+                break;
+            }
+            if let Some(gkind) = glyph {
+                draw_ps_glyph(&painter, pos2(x + 9.0, cy), 8.5, gkind);
+                let tx = x + 23.0;
+                painter.galley(pos2(tx, cy - lg.size().y * 0.5), lg, WHITE);
+            } else if let Some(k) = kg {
+                let kw = k.size().x + 10.0;
+                let kr = Rect::from_min_size(pos2(x, cy - 8.5), vec2(kw, 17.0));
+                painter.rect_filled(kr, 5.0, Color32::from_rgb(32, 34, 42));
+                painter.rect_stroke(kr, 5.0, Stroke::new(0.8_f32, rgba(56)), StrokeKind::Inside);
+                painter.galley(
+                    pos2(kr.center().x - k.size().x * 0.5, cy - k.size().y * 0.5),
+                    k,
+                    WHITE,
+                );
+                let tx = x + kw + 6.0;
+                painter.galley(pos2(tx, cy - lg.size().y * 0.5), lg, WHITE);
+            }
+            x += iw;
+        }
+
+        // Right-aligned model + battery pill separator & status
+        let sep_x = cap_rect.right() - badge_g.size().x - 22.0;
+        painter.line_segment(
+            [pos2(sep_x, cy - 7.0), pos2(sep_x, cy + 7.0)],
+            Stroke::new(1.0_f32, rgba(46)),
+        );
+        painter.galley(
+            pos2(sep_x + 10.0, cy - badge_g.size().y * 0.5),
+            badge_g,
+            GOLD,
+        );
     }
 }

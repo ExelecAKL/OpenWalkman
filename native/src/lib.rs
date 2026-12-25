@@ -7,6 +7,7 @@ mod app;
 mod artist_art;
 mod artwork;
 mod audio_ring;
+mod connect;
 #[cfg(any(windows, target_os = "linux"))]
 mod disc;
 mod draw;
@@ -16,6 +17,8 @@ mod dsp;
 mod asio;
 #[cfg(windows)]
 mod exclusive;
+#[cfg(windows)]
+mod win_gamepad;
 #[cfg(windows)]
 mod win_media;
 #[cfg(windows)]

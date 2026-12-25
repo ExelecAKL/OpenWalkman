@@ -391,6 +391,22 @@ impl App {
             ],
         };
         entries.retain(|e| e.4 != 0 || e.3 != origin);
+        if matches!(origin, Home | Library | Now) {
+            let conn_hint = if let Some((_, ref name, _, _)) = self.shell.connect_active_output {
+                format!("On {name}")
+            } else {
+                let n = self.shell.connect.peers().len();
+                if n > 0 {
+                    format!("{n} nearby")
+                } else {
+                    "Offline LAN".into()
+                }
+            };
+            entries.insert(
+                0,
+                ("__connect__", "Walkman Connect", conn_hint, Connect, 0),
+            );
+        }
         if PC && matches!(origin, Home | Library | Now) {
             entries.push(("btn_music_library_filter_albums_normal", "Discman (Audio CD)", String::new(), Disc, 0));
         }
@@ -412,6 +428,15 @@ impl App {
             };
             if ico == "__settings__" {
                 self.symbol(c, 34., y + row * 0.5, Settings, ink, feel.glow);
+            } else if ico == "__connect__" {
+                self.draw_connect_icon(
+                    c,
+                    34.,
+                    y + row * 0.5,
+                    ink,
+                    feel.glow,
+                    self.shell.connect_active_output.is_some(),
+                );
             } else {
                 self.glow_icon(
                     c,
@@ -1943,6 +1968,8 @@ impl App {
         } {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             self.render_quit_modal(&mc);
+        } else if !self.shell.connect_consent_queue.is_empty() {
+            self.render_connect_consent_modal(&mc);
         } else if self.shell.update_modal {
             self.render_update_modal(&mc);
         } else if let Some(sort_page) = self.shell.sort_modal {
@@ -2499,8 +2526,8 @@ impl App {
 
         let cw = 328.;
         let cx = (360. - cw) * 0.5;
-        let row_h = 44.;
-        let item_count = 7 + usize::from(has_extra);
+        let row_h = 42.;
+        let item_count = 8 + usize::from(has_extra);
         let ch = 88. + item_count as f32 * row_h + 14.;
         let cy = ((c.h - ch) * 0.5).max(16.);
         let card = Self::draw_modal_card(c, cx, cy, cw, ch);
@@ -2626,6 +2653,7 @@ impl App {
                 Some("btn_music_library_filter_albums_normal"),
                 false,
             ),
+            (9, "Send to nearby Walkman", Some("__connect__"), false),
             (6, "Detailed information of the song", None, false),
         ];
         if in_queue {
@@ -2656,7 +2684,7 @@ impl App {
             rc.bloom = rc.p.clone();
             rc.fade(row_u);
             let ry = cy + 86. + i as f32 * row_h;
-            if code >= 7 {
+            if matches!(code, 7 | 8) {
                 rc.hairline_h(cx + 16., ry, cw - 32., 30);
             }
             let feel = rc.feel(
@@ -2668,7 +2696,7 @@ impl App {
                 GOLD,
             );
             rc.surface_glow(cx + 8., ry + row_h * 0.5, cw - 16., row_h, feel, false, GOLD);
-            let danger = code >= 7;
+            let danger = matches!(code, 7 | 8);
             let base_col = if danger {
                 Color32::from_rgb(240, 146, 136)
             } else if gold_hint {
@@ -2684,8 +2712,12 @@ impl App {
             let ix = cx + 30.;
             let iy = ry + row_h * 0.5;
             if let Some(icon_name) = icon_opt {
-                let sz = if code == 3 { 28. } else { 20. };
-                self.glow_icon(&rc, icon_name, ix, iy, sz, sz, ink, GOLD, feel.glow);
+                if icon_name == "__connect__" {
+                    self.draw_connect_icon(&rc, ix, iy, ink, feel.glow, false);
+                } else {
+                    let sz = if code == 3 { 28. } else { 20. };
+                    self.glow_icon(&rc, icon_name, ix, iy, sz, sz, ink, GOLD, feel.glow);
+                }
             } else {
                 // Crisp Walkman "(i)" info emblem
                 if feel.glow > 0.02 {
@@ -2788,6 +2820,10 @@ impl App {
                     self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
                     self.save();
                     self.notice("Removed from playlist");
+                }
+                9 => {
+                    self.dismiss_modal();
+                    self.start_connect_send_tracks(vec![song_id], title);
                 }
                 _ => self.dismiss_modal(),
             }
@@ -3110,7 +3146,7 @@ impl App {
         let cw = 316.;
         let cx = (360. - cw) * 0.5;
         let row_h = 46.;
-        let ch = 80. + 4. * row_h + 12.;
+        let ch = 80. + 5. * row_h + 12.;
         let cy = ((c.h - ch) * 0.5).max(20.);
         let card = Self::draw_modal_card(c, cx, cy, cw, ch);
 
@@ -3164,6 +3200,7 @@ impl App {
         let items = [
             (0u8, "Play Next", "btn_audio_next_track_normal", false),
             (1, "Add to Play Queue", "btn_listsort_handle_normal", false),
+            (4, "Send to nearby Walkman", "__connect__", false),
             (
                 2,
                 "Rename playlist",
@@ -3197,7 +3234,11 @@ impl App {
             } else {
                 mix(Color32::from_gray(236), GOLD, feel.glow * 0.85)
             };
-            self.glow_icon(c, icon, cx + 30., ry + row_h * 0.5, 20., 20., ink, GOLD, feel.glow);
+            if icon == "__connect__" {
+                self.draw_connect_icon(c, cx + 30., ry + row_h * 0.5, ink, feel.glow, false);
+            } else {
+                self.glow_icon(c, icon, cx + 30., ry + row_h * 0.5, 20., 20., ink, GOLD, feel.glow);
+            }
             c.weight("SST Medium").glow_label(
                 cx + 54. + feel.hover * 1.5,
                 ry + row_h * 0.5,
@@ -3257,6 +3298,11 @@ impl App {
                     self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
                     self.save();
                     self.notice(format!("Deleted {removed}"));
+                }
+                4 => {
+                    self.dismiss_modal();
+                    let ids = self.resolve_playlist_ids(list_idx);
+                    self.start_connect_send_tracks(ids, name);
                 }
                 _ => self.dismiss_modal(),
             }

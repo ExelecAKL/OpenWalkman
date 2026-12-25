@@ -118,14 +118,75 @@ impl Song {
     }
 }
 
+/// Extracts the true 1:1 center square from non-square album artwork (e.g. 16:9 YouTube
+/// `1280x720` thumbnails with side pillarboxes or 4:3 `480x360` thumbnails with black top/bottom
+/// letterboxes) while leaving already-square album covers 100% untouched.
+pub(crate) fn crop_square_cover(im: image::DynamicImage) -> image::DynamicImage {
+    let (w, h) = (im.width(), im.height());
+    if w == 0 || h == 0 || w == h {
+        return im;
+    }
+    if w > h {
+        let mut top_trim = 0u32;
+        let mut bot_trim = 0u32;
+        // Detect YouTube 4:3 letterboxed thumbnails (e.g. 480x360 with ~45 px black bars top/bottom)
+        let aspect = w as f32 / h as f32;
+        if (1.20..=1.48).contains(&aspect) && h >= 80 {
+            let rgb = im.to_rgb8();
+            let max_bar = h / 4;
+            let row_is_black = |y: u32| -> bool {
+                let mut dark = 0u32;
+                let step = (w / 32).max(1);
+                let mut total = 0u32;
+                let mut x = 0;
+                while x < w {
+                    let p = rgb.get_pixel(x, y).0;
+                    if p[0] <= 18 && p[1] <= 18 && p[2] <= 18 {
+                        dark += 1;
+                    }
+                    total += 1;
+                    x += step;
+                }
+                total > 0 && dark * 100 >= total * 92
+            };
+            while top_trim < max_bar && row_is_black(top_trim) {
+                top_trim += 1;
+            }
+            while bot_trim < max_bar && row_is_black(h - 1 - bot_trim) {
+                bot_trim += 1;
+            }
+            // Only strip symmetric letterbox bars (>= 6% of height on BOTH top and bottom)
+            let sym = top_trim.min(bot_trim);
+            if sym * 100 >= h * 6 && h > sym * 2 + 16 {
+                top_trim = sym;
+                bot_trim = sym;
+            } else {
+                top_trim = 0;
+                bot_trim = 0;
+            }
+        }
+        let eff_h = h - top_trim - bot_trim;
+        let side = eff_h.min(w);
+        let x0 = (w - side) / 2;
+        let y0 = top_trim + (eff_h - side) / 2;
+        im.crop_imm(x0, y0, side, side)
+    } else {
+        // Portrait cover or artist image -> center square without horizontal stretch
+        let side = w;
+        let y0 = (h - side) / 2;
+        im.crop_imm(0, y0, side, side)
+    }
+}
+
 fn decode_cover(path: &Path) -> (ColorImage, [Color32; 2]) {
     let bytes = fs::read(path).unwrap_or_default();
-    let im = image::load_from_memory(&bytes).unwrap_or_else(|_| {
+    let raw = image::load_from_memory(&bytes).unwrap_or_else(|_| {
         image::load_from_memory(include_bytes!(
             "../assets/ui/ic_audio_play_substitute_jacket_no_track_picture.png"
         ))
         .unwrap()
     });
+    let im = crop_square_cover(raw);
     let mut colors = [Color32::from_rgb(72, 68, 60); 2];
     let thumb = im.thumbnail_exact(10, 10).to_rgb8();
     for (i, dest) in colors.iter_mut().enumerate() {
@@ -317,9 +378,11 @@ impl Library {
     }
 
     pub fn save(&mut self) {
+        let cast_cache = self.folder.join("cast_cache");
         let songs: Vec<_> = self
             .songs
             .iter()
+            .filter(|s| !s.path.starts_with(&cast_cache))
             .map(|s| {
                 json!({
                     "info": s.info,

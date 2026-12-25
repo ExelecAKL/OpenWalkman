@@ -1293,3 +1293,48 @@ pub fn poll_tape_rocker_event() -> Option<TapeRockerEvent> {
         _ => None,
     }
 }
+
+/// Acquires or releases Android `WifiManager.MulticastLock` for offline Walkman Connect discovery.
+pub fn set_multicast_lock(enabled: bool) {
+    let _ = java_process(|e, app_ctx, cls| {
+        e.call_static_method(
+            cls,
+            "setMulticastLock",
+            "(Landroid/content/Context;Z)V",
+            &[JValue::Object(app_ctx), JValue::Bool(u8::from(enabled))],
+        )?;
+        Ok(())
+    });
+}
+
+/// Returns the Android device model name (e.g. "Sony Xperia 1 VI").
+pub fn device_model_name() -> String {
+    java_process(|e, _, cls| {
+        let obj = e
+            .call_static_method(cls, "getDeviceModelName", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if obj.is_null() {
+            return Ok(String::new());
+        }
+        let s = JString::from(obj);
+        let text: String = e.get_string(&s)?.into();
+        Ok(text)
+    })
+    .unwrap_or_default()
+}
+
+/// Returns the active local Wi-Fi or Personal Hotspot IPv4 address on Android.
+pub fn local_ipv4() -> String {
+    java_process(|e, _, cls| {
+        let obj = e
+            .call_static_method(cls, "getLocalIpv4", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if obj.is_null() {
+            return Ok(String::new());
+        }
+        let s = JString::from(obj);
+        let text: String = e.get_string(&s)?.into();
+        Ok(text)
+    })
+    .unwrap_or_default()
+}
