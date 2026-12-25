@@ -437,7 +437,7 @@ impl App {
         self.logo(&p, center, w, la * stage_alpha);
     }
 
-    /// Solid Walkman emblem with PlayStation-clean ease-in / ease-out and a gentle, understated optical glow.
+    /// Solid Walkman emblem with PlayStation-clean ease-in / ease-out and a true Photoshop Gaussian blur duplicate below.
     fn logo(&self, p: &Painter, center: Pos2, w: f32, fade: f32) {
         if fade <= 0.002 {
             return;
@@ -447,25 +447,16 @@ impl App {
         let size = vec2(w, w * th as f32 / tw.max(1) as f32);
         let rect = Rect::from_center_size(center, size);
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
-        let tex = self.shell.header.id();
-
-        let mut back = epaint::Mesh::with_texture(self.shell.fx.id());
-        sprite_glow(
-            &mut back,
-            center,
-            w * 0.74,
-            w * 0.48,
-            add_glow(GOLD, 0.092 * a),
-        );
-        p.add(back);
-        let soft = add_glow(GOLD, 0.024 * a);
-        if soft != Color32::TRANSPARENT {
-            let r = w * 0.0065;
-            for off in [vec2(r, r), vec2(-r, r), vec2(r, -r), vec2(-r, -r)] {
-                p.image(tex, rect.translate(off), uv, soft);
-            }
+        let blur_tint = add_glow(GOLD, (0.42 * a).min(0.46));
+        if blur_tint != Color32::TRANSPARENT {
+            p.image(
+                self.shell.header_blur.tex.id(),
+                self.shell.header_blur.rect_for(rect),
+                uv,
+                blur_tint,
+            );
         }
-        p.image(tex, rect, uv, rgba((a * 255.) as u8));
+        p.image(self.shell.header.id(), rect, uv, rgba((a * 255.) as u8));
     }
 
     /// Unified Climax Reveal White Sound Pulse overlay — runs OVER the live rendering app

@@ -898,6 +898,8 @@ struct Shell {
     #[allow(dead_code)]
     mark: TextureHandle,
     header: TextureHandle,
+    header_blur: BlurredTexture,
+    text_blurs: std::sync::Arc<std::sync::Mutex<TextBlurCache>>,
     next_read: f64,
     timer: Option<f64>,
     portrait: crate::artwork::Portrait,
@@ -1365,6 +1367,20 @@ impl Shell {
                     TextureOptions::LINEAR,
                 )
             },
+            header_blur: {
+                let im = image::load_from_memory(include_bytes!("../assets/mark.png"))
+                    .unwrap()
+                    .into_rgba8();
+                build_blurred_texture(
+                    ctx,
+                    "Walkman gold",
+                    &im,
+                    im.width() as usize,
+                    im.height() as usize,
+                    0.095,
+                )
+            },
+            text_blurs: std::sync::Arc::new(std::sync::Mutex::new(TextBlurCache::default())),
             next_read: 0.,
             timer: None,
             portrait: Default::default(),
@@ -2673,6 +2689,7 @@ impl App {
             bg.clone(),
             bg.clone(),
             self.shell.fx.id(),
+            self.shell.text_blurs.clone(),
             rect,
             r,
             scale,

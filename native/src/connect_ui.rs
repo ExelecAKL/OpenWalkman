@@ -2229,17 +2229,11 @@ impl App {
 
     /// Crisp vector wireless concentric-wave icon for Walkman Connect.
     fn draw_connect_icon(&self, c: &Canvas, x: f32, y: f32, col: Color32, glow: f32, active: bool) {
-        let center = c.at(x, y);
-        if glow > 0.02 || active {
-            c.ambient_glow(
-                center,
-                22. * c.s,
-                GOLD,
-                0.16 * glow.max(if active { 0.45 } else { 0. }),
-            );
-        }
+        let g = glow.max(if active { 0.45 } else { 0. });
         let sw = 1.45 * c.s;
-        c.circle(x, y + 3.8, 2.2, col);
+        if g > 0.02 {
+            c.glow_fill_circle(x, y + 3.8, 2.2, GOLD, g * 0.75);
+        }
         for (rad, a_start, a_end) in [
             (6.2f32, -138.0f32, -42.0f32),
             (10.2f32, -142.0f32, -38.0f32),
@@ -2251,37 +2245,31 @@ impl App {
                 let v = Vec2::angled(deg.to_radians()) * (rad * c.s);
                 pts.push(c.at(x, y + 3.8) + v);
             }
+            if g > 0.02 {
+                c.glow_stroke_line(&pts, sw, GOLD, g * 0.72);
+            }
             c.p.add(Shape::line(pts, Stroke::new(sw, col)));
         }
+        c.circle(x, y + 3.8, 2.2, col);
     }
 
     /// Clean Walkman hardware silhouette for `This device` (desktop display on PC, Walkman player on Android).
     fn draw_this_device_icon(&self, c: &Canvas, x: f32, y: f32, col: Color32, glow: f32, active: bool) {
-        let center = c.at(x, y);
-        if glow > 0.02 || active {
-            c.ambient_glow(
-                center,
-                20. * c.s,
-                GOLD,
-                0.15 * glow.max(if active { 0.4 } else { 0. }),
-            );
-        }
+        let g = glow.max(if active { 0.4 } else { 0. });
         let sw = 1.45 * c.s;
         if cfg!(target_os = "android") || cfg!(target_os = "ios") {
-            c.p.rect_stroke(
-                c.rect(x - 5.8, y - 9.2, 11.6, 18.4),
-                2.4 * c.s,
-                Stroke::new(sw, col),
-                StrokeKind::Inside,
-            );
+            let body = c.rect(x - 5.8, y - 9.2, 11.6, 18.4);
+            if g > 0.02 {
+                c.glow_stroke_rect(body, 2.4 * c.s, sw, GOLD, g * 0.72);
+            }
+            c.p.rect_stroke(body, 2.4 * c.s, Stroke::new(sw, col), StrokeKind::Inside);
             c.circle(x, y + 5.8, 1.1, col);
         } else {
-            c.p.rect_stroke(
-                c.rect(x - 9.2, y - 6.8, 18.4, 12.2),
-                2.0 * c.s,
-                Stroke::new(sw, col),
-                StrokeKind::Inside,
-            );
+            let body = c.rect(x - 9.2, y - 6.8, 18.4, 12.2);
+            if g > 0.02 {
+                c.glow_stroke_rect(body, 2.0 * c.s, sw, GOLD, g * 0.72);
+            }
+            c.p.rect_stroke(body, 2.0 * c.s, Stroke::new(sw, col), StrokeKind::Inside);
             c.p.line_segment(
                 [c.at(x - 4.5, y + 7.6), c.at(x + 4.5, y + 7.6)],
                 Stroke::new(sw, col),
@@ -2844,7 +2832,7 @@ impl App {
             false,
         );
         if this_active {
-            b.ambient_glow(b.at(328., y + row_h * 0.5), 16. * b.s, GOLD, 0.25);
+            b.glow_fill_circle(328., y + row_h * 0.5, 3.8, GOLD, 0.65);
             b.circle(328., y + row_h * 0.5, 3.8, GOLD);
         }
         if this_f.clicked && casting_out && !picking_send {
@@ -2901,7 +2889,7 @@ impl App {
                 let mut disconnected = false;
                 if show_disconnect {
                     if is_active {
-                        b.ambient_glow(b.at(254., y + row_h * 0.5), 14. * b.s, GOLD, 0.25);
+                        b.glow_fill_circle(254., y + row_h * 0.5, 3.6, GOLD, 0.65);
                         b.circle(254., y + row_h * 0.5, 3.6, GOLD);
                     }
                     let dc_f = b.feel(
@@ -2928,7 +2916,7 @@ impl App {
                         self.disconnect_remote();
                     }
                 } else if is_active {
-                    b.ambient_glow(b.at(328., y + row_h * 0.5), 14. * b.s, GOLD, 0.25);
+                    b.glow_fill_circle(328., y + row_h * 0.5, 3.6, GOLD, 0.65);
                     b.circle(328., y + row_h * 0.5, 3.6, GOLD);
                 }
 

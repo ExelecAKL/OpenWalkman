@@ -129,16 +129,18 @@ impl App {
             let badge_h = 16.0;
             let badge_mid = badge_y + badge_h * 0.5;
             let mode_feel = top_c.feel(Id::new("home-mode"), badge_x - 6., 10., 64., 39., GOLD);
-            if mode_feel.glow > 0.01 {
-                top_c.ambient_ellipse(
-                    top_c.at(badge_x + 26., badge_mid),
-                    38. * top_c.s,
-                    20. * top_c.s,
-                    mix(GOLD, WHITE, 0.25 * mode_feel.impact),
-                    0.14 * mode_feel.glow,
+            let mshift = mode_feel.hover * 0.5 - mode_feel.press * 0.9 + mode_feel.bounce * 1.0;
+            if mode_feel.glow > 0.015 {
+                top_c.glow_fill_pill(
+                    badge_x - mshift,
+                    badge_y - mshift * 0.4,
+                    52. + mshift * 2.,
+                    badge_h + mshift * 0.8,
+                    3.5,
+                    mix(GOLD, WHITE, 0.20 * mode_feel.impact),
+                    0.58 * mode_feel.glow,
                 );
             }
-            let mshift = mode_feel.hover * 0.5 - mode_feel.press * 0.9 + mode_feel.bounce * 1.0;
             top_c.fill(
                 badge_x - mshift,
                 badge_y - mshift * 0.4,
@@ -181,16 +183,18 @@ impl App {
             let badge_h = 16.0;
             let badge_mid = badge_y + badge_h * 0.5;
             let mode_feel = top_c.feel(Id::new("home-mode"), 10., 6., 69., 43., GOLD);
-            if mode_feel.glow > 0.01 {
-                top_c.ambient_ellipse(
-                    top_c.at(left + 26., badge_mid),
-                    38. * top_c.s,
-                    20. * top_c.s,
-                    mix(GOLD, WHITE, 0.25 * mode_feel.impact),
-                    0.14 * mode_feel.glow,
+            let mshift = mode_feel.hover * 0.5 - mode_feel.press * 0.9 + mode_feel.bounce * 1.0;
+            if mode_feel.glow > 0.015 {
+                top_c.glow_fill_pill(
+                    left - mshift,
+                    badge_y - mshift * 0.4,
+                    52. + mshift * 2.,
+                    badge_h + mshift * 0.8,
+                    3.5,
+                    mix(GOLD, WHITE, 0.20 * mode_feel.impact),
+                    0.58 * mode_feel.glow,
                 );
             }
-            let mshift = mode_feel.hover * 0.5 - mode_feel.press * 0.9 + mode_feel.bounce * 1.0;
             top_c.fill(
                 left - mshift,
                 badge_y - mshift * 0.4,
@@ -225,12 +229,13 @@ impl App {
                 self.goto(Info)
             }
             let vol_feel = top_c.feel(Id::new("home-vol"), w - 91., 7., 41., 43., GOLD);
-            if vol_feel.glow > 0.01 {
-                top_c.ambient_glow(
+            if vol_feel.glow > 0.015 {
+                top_c.glow_stroke_circle(
                     top_c.at(w - 71., 29.),
-                    30. * top_c.s,
-                    mix(GOLD, WHITE, 0.3 * vol_feel.impact),
-                    0.16 * vol_feel.glow,
+                    16. * top_c.s,
+                    1.6 * top_c.s,
+                    mix(GOLD, WHITE, 0.22 * vol_feel.impact),
+                    0.62 * vol_feel.glow,
                 );
             }
             let hvol = self.effective_volume();
@@ -577,14 +582,8 @@ impl App {
             let half = (w - 46.) * 0.5;
             // Gold-accented "+ New playlist" pill
             let new_feel = c.feel(Id::new("new-playlist-btn"), 18., 65., half, 38., GOLD);
-            if new_feel.glow > 0.01 {
-                c.ambient_ellipse(
-                    c.at(18. + half * 0.5, 84.),
-                    (half * 0.55) * c.s,
-                    24. * c.s,
-                    GOLD,
-                    0.18 * new_feel.glow,
-                );
+            if new_feel.glow > 0.015 {
+                c.glow_fill_pill(18., 65., half, 38., 19., GOLD, 0.65 * new_feel.glow);
             }
             c.fill(
                 18.,
@@ -771,17 +770,12 @@ impl App {
                     GOLD,
                 );
                 let mg = more_feel.glow.max(feel.glow * 0.32);
-                if more_feel.glow > 0.02 {
-                    row.ambient_glow(
-                        row.at(w - 28., y + 31.),
-                        18. * row.s,
-                        GOLD,
-                        0.18 * more_feel.glow,
-                    );
-                }
                 let col = mix(rgba(162), GOLD, mg);
                 let dr = 1.65 + more_feel.hover * 0.22 - more_feel.press * 0.2;
                 for dy in [-5.4, 0., 5.4] {
+                    if more_feel.glow > 0.02 {
+                        row.glow_fill_circle(w - 28., y + 31. + dy, dr, GOLD, more_feel.glow * 0.68);
+                    }
                     row.circle(w - 28., y + 31. + dy, dr, col);
                 }
                 if more_feel.clicked {

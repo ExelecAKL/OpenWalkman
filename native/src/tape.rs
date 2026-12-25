@@ -1528,15 +1528,7 @@ impl App {
 
         // Full-viewport stage — strictly aspect-locked, zero stretching on any phone screen ratio!
         let stage_rect = Rect::from_min_max(c.at(6.0, 12.0), c.at(354.0, c.h - 14.0));
-
-        // Subtle studio ambient rim aura behind the hardware
-        c.ambient_ellipse(
-            stage_rect.center(),
-            stage_rect.width() * 0.56,
-            stage_rect.height() * 0.44,
-            skin.accent(),
-            0.12,
-        );
+        let _ = skin.accent();
 
         // Two-stage choreographed 60-120 FPS mechanical animation:
         //   Stage 1 (0.00 -> 0.45): TPS-L2 hinged navy door swings smoothly open!

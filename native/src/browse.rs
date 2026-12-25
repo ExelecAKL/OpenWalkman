@@ -52,7 +52,7 @@ impl App {
                 .ctx()
                 .animate_value_with_time(Id::new("rail-active-y"), target_y, 0.24);
             let bar_c = self.entrance(c, 9., bar_y);
-            bar_c.ambient_glow(bar_c.at(9., bar_y), 16. * bar_c.s, GOLD, 0.18);
+            bar_c.glow_fill_pill(8., bar_y - height * 0.22, 2.6, height * 0.44, 1.3, GOLD, 0.62);
             bar_c.fill(8., bar_y - height * 0.22, 2.6, height * 0.44, 1.3, GOLD);
         }
         for (i, (page, title)) in nav.into_iter().enumerate() {
@@ -72,8 +72,9 @@ impl App {
             };
             if page == Home {
                 let sc = 1. + feel.hover * 0.08 - feel.press * 0.08 + feel.bounce * 0.08;
-                rc.glow_sprite(
+                rc.glow_sprite_blurred(
                     &self.shell.header,
+                    &self.shell.header_blur,
                     29.,
                     y + height * 0.5,
                     24. * sc,
@@ -205,7 +206,7 @@ impl App {
                         }
                         if let Some(gkind) = glyph {
                             if lit {
-                                gc.ambient_glow(gc.at(25., ry), 13. * gc.s, GOLD, 0.28);
+                                gc.glow_fill_circle(25., ry, 6.2, GOLD, 0.58);
                             }
                             draw_ps_glyph(&gc.p, gc.at(25., ry), 7.2 * gc.s, gkind);
                         } else {
@@ -316,9 +317,16 @@ impl App {
             Settings => {
                 let center = c.at(x, y);
                 if glow > 0.02 {
-                    c.ambient_glow(center, 22. * c.s, GOLD, 0.16 * glow);
-                    let halo = add_glow(GOLD, 0.24 * glow);
-                    c.p.circle_stroke(center, 6.2 * c.s, Stroke::new(4.2 * c.s, halo));
+                    c.glow_stroke_circle(center, 6.2 * c.s, 1.7 * c.s, GOLD, glow * 0.82);
+                    for n in 0..8 {
+                        let d = Vec2::angled(n as f32 * std::f32::consts::TAU / 8.) * c.s;
+                        c.glow_stroke_line(
+                            &[center + d * 6., center + d * 8.6],
+                            2.2 * c.s,
+                            GOLD,
+                            glow * 0.65,
+                        );
+                    }
                 }
                 c.p.circle_stroke(center, 6.2 * c.s, Stroke::new(1.7 * c.s, col));
                 c.p.circle_stroke(center, 2.25 * c.s, Stroke::new(1.4 * c.s, col));
@@ -333,12 +341,7 @@ impl App {
             }
             Disc => {
                 if glow > 0.02 {
-                    c.ambient_glow(c.at(x, y), 22. * c.s, GOLD, 0.16 * glow);
-                    c.p.circle_stroke(
-                        c.at(x, y),
-                        7.7 * c.s,
-                        Stroke::new(4.0 * c.s, add_glow(GOLD, 0.24 * glow)),
-                    );
+                    c.glow_stroke_circle(c.at(x, y), 7.7 * c.s, 1.35 * c.s, GOLD, glow * 0.85);
                 }
                 for r in [7.7, 2.] {
                     c.p.circle_stroke(c.at(x, y), r * c.s, Stroke::new(c.s * 1.35, col));
@@ -356,16 +359,15 @@ impl App {
                 return;
             }
             _ => {
-                if glow > 0.02 {
-                    c.ambient_glow(c.at(x, y), 22. * c.s, GOLD, 0.16 * glow);
-                }
                 for i in 0..3 {
                     let a = i as f32 * 5. - 5.;
+                    let ky = y + if i == 1 { 3. } else { -2. };
                     if glow > 0.02 {
-                        c.circle(x + a, y + if i == 1 { 3. } else { -2. }, 4.2, add_glow(GOLD, 0.26 * glow));
+                        c.glow_fill_pill(x + a - 0.7, y - 7., 1.4, 14., 0.7, GOLD, glow * 0.55);
+                        c.glow_fill_circle(x + a, ky, 2., GOLD, glow * 0.72);
                     }
                     c.fill(x + a - 0.7, y - 7., 1.4, 14., 0.7, col);
-                    c.circle(x + a, y + if i == 1 { 3. } else { -2. }, 2., col)
+                    c.circle(x + a, ky, 2., col)
                 }
                 return;
             }
@@ -408,7 +410,7 @@ impl App {
         if page == Collection && self.shell.group.0 == "artist" {
             if let Some(portrait_path) = self.shell.artist_art.portrait_for(&title) {
                 let (ptex, pcols) = self.lib.cover(c.p.ctx(), &portrait_path);
-                c.ambient_glow(c.at(68., 29.), 20. * c.s, pcols[0], 0.16);
+                c.glow_fill_circle(68., 29., 15., pcols[0], 0.36);
                 c.art(&ptex, 68., 29., 30., 15.);
                 c.p.circle_stroke(
                     c.at(68., 29.),
@@ -488,13 +490,7 @@ impl App {
                             x + col * 0.5,
                             0.30,
                         );
-                        c.ambient_ellipse(
-                            c.at(focus, 77.),
-                            col * 0.62 * c.s,
-                            24. * c.s,
-                            GOLD,
-                            0.18,
-                        );
+                        c.glow_fill_pill(focus - 9., 92., 18., 1.8, 1., GOLD, 0.65);
                         c.fill(focus - 9., 92., 18., 1.8, 1., GOLD)
                     } else if feel.glow > 0.01 {
                         c.surface_glow(x, 77., col, 34., feel, false, GOLD);
@@ -675,7 +671,7 @@ impl App {
                     false,
                 );
                 if has_active_filter {
-                    c.ambient_glow(c.at(sx + sort_w - 11., top + 16.5), 9. * c.s, GOLD, 0.38);
+                    c.glow_fill_circle(sx + sort_w - 11., top + 16.5, 3.0, GOLD, 0.65);
                     c.circle(sx + sort_w - 11., top + 16.5, 3.0, GOLD);
                 }
                 if sf.clicked {
@@ -1611,7 +1607,7 @@ impl App {
                 area.surface_glow(x, y + height * 0.5, cw, height, feel, active, GOLD);
                 let row_glow = feel.glow.max(if active { 0.32 } else { 0. });
                 if active {
-                    area.ambient_glow(area.at(x + 1., y + 30.), 16. * area.s, GOLD, 0.24);
+                    area.glow_fill_pill(x, y + 16., 2., 28., 1., GOLD, 0.58);
                     area.fill(x, y + 16., 2., 28., 1., GOLD)
                 }
                 let mut left_shift = 0.;
@@ -1815,16 +1811,11 @@ impl App {
                         area.feel(Id::new(("row-more", n % 128)), w - 36., y + 6., 30., 48., GOLD);
                     let more_glow = more_feel.glow.max(feel.glow * 0.32);
                     let dot_col = mix(rgba(162), GOLD, more_glow);
-                    if more_feel.glow > 0.02 {
-                        area.ambient_glow(
-                            area.at(w - 21., y + 30.),
-                            18. * area.s,
-                            GOLD,
-                            0.18 * more_feel.glow,
-                        );
-                    }
                     let dot_r = 1.65 + more_feel.hover * 0.22 - more_feel.press * 0.2;
                     for dy in [-5.4, 0., 5.4] {
+                        if more_feel.glow > 0.02 {
+                            area.glow_fill_circle(w - 21., y + 30. + dy, dot_r, GOLD, more_feel.glow * 0.68);
+                        }
                         area.circle(w - 21., y + 30. + dy, dot_r, dot_col);
                     }
 
@@ -1876,13 +1867,6 @@ impl App {
                         shadow_r,
                         14. * area.s,
                         Color32::from_black_alpha((125. * lift) as u8),
-                    );
-                    area.ambient_ellipse(
-                        area.at(x + cw * 0.5, y + height * 0.5),
-                        (cw * 0.45) * area.s,
-                        (height * 0.65) * area.s,
-                        GOLD,
-                        0.12 * lift,
                     );
                     area.fill(
                         card_x,

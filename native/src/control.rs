@@ -75,10 +75,10 @@ impl App {
                 c.p.ctx()
                     .animate_bool_with_time(Id::new(("mode", group, i)), active, 0.28);
             let glow = feel.glow.max(if active { 0.42 } else { 0. });
-            if glow > 0.02 {
-                c.ambient_glow(c.at(x, y + 60.), 36. * c.s, GOLD, 0.20 * glow);
-            }
             let r = 19. + feel.hover * 1.1 - feel.press * 1.4 + feel.bounce * 1.5;
+            if glow > 0.02 {
+                c.glow_fill_circle(x, y + 60., r, GOLD, glow * 0.62);
+            }
             c.circle(x, y + 60., r, Color32::from_rgb(32, 33, 36));
             c.circle(
                 x,
@@ -357,20 +357,6 @@ impl App {
             StrokeKind::Inside,
         );
         let hero_cy = card_top + 14. + stage_h * 0.5;
-        b.ambient_ellipse(
-            b.at(180., hero_cy + 4.),
-            116. * b.s,
-            68. * b.s,
-            GOLD,
-            0.075 + 0.045 * head_feel.glow,
-        );
-        b.ambient_ellipse(
-            b.at(180., hero_cy - 6.),
-            86. * b.s,
-            56. * b.s,
-            WHITE,
-            0.032,
-        );
         let hero_lift = head_feel.hover * 2.5 - head_feel.press * 2.0;
         if let Some(tex) = self.shell.portrait.frame(
             b.p.ctx(),
@@ -495,13 +481,14 @@ impl App {
             );
             let icon_cx = 40.;
             let icon_cy = y + card_h * 0.5;
-            b.ambient_glow(
-                b.at(icon_cx, icon_cy),
-                24. * b.s,
-                GOLD,
-                0.10 + 0.08 * card_feel.glow,
-            );
             b.circle(icon_cx, icon_cy, 19., Color32::from_rgb(28, 29, 34));
+            b.glow_stroke_circle(
+                b.at(icon_cx, icon_cy),
+                19. * b.s,
+                0.9 * b.s,
+                GOLD,
+                0.32 + 0.45 * card_feel.glow,
+            );
             b.p.circle_stroke(
                 b.at(icon_cx, icon_cy),
                 19. * b.s,
@@ -584,13 +571,7 @@ impl App {
                 rgba(28)
             };
             if opt.enabled && btn_feel.glow > 0.02 {
-                b.ambient_ellipse(
-                    b.at(btn_x + btn_w * 0.5, btn_y + btn_h * 0.5),
-                    48. * b.s,
-                    22. * b.s,
-                    GOLD,
-                    0.22 * btn_feel.glow,
-                );
+                b.glow_fill_pill(btn_x, btn_y, btn_w, btn_h, 16., GOLD, 0.65 * btn_feel.glow);
             }
             b.fill(btn_x, btn_y, btn_w, btn_h, 16., btn_fill);
             let cta = if opt.personal_measured == Some(true) || opt.barometric_atm.is_some() {
@@ -898,10 +879,10 @@ impl App {
                 b.p.ctx()
                     .animate_bool_with_time(Id::new(("fade-secs", i)), on, 0.18);
             let glow = feel.glow.max(if on { 0.42 } else { 0. });
-            if glow > 0.02 {
-                b.ambient_ellipse(b.at(x + 38., y + 18.), 46. * b.s, 24. * b.s, GOLD, 0.11 * glow);
-            }
             let shift = feel.hover * 0.6 - feel.press * 1.2 + feel.bounce * 1.3;
+            if glow > 0.02 {
+                b.glow_fill_pill(x - shift, y - shift * 0.5, 76. + shift * 2., 36. + shift, 18., GOLD, glow * 0.48);
+            }
             let col = mix(Color32::from_rgb(39, 40, 44), GOLD, f);
             b.fill(
                 x - shift,
@@ -976,10 +957,10 @@ impl App {
                 b.p.ctx()
                     .animate_bool_with_time(Id::new(("sleep-tier", i)), on, 0.18);
             let glow = feel.glow.max(if on { 0.42 } else { 0. });
-            if glow > 0.02 {
-                b.ambient_ellipse(b.at(x + 38., y + 18.), 46. * b.s, 24. * b.s, GOLD, 0.11 * glow);
-            }
             let shift = feel.hover * 0.6 - feel.press * 1.2 + feel.bounce * 1.3;
+            if glow > 0.02 {
+                b.glow_fill_pill(x - shift, y - shift * 0.5, 76. + shift * 2., 36. + shift, 18., GOLD, glow * 0.48);
+            }
             let col = mix(Color32::from_rgb(39, 40, 44), GOLD, f);
             b.fill(
                 x - shift,
@@ -1568,13 +1549,6 @@ impl App {
 
         let card_h = 266.;
         b.fill(14., y, 332., card_h, 18., rgba(12));
-        b.ambient_ellipse(
-            b.at(180., y + 48.),
-            104. * b.s,
-            42. * b.s,
-            GOLD,
-            0.09,
-        );
         b.p.rect_stroke(
             b.rect(14., y, 332., card_h),
             18. * b.s,
@@ -1585,7 +1559,17 @@ impl App {
         let [hw, hh] = self.shell.header.size();
         let mark_w = 50.;
         let mark_h = mark_w * hh as f32 / hw.max(1) as f32;
-        b.sprite(&self.shell.header, 180., y + 36., mark_w, mark_h, WHITE);
+        b.glow_sprite_blurred(
+            &self.shell.header,
+            &self.shell.header_blur,
+            180.,
+            y + 36.,
+            mark_w,
+            mark_h,
+            WHITE,
+            GOLD,
+            0.55,
+        );
 
         b.weight("SST Bold")
             .text(180., y + 72., 17.5, WHITE, "Walkman");

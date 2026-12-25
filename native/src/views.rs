@@ -87,13 +87,7 @@ impl App {
                     x + tab_w * 0.5,
                     0.24,
                 );
-                c.ambient_ellipse(
-                    c.at(focus, tab_y + 16.),
-                    tab_w * 0.52 * c.s,
-                    18. * c.s,
-                    GOLD,
-                    0.10,
-                );
+                c.glow_fill_pill(focus - 14., tab_y + 30., 28., 1.8, 0.9, GOLD, 0.65);
                 c.fill(focus - 14., tab_y + 30., 28., 1.8, 0.9, GOLD);
             } else if feel.glow > 0.01 {
                 c.surface_glow(x, tab_y + 16., tab_w, 32., feel, false, GOLD);
@@ -309,12 +303,14 @@ impl App {
                 .ctx()
                 .animate_bool_with_time(Id::new(("eq-preset-on", i)), selected, 0.18);
             if selected || feel.glow > 0.02 {
-                b.ambient_ellipse(
-                    b.at(px + 39.2, py + 15.),
-                    42. * b.s,
-                    18. * b.s,
+                b.glow_fill_pill(
+                    px,
+                    py,
+                    78.5,
+                    30.,
+                    15.,
                     GOLD,
-                    0.09 * feel.glow.max(a * 0.7),
+                    0.52 * feel.glow.max(a * 0.62),
                 );
             }
             b.fill(
@@ -436,11 +432,14 @@ impl App {
                 GOLD,
             );
             if band_feel.glow > 0.02 || is_sel {
-                b.ambient_glow(
-                    b.at(x, y_knob),
-                    17. * b.s,
+                b.glow_fill_pill(
+                    x - 9.5,
+                    y_knob - 2.8,
+                    19.,
+                    5.6,
+                    2.8,
                     GOLD,
-                    0.18 * band_feel.glow.max(if is_sel && active_eq { 0.45 } else { 0. }),
+                    0.62 * band_feel.glow.max(if is_sel && active_eq { 0.55 } else { 0. }),
                 );
             }
             b.fill(
@@ -881,13 +880,7 @@ impl App {
             Stroke::new(0.8 * b.s, rgba(28)),
             StrokeKind::Inside,
         );
-        b.ambient_ellipse(
-            b.at(58., y + 41.),
-            62. * b.s,
-            38. * b.s,
-            mix(cover_cols[0], GOLD, 0.35),
-            0.18,
-        );
+        let _ = cover_cols;
         b.art(&cover_tex, 57., y + 41., 58., 8.);
         b.weight("SST Bold")
             .label(98., y + 23., 234., 14.5, WHITE, &title, false);
@@ -1180,7 +1173,7 @@ impl App {
                 }
                 let g = lc.galley.clone();
                 let line = &self.lines[i];
-                let current = i == index && at >= line.start && at < line.end;
+                let current = lyric_line_is_current(&self.lines, i, index, at);
                 let fade = ease(
                     ((bottom - y - height * 0.32).min(y + height * 0.68 - top) / 51.).clamp(0., 1.),
                 );
@@ -1193,10 +1186,13 @@ impl App {
                         let x = 29. + k as f32 * 17.;
                         let f = ease(t * 3. - k as f32);
                         let center = c.at(x, y + height / 2.);
-                        c.halo(center, 13. * c.s, GOLD, f * 0.28);
+                        let r_dot = 3. + f;
+                        if f > 0.02 {
+                            c.glow_fill_circle(x, y + height / 2., r_dot, GOLD, f * 0.65);
+                        }
                         area.circle_filled(
                             center,
-                            (3. + f) * c.s,
+                            r_dot * c.s,
                             mix(Color32::from_gray(95), GOLD, f),
                         );
                     }
@@ -1213,16 +1209,32 @@ impl App {
                     height + 10.,
                     GOLD,
                 );
+                let snapped_pos = pos2(
+                    (pos.x * ppp).round() / ppp,
+                    (pos.y * ppp).round() / ppp,
+                );
                 if !current {
                     let base_a = (79. + 92. * line_feel.glow) * fade;
-                    // Mobile fast-path: skip desktop mouse-hover 6-tap scatter for locked 60 FPS!
+                    // Mobile fast-path: skip hover blur on touch devices; desktop uses cached Smart-Object blur.
                     if !MOBILE && line_feel.glow > 0.02 {
-                        let gcol = add_glow(GOLD, 0.05 * line_feel.glow * fade);
-                        if gcol != Color32::TRANSPARENT {
-                            for k in 0..4 {
-                                let off = Vec2::angled(k as f32 * std::f32::consts::FRAC_PI_2)
-                                    * (2.2 * c.s);
-                                area.galley_with_override_text_color(pos + off, g.clone(), gcol);
+                        let sigma = (3.0 * c.s).clamp(1.8, 5.2);
+                        if let Some(entry) = c
+                            .text_blurs
+                            .lock()
+                            .ok()
+                            .and_then(|mut cache| cache.get_or_build(c.p.ctx(), &g, sigma))
+                        {
+                            let gcol = add_glow(GOLD, (0.28 * line_feel.glow * eff_fade).min(0.36));
+                            if gcol != Color32::TRANSPARENT {
+                                area.image(
+                                    entry.tex.id(),
+                                    Rect::from_min_size(
+                                        snapped_pos + entry.offset_min,
+                                        entry.size_pts,
+                                    ),
+                                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                    gcol,
+                                );
                             }
                         }
                     }
@@ -1237,13 +1249,50 @@ impl App {
                         },
                     );
                 } else {
-                    // Single-pass GPU-optimized .elrc renderer (2 draw calls total instead of 25!):
-                    // 1) Batched soft Gaussian gold blur aura (`fx` atlas) behind sung glyphs.
-                    // 2) Single per-vertex smoothstep shaded text `Mesh` with wide optical feather
-                    //    (creamy blurred gold -> soft cream crest -> translucent unsung white).
                     let is_word_synced = line.words.len() > 1;
-                    let mut count = 0.0f64;
-                    if is_word_synced {
+                    let sigma = (3.2 * c.s).clamp(2.0, 5.4);
+                    let blur_entry = c
+                        .text_blurs
+                        .lock()
+                        .ok()
+                        .and_then(|mut cache| cache.get_or_build(c.p.ctx(), &g, sigma));
+
+                    if !is_word_synced {
+                        // Normal line-synced .lrc: NO highlight sweep animation — straight-up highlight
+                        // the entire line immediately with crisp Photoshop Smart-Object Gaussian blur below!
+                        if let Some(ref entry) = blur_entry {
+                            let glow_col = add_glow(
+                                Color32::from_rgb(255, 218, 138),
+                                (0.38 * eff_fade).min(0.42),
+                            );
+                            if glow_col != Color32::TRANSPARENT {
+                                area.image(
+                                    entry.tex.id(),
+                                    Rect::from_min_size(
+                                        snapped_pos + entry.offset_min,
+                                        entry.size_pts,
+                                    ),
+                                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                    glow_col,
+                                );
+                            }
+                        }
+                        area.galley_with_override_text_color(
+                            pos,
+                            g,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                215,
+                                134,
+                                (255.0 * eff_fade).round().clamp(0.0, 255.0) as u8,
+                            ),
+                        );
+                    } else {
+                        // Word-synced .elrc (2 GPU draw calls total — locked 60 FPS on mobile):
+                        // Pass 1: Cached full-HiDPI Photoshop Smart-Object Gaussian blur duplicate
+                        //         masked smoothly along the word sweep front (ZERO oval smoke blobs!).
+                        // Pass 2: Single-pass per-vertex smoothstep blurred gold gradient text Mesh.
+                        let mut count = 0.0f64;
                         for ((a, b, _), &wchars) in
                             line.words.iter().zip(lc.word_char_counts.iter())
                         {
@@ -1253,140 +1302,203 @@ impl App {
                             let t = ((at - a) / ((b - a) * 0.92).max(0.01)).clamp(0.0, 1.0);
                             count += wchars as f64 * t;
                         }
-                    } else {
-                        // Smooth whole-line entrance sweep for plain .lrc lines
-                        let enter_t = ((at - line.start) / 0.24).clamp(0.0, 1.0);
-                        count = lc.total_chars as f64 * enter_t;
-                    }
 
-                    // Resolve exact active row & sub-character X sweep coordinate directly from
-                    // pre-cached row spans + glyph advances (zero `from_ccursor` allocations!).
-                    let blur_span = (46.0 * c.s).max(16.0);
-                    let (active_row, sweep_x) = if lc.rows.is_empty() {
-                        (0usize, 0.0f32)
-                    } else if count >= lc.total_chars as f64 - 0.001 {
-                        let last_r = lc.rows.len() - 1;
-                        (last_r, lc.rows[last_r].x_max + blur_span * 0.75)
-                    } else {
-                        let c_int = count.floor() as usize;
-                        let c_frac = count.fract() as f32;
-                        let mut found = (0usize, lc.rows[0].x_min);
-                        for (ri, rspan) in lc.rows.iter().enumerate() {
-                            if c_int < rspan.char_end || ri + 1 == lc.rows.len() {
-                                let local_i = c_int.saturating_sub(rspan.char_start);
-                                let row = &g.rows[ri];
-                                let x = if let Some(gl) = row.glyphs.get(local_i) {
-                                    gl.pos.x + gl.advance_width * c_frac
-                                } else {
-                                    rspan.x_max
-                                };
-                                found = (ri, x);
-                                break;
+                        // Resolve exact active row & sub-character X sweep coordinate directly from
+                        // pre-cached row spans + glyph advances (zero `from_ccursor` allocations!).
+                        let blur_span = (46.0 * c.s).max(16.0);
+                        let fully_sung = count >= lc.total_chars as f64 - 0.001;
+                        let (active_row, sweep_x) = if lc.rows.is_empty() {
+                            (0usize, 0.0f32)
+                        } else if fully_sung {
+                            let last_r = lc.rows.len() - 1;
+                            (last_r, lc.rows[last_r].x_max + blur_span * 0.85)
+                        } else {
+                            let c_int = count.floor() as usize;
+                            let c_frac = count.fract() as f32;
+                            let mut found = (0usize, lc.rows[0].x_min);
+                            for (ri, rspan) in lc.rows.iter().enumerate() {
+                                if c_int < rspan.char_end || ri + 1 == lc.rows.len() {
+                                    let local_i = c_int.saturating_sub(rspan.char_start);
+                                    let row = &g.rows[ri];
+                                    let x = if let Some(gl) = row.glyphs.get(local_i) {
+                                        gl.pos.x + gl.advance_width * c_frac
+                                    } else {
+                                        rspan.x_max
+                                    };
+                                    found = (ri, x);
+                                    break;
+                                }
+                            }
+                            found
+                        };
+
+                        // Pass 1: Smart-Object Photoshop Gaussian blur duplicate behind sung glyphs
+                        if let Some(ref entry) = blur_entry {
+                            let full_rect = Rect::from_min_size(
+                                snapped_pos + entry.offset_min,
+                                entry.size_pts,
+                            );
+                            if fully_sung {
+                                let glow_col = add_glow(
+                                    Color32::from_rgb(255, 218, 138),
+                                    (0.38 * eff_fade).min(0.42),
+                                );
+                                if glow_col != Color32::TRANSPARENT {
+                                    area.image(
+                                        entry.tex.id(),
+                                        full_rect,
+                                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                        glow_col,
+                                    );
+                                }
+                            } else if full_rect.width() > 1.0 && full_rect.height() > 1.0 {
+                                let mut blur_mesh = Mesh::with_texture(entry.tex.id());
+                                let n_rows = lc.rows.len();
+                                for (ri, rspan) in lc.rows.iter().enumerate() {
+                                    if ri > active_row {
+                                        break;
+                                    }
+                                    let band_y0 = if ri == 0 {
+                                        full_rect.top()
+                                    } else {
+                                        snapped_pos.y
+                                            + (lc.rows[ri - 1].y_max + rspan.y_min) * 0.5
+                                    };
+                                    let band_y1 = if ri + 1 == n_rows {
+                                        full_rect.bottom()
+                                    } else {
+                                        snapped_pos.y
+                                            + (rspan.y_max + lc.rows[ri + 1].y_min) * 0.5
+                                    };
+                                    let v0 = ((band_y0 - full_rect.top()) / full_rect.height())
+                                        .clamp(0.0, 1.0);
+                                    let v1 = ((band_y1 - full_rect.top()) / full_rect.height())
+                                        .clamp(0.0, 1.0);
+                                    if v1 <= v0 {
+                                        continue;
+                                    }
+                                    if ri < active_row {
+                                        let col = add_glow(
+                                            Color32::from_rgb(255, 218, 138),
+                                            (0.38 * eff_fade).min(0.42),
+                                        );
+                                        if col != Color32::TRANSPARENT {
+                                            let base = blur_mesh.vertices.len() as u32;
+                                            blur_mesh.vertices.push(epaint::Vertex {
+                                                pos: pos2(full_rect.left(), band_y0),
+                                                uv: pos2(0.0, v0),
+                                                color: col,
+                                            });
+                                            blur_mesh.vertices.push(epaint::Vertex {
+                                                pos: pos2(full_rect.right(), band_y0),
+                                                uv: pos2(1.0, v0),
+                                                color: col,
+                                            });
+                                            blur_mesh.vertices.push(epaint::Vertex {
+                                                pos: pos2(full_rect.right(), band_y1),
+                                                uv: pos2(1.0, v1),
+                                                color: col,
+                                            });
+                                            blur_mesh.vertices.push(epaint::Vertex {
+                                                pos: pos2(full_rect.left(), band_y1),
+                                                uv: pos2(0.0, v1),
+                                                color: col,
+                                            });
+                                            blur_mesh.indices.extend_from_slice(&[
+                                                base,
+                                                base + 1,
+                                                base + 2,
+                                                base,
+                                                base + 2,
+                                                base + 3,
+                                            ]);
+                                        }
+                                    } else {
+                                        // 20-slice smoothstep horizontal sweep across the Smart-Object blur layer
+                                        const SLICES: usize = 20;
+                                        let base = blur_mesh.vertices.len() as u32;
+                                        for s_i in 0..=SLICES {
+                                            let u = s_i as f32 / SLICES as f32;
+                                            let px = full_rect.left() + full_rect.width() * u;
+                                            let lx = px - snapped_pos.x;
+                                            let col = elrc_blur_underlay_color(
+                                                lx,
+                                                sweep_x,
+                                                blur_span,
+                                                eff_fade,
+                                            );
+                                            blur_mesh.vertices.push(epaint::Vertex {
+                                                pos: pos2(px, band_y0),
+                                                uv: pos2(u, v0),
+                                                color: col,
+                                            });
+                                            blur_mesh.vertices.push(epaint::Vertex {
+                                                pos: pos2(px, band_y1),
+                                                uv: pos2(u, v1),
+                                                color: col,
+                                            });
+                                            if s_i > 0 {
+                                                let k = base + ((s_i - 1) * 2) as u32;
+                                                blur_mesh.indices.extend_from_slice(&[
+                                                    k,
+                                                    k + 2,
+                                                    k + 3,
+                                                    k,
+                                                    k + 3,
+                                                    k + 1,
+                                                ]);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !blur_mesh.is_empty() {
+                                    area.add(Shape::mesh(blur_mesh));
+                                }
                             }
                         }
-                        found
-                    };
 
-                    // Pixel-snap text origin identically to epaint's `tessellate_text`
-                    let snapped_pos = pos2(
-                        (pos.x * ppp).round() / ppp,
-                        (pos.y * ppp).round() / ppp,
-                    );
-
-                    // Pass 1: Soft optical Gaussian gold blur aura behind sung lyrics (1 batched Mesh)
-                    let mut aura = Mesh::with_texture(self.shell.fx.id());
-                    for (ri, rspan) in lc.rows.iter().enumerate() {
-                        if ri > active_row {
-                            break;
+                        // Pass 2: Single-pass per-vertex smoothstep blurred gold gradient text Mesh
+                        let mut text_mesh = Mesh::with_texture(TextureId::default());
+                        text_mesh.vertices.reserve(g.num_vertices);
+                        text_mesh.indices.reserve(g.num_indices);
+                        for (ri, row) in g.rows.iter().enumerate() {
+                            if row.visuals.mesh.is_empty() {
+                                continue;
+                            }
+                            let base_v = text_mesh.vertices.len() as u32;
+                            text_mesh
+                                .indices
+                                .extend(row.visuals.mesh.indices.iter().map(|idx| idx + base_v));
+                            for (vi, v) in row.visuals.mesh.vertices.iter().enumerate() {
+                                let col = if !row.visuals.glyph_vertex_range.contains(&vi) {
+                                    v.color.gamma_multiply(eff_fade)
+                                } else if ri < active_row || fully_sung {
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        215,
+                                        134,
+                                        (255.0 * eff_fade) as u8,
+                                    )
+                                } else if ri > active_row {
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        255,
+                                        255,
+                                        (118.0 * eff_fade) as u8,
+                                    )
+                                } else {
+                                    elrc_sweep_vertex_color(v.pos.x, sweep_x, blur_span, eff_fade)
+                                };
+                                text_mesh.vertices.push(epaint::Vertex {
+                                    pos: snapped_pos + v.pos.to_vec2(),
+                                    uv: pos2(v.uv.x * uv_norm.x, v.uv.y * uv_norm.y),
+                                    color: col,
+                                });
+                            }
                         }
-                        let row_h = (rspan.y_max - rspan.y_min).max(18.0 * c.s);
-                        let row_cy = snapped_pos.y + (rspan.y_min + rspan.y_max) * 0.5;
-                        let row_left = snapped_pos.x + rspan.x_min;
-                        let sung_end = if ri < active_row {
-                            rspan.x_max
-                        } else {
-                            sweep_x.clamp(rspan.x_min, rspan.x_max)
-                        };
-                        let sung_w = (sung_end - rspan.x_min).max(0.0);
-                        if sung_w > 2.0 {
-                            let seg_cx = row_left + sung_w * 0.5;
-                            // Wide creamy gold blur halo under sung glyphs
-                            sprite_glow(
-                                &mut aura,
-                                pos2(seg_cx, row_cy),
-                                sung_w * 0.64 + 22.0 * c.s,
-                                row_h * 1.18,
-                                add_glow(GOLD, 0.14 * eff_fade),
-                            );
-                            // Tighter warm inner luminance directly behind characters
-                            sprite_glow(
-                                &mut aura,
-                                pos2(seg_cx, row_cy),
-                                sung_w * 0.54 + 10.0 * c.s,
-                                row_h * 0.72,
-                                add_glow(Color32::from_rgb(255, 232, 168), 0.08 * eff_fade),
-                            );
+                        if !text_mesh.is_empty() {
+                            area.add(Shape::mesh(text_mesh));
                         }
-                        if is_word_synced
-                            && ri == active_row
-                            && sweep_x > rspan.x_min - 8.0 * c.s
-                            && sweep_x < rspan.x_max + blur_span * 0.45
-                        {
-                            // Soft blurred luminous feather drifting along the active sweep front
-                            sprite_glow(
-                                &mut aura,
-                                pos2(snapped_pos.x + sweep_x.clamp(rspan.x_min, rspan.x_max), row_cy),
-                                36.0 * c.s,
-                                row_h * 1.12,
-                                add_glow(Color32::from_rgb(255, 244, 206), 0.16 * eff_fade),
-                            );
-                        }
-                    }
-                    if !aura.is_empty() {
-                        area.add(Shape::mesh(aura));
-                    }
-
-                    // Pass 2: Single-pass per-vertex smoothstep blurred gold gradient text Mesh
-                    let mut text_mesh = Mesh::with_texture(TextureId::default());
-                    text_mesh.vertices.reserve(g.num_vertices);
-                    text_mesh.indices.reserve(g.num_indices);
-                    for (ri, row) in g.rows.iter().enumerate() {
-                        if row.visuals.mesh.is_empty() {
-                            continue;
-                        }
-                        let base_v = text_mesh.vertices.len() as u32;
-                        text_mesh
-                            .indices
-                            .extend(row.visuals.mesh.indices.iter().map(|idx| idx + base_v));
-                        for (vi, v) in row.visuals.mesh.vertices.iter().enumerate() {
-                            let col = if !row.visuals.glyph_vertex_range.contains(&vi) {
-                                v.color.gamma_multiply(eff_fade)
-                            } else if ri < active_row {
-                                Color32::from_rgba_unmultiplied(
-                                    255,
-                                    215,
-                                    134,
-                                    (255.0 * eff_fade) as u8,
-                                )
-                            } else if ri > active_row {
-                                Color32::from_rgba_unmultiplied(
-                                    255,
-                                    255,
-                                    255,
-                                    (118.0 * eff_fade) as u8,
-                                )
-                            } else {
-                                elrc_sweep_vertex_color(v.pos.x, sweep_x, blur_span, eff_fade)
-                            };
-                            text_mesh.vertices.push(epaint::Vertex {
-                                pos: snapped_pos + v.pos.to_vec2(),
-                                uv: pos2(v.uv.x * uv_norm.x, v.uv.y * uv_norm.y),
-                                color: col,
-                            });
-                        }
-                    }
-                    if !text_mesh.is_empty() {
-                        area.add(Shape::mesh(text_mesh));
                     }
                 }
                 if c.inside(0., top, 360., bottom - top) && line_feel.clicked {
@@ -1401,6 +1513,38 @@ impl App {
     pub(super) fn tape(&mut self, c: &Canvas) {
         self.tape_portrait(c);
     }
+}
+
+/// Holds an active lyric line's highlight cleanly until the next lyric line begins;
+/// only drops the highlight at the very end of the final lyric line (`i + 1 == lines.len()`).
+pub(super) fn lyric_line_is_current(lines: &[Line], i: usize, index: usize, at: f64) -> bool {
+    if i != index || i >= lines.len() {
+        return false;
+    }
+    let line = &lines[i];
+    if at < line.start {
+        return false;
+    }
+    if let Some(next) = lines.get(i + 1) {
+        at < next.start
+    } else {
+        at < line.end
+    }
+}
+
+/// Computes the additive Photoshop Smart-Object blur underlay tint along an `.elrc` row sweep,
+/// smoothly fading from soft gold (`0.38`) behind sung glyphs to `0` past the sweeping word.
+pub(super) fn elrc_blur_underlay_color(vx: f32, sweep_x: f32, blur_span: f32, fade: f32) -> Color32 {
+    let span = blur_span.max(1.0);
+    let fade = fade.clamp(0.0, 1.0);
+    let u = ((vx - (sweep_x - span * 0.62)) / span).clamp(0.0, 1.0);
+    let keep = (1.0 - ease(u)) * fade;
+    if keep <= 0.004 {
+        return Color32::TRANSPARENT;
+    }
+    let crest = (std::f32::consts::PI * u).sin().powi(2) * 0.25;
+    let col = mix(Color32::from_rgb(255, 216, 136), Color32::from_rgb(255, 240, 198), crest);
+    add_glow(col, (0.38 * keep).min(0.42))
 }
 
 /// Computes the creamy blurred gold gradient vertex color for a glyph vertex at local `vx`

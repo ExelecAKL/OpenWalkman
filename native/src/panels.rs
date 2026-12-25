@@ -17,12 +17,14 @@ impl App {
             c.p.ctx()
                 .animate_bool_with_time(Id::new(("switch", label)), on, 0.24);
         if feel.glow > 0.02 || on {
-            c.ambient_ellipse(
-                c.at(314.5, y),
-                36. * c.s,
-                22. * c.s,
+            c.glow_fill_pill(
+                293.,
+                y - 11.,
+                43.,
+                22.,
+                11.,
                 GOLD,
-                0.14 * feel.glow + if on { 0.12 } else { 0. },
+                0.42 * feel.glow + if on { 0.35 } else { 0. },
             );
         }
         c.fill(
@@ -167,13 +169,8 @@ impl App {
             (hovered && can_hover(c.p.ctx())) || self.shell.drag,
             0.22,
         ));
-        if dial_hot > 0.01 {
-            c.ambient_glow(
-                c.at(180., y),
-                (radius + 46.) * c.s,
-                GOLD,
-                0.18 * dial_hot,
-            );
+        if dial_hot > 0.015 {
+            c.glow_stroke_circle(c.at(180., y), radius * c.s, 2.2 * c.s, GOLD, 0.72 * dial_hot);
         }
         let wheel = c.p.ctx().input(|i| i.raw_scroll_delta.y);
         if hovered && wheel != 0. {
@@ -526,8 +523,8 @@ impl App {
 
         // Primary luminous Walkman Gold "+ Add music folder" button using the native OS folder picker.
         let add_feel = c.feel(Id::new("add-folder-cta"), 20., y, 320., 40., GOLD);
-        if add_feel.glow > 0.01 {
-            c.ambient_ellipse(c.at(180., y + 20.), 150. * c.s, 26. * c.s, GOLD, 0.14 * add_feel.glow);
+        if add_feel.glow > 0.015 {
+            c.glow_fill_pill(20., y, 320., 40., 20., GOLD, 0.58 * add_feel.glow);
         }
         c.fill(
             20.,
@@ -695,12 +692,14 @@ impl App {
             .ctx()
             .animate_bool_with_time(id.with("anim"), on, 0.22);
         if feel.glow > 0.02 || on {
-            c.ambient_ellipse(
-                c.at(x + 21., y),
-                32. * c.s,
-                19. * c.s,
+            c.glow_fill_pill(
+                x,
+                y - 10.5,
+                42.,
+                21.,
+                10.5,
                 GOLD,
-                0.10 * feel.glow + if on { 0.11 } else { 0. },
+                0.38 * feel.glow + if on { 0.32 } else { 0. },
             );
         }
         c.fill(
@@ -721,15 +720,6 @@ impl App {
     }
     fn sa_card_frame(c: &Canvas, y: f32, h: f32, active: bool) {
         c.fill(14., y, 332., h, 18., rgba(12));
-        if active {
-            c.ambient_ellipse(
-                c.at(180., y + 66.),
-                122. * c.s,
-                48. * c.s,
-                GOLD,
-                0.055,
-            );
-        }
         c.p.rect_stroke(
             c.rect(14., y, 332., h),
             18. * c.s,
@@ -1549,7 +1539,7 @@ impl App {
             let feel = item.feel(Id::new(("dev-row", i)), 15., y, 330., 42., GOLD);
             item.surface_glow(15., y + 20., 330., 40., feel, selected, GOLD);
             if selected {
-                item.ambient_glow(item.at(324., y + 20.), 18. * item.s, GOLD, 0.25);
+                item.glow_fill_circle(324., y + 20., 4., GOLD, 0.65);
                 item.circle(324., y + 20., 4., GOLD)
             }
             let name = if i == 0 {
@@ -2165,29 +2155,26 @@ impl App {
         let stage_cy = cy + 128.;
         let elapsed = (self.time - self.shell.nc_opt_started_at).max(0.) as f32;
         if running {
-            c.ambient_glow(c.at(stage_cx, stage_cy), 68. * c.s, GOLD, 0.16);
             for ring in 0..3 {
                 let p = (elapsed * 0.55 + ring as f32 / 3.0).fract();
                 let rad = 26. + p * 44.;
                 let fade = (1.0 - p).powf(1.35);
+                let sw = (1.6 - 0.7 * p) * c.s;
+                c.glow_stroke_circle(c.at(stage_cx, stage_cy), rad * c.s, sw, GOLD, 0.48 * fade);
                 c.p.circle_stroke(
                     c.at(stage_cx, stage_cy),
                     rad * c.s,
-                    Stroke::new(
-                        (1.6 - 0.7 * p) * c.s,
-                        GOLD.gamma_multiply(0.62 * fade),
-                    ),
+                    Stroke::new(sw, GOLD.gamma_multiply(0.62 * fade)),
                 );
             }
         } else if done {
-            c.ambient_glow(c.at(stage_cx, stage_cy), 62. * c.s, GOLD, 0.22);
+            c.glow_stroke_circle(c.at(stage_cx, stage_cy), 44. * c.s, 1.4 * c.s, GOLD, 0.62);
             c.p.circle_stroke(
                 c.at(stage_cx, stage_cy),
                 44. * c.s,
                 Stroke::new(1.4 * c.s, GOLD.gamma_multiply(0.42)),
             );
         } else {
-            c.ambient_glow(c.at(stage_cx, stage_cy), 46. * c.s, GOLD, 0.09);
             c.p.circle_stroke(
                 c.at(stage_cx, stage_cy),
                 42. * c.s,
@@ -2358,7 +2345,7 @@ impl App {
                 rgba(76)
             };
             if *active {
-                c.ambient_glow(c.at(box_x + 16., ry), 9. * c.s, GOLD, 0.35);
+                c.glow_fill_circle(box_x + 16., ry, 3.8, GOLD, 0.68);
             }
             c.circle(box_x + 16., ry, if *active { 3.8 } else { 3.0 }, dot_col);
             let lbl_c = if *active {
@@ -2540,17 +2527,7 @@ impl App {
         let is_fav = self.lib.songs[song_id].favorite;
         let song_path = self.lib.songs[song_id].path.clone();
 
-        // Warm subtle Walkman header aura behind left album art
-        let mut header_clip = c.clone();
-        header_clip.p = c.p.with_clip_rect(card);
-        header_clip.bloom = header_clip.p.clone();
-        header_clip.ambient_ellipse(
-            c.at(cx + 52., cy + 42.),
-            88. * c.s,
-            52. * c.s,
-            mix(colors[0], GOLD, 0.35),
-            0.22,
-        );
+        let _ = &colors;
 
         // Left-side Album Art (52x52 dp, rounded 8)
         c.art(&tex, cx + 42., cy + 42., 52., 8.);
@@ -2718,7 +2695,7 @@ impl App {
             } else {
                 // Crisp Walkman "(i)" info emblem
                 if feel.glow > 0.02 {
-                    rc.ambient_glow(rc.at(ix, iy), 16. * rc.s, GOLD, 0.16 * feel.glow);
+                    rc.glow_stroke_circle(rc.at(ix, iy), 8.2 * rc.s, 1.35 * rc.s, GOLD, feel.glow * 0.72);
                 }
                 rc.p.circle_stroke(rc.at(ix, iy), 8.2 * rc.s, Stroke::new(1.35 * rc.s, ink));
                 rc.circle(ix, iy - 3.2, 1.15, ink);
@@ -3373,12 +3350,21 @@ impl App {
                 stage.p.add(discs);
             }
 
-            // Pure containerless luminous gold Walkman W. emblem (matches Walkman-Setup installer!)
+            // Pure containerless Walkman W. emblem with Smart-Object Gaussian blur below
             let [tw, th] = self.shell.header.size();
             let mw = 104.;
             let mh = mw * th as f32 / tw.max(1) as f32;
-            stage.ambient_ellipse(logo_center, 112. * stage.s, 72. * stage.s, GOLD, 0.28);
-            stage.sprite(&self.shell.header, cx + cw * 0.5, cy + 148., mw, mh, WHITE);
+            stage.glow_sprite_blurred(
+                &self.shell.header,
+                &self.shell.header_blur,
+                cx + cw * 0.5,
+                cy + 148.,
+                mw,
+                mh,
+                WHITE,
+                GOLD,
+                0.78,
+            );
 
             let (headline, detail, frac) = match &state {
                 crate::updater::UpdateState::Downloading { downloaded, total } => {
@@ -3431,13 +3417,8 @@ impl App {
             let bar_y = cy + 306.;
             stage.fill(bar_x, bar_y, bar_w, 4.0, 2.0, rgba(38));
             let fill_w = (bar_w * frac).max(8.);
+            stage.glow_fill_pill(bar_x, bar_y, fill_w, 4.0, 2.0, GOLD, 0.52);
             stage.fill(bar_x, bar_y, fill_w, 4.0, 2.0, GOLD);
-            stage.ambient_glow(
-                stage.at(bar_x + fill_w, bar_y + 2.),
-                16. * stage.s,
-                GOLD,
-                0.38,
-            );
 
             // Subtle gold border rim
             c.p.rect_stroke(
@@ -3456,21 +3437,20 @@ impl App {
         }
 
         // Standard Walkman Update Available / Failed Modal
-        let mut head_clip = c.clone();
-        head_clip.p = c.p.with_clip_rect(card);
-        head_clip.bloom = head_clip.p.clone();
-        head_clip.ambient_ellipse(
-            c.at(cx + cw * 0.5, cy + 52.),
-            118. * c.s,
-            52. * c.s,
-            GOLD,
-            0.16,
-        );
-
         let [tw, th] = self.shell.header.size();
         let mw = 64.;
         let mh = mw * th as f32 / tw.max(1) as f32;
-        c.sprite(&self.shell.header, cx + cw * 0.5, cy + 52., mw, mh, WHITE);
+        c.glow_sprite_blurred(
+            &self.shell.header,
+            &self.shell.header_blur,
+            cx + cw * 0.5,
+            cy + 52.,
+            mw,
+            mh,
+            WHITE,
+            GOLD,
+            0.55,
+        );
 
         let close_feel = c.feel(
             Id::new("upd-modal-close"),
@@ -3619,14 +3599,8 @@ impl App {
             40.,
             GOLD,
         );
-        if upd_feel.glow > 0.01 {
-            c.ambient_ellipse(
-                c.at(cx + 30. + half * 1.5, btn_y + 20.),
-                (half * 0.58) * c.s,
-                26. * c.s,
-                GOLD,
-                0.22 * upd_feel.glow,
-            );
+        if upd_feel.glow > 0.015 {
+            c.glow_fill_pill(cx + 30. + half, btn_y, half, 40., 20., GOLD, 0.65 * upd_feel.glow);
         }
         c.fill(
             cx + 30. + half,
@@ -3864,14 +3838,8 @@ impl App {
 
         let qx = cx + 30. + half;
         let qf = c.feel(Id::new("quit-modal-ok"), qx, btn_y, half, 40., GOLD);
-        if qf.glow > 0.01 {
-            c.ambient_ellipse(
-                c.at(qx + half * 0.5, btn_y + 20.),
-                (half * 0.58) * c.s,
-                24. * c.s,
-                GOLD,
-                0.22 * qf.glow,
-            );
+        if qf.glow > 0.015 {
+            c.glow_fill_pill(qx, btn_y, half, 40., 20., GOLD, 0.65 * qf.glow);
         }
         c.fill(
             qx,

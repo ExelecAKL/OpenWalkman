@@ -105,6 +105,7 @@ pub struct App {
     codec: String,
     lines: Vec<Line>,
     icons: HashMap<String, TextureHandle>,
+    icon_blurs: HashMap<String, BlurredTexture>,
     page: Page,
     from_page: Page,
     shell: Shell,
@@ -437,6 +438,7 @@ impl App {
             codec: String::new(),
             lines,
             icons: HashMap::new(),
+            icon_blurs: HashMap::new(),
             page: initial,
             from_page: initial,
             shell,
@@ -614,6 +616,17 @@ impl App {
                     app.route = "Shared PCM · 48000 Hz · DSD64 Remastering · Kaiser FIR".into();
                     app.codec = "LDAC".into();
                 }
+                "lyrics-plain" => {
+                    let sample_lrc = concat!(
+                        "[00:00.00]Golden light across the midnight wire\n",
+                        "[00:02.20]Every syllable stays bright and clear\n",
+                        "[00:05.10]Holding every whisper in a velvet haze\n",
+                        "[00:08.00]Streaming pure and quiet through the dark\n"
+                    );
+                    app.lines = crate::lyrics::parse(sample_lrc, 12.0);
+                    app.has_session = true;
+                    app.position = 2.25;
+                }
                 "lyrics" | "wide-lyrics" => {
                     let sample_elrc = concat!(
                         "[00:00.00]<00:00.00>Golden <00:00.42>light <00:00.82>across <00:01.20>the <00:01.40>midnight <00:01.95>wire\n",
@@ -694,7 +707,7 @@ impl App {
                 _ => {}
             }
             app.page = match target.as_str() {
-                "lyrics" => Lyrics,
+                "lyrics" | "lyrics-plain" => Lyrics,
                 "settings" | "settings-bottom" => Settings,
                 "wide-control" => Sound,
                 "idle" | "now-peek" | "connect-remote" => Now,
@@ -1009,36 +1022,56 @@ impl App {
         }
         self.change_page(page, false);
     }
+    fn load_icon_rgba(&self, name: &str) -> image::RgbaImage {
+        let bytes = std::fs::read(self.lib.root.join("ui").join(format!("{name}.png")))
+            .unwrap_or_default();
+        let mut im = image::load_from_memory(&bytes)
+            .unwrap_or_default()
+            .into_rgba8();
+        // Use Sony's monochrome silhouettes as template icons on the dark surface.
+        if name == "a_asc_location_type_icon_home"
+            || name == "a_mdr_setup_func_icon_nc_optimizer"
+            || name.starts_with("a_sca_shortcut_")
+            || name.starts_with("a_sca_eq_preset_")
+            || name == "party_mode_toolbar_arrow_back"
+        {
+            for pixel in im.pixels_mut() {
+                pixel.0[..3].fill(255);
+            }
+        }
+        im
+    }
     fn icon_tex(&mut self, ctx: &Context, name: &str) -> TextureHandle {
-        self.icons
-            .entry(name.into())
-            .or_insert_with(|| {
-                let bytes = std::fs::read(self.lib.root.join("ui").join(format!("{name}.png")))
-                    .unwrap_or_default();
-                let mut im = image::load_from_memory(&bytes)
-                    .unwrap_or_default()
-                    .into_rgba8();
-                // Use Sony's monochrome silhouettes as template icons on the dark surface.
-                if name == "a_asc_location_type_icon_home"
-                    || name == "a_mdr_setup_func_icon_nc_optimizer"
-                    || name.starts_with("a_sca_shortcut_")
-                    || name.starts_with("a_sca_eq_preset_")
-                    || name == "party_mode_toolbar_arrow_back"
-                {
-                    for pixel in im.pixels_mut() {
-                        pixel.0[..3].fill(255);
-                    }
-                }
-                ctx.load_texture(
-                    name,
-                    ColorImage::from_rgba_unmultiplied(
-                        [im.width() as usize, im.height() as usize],
-                        &im,
-                    ),
-                    Default::default(),
-                )
-            })
-            .clone()
+        if let Some(tex) = self.icons.get(name) {
+            return tex.clone();
+        }
+        let im = self.load_icon_rgba(name);
+        let tex = ctx.load_texture(
+            name,
+            ColorImage::from_rgba_unmultiplied(
+                [im.width() as usize, im.height() as usize],
+                &im,
+            ),
+            Default::default(),
+        );
+        self.icons.insert(name.into(), tex.clone());
+        tex
+    }
+    fn icon_blur_tex(&mut self, ctx: &Context, name: &str) -> BlurredTexture {
+        if let Some(blur) = self.icon_blurs.get(name) {
+            return blur.clone();
+        }
+        let im = self.load_icon_rgba(name);
+        let blur = build_blurred_texture(
+            ctx,
+            name,
+            &im,
+            im.width() as usize,
+            im.height() as usize,
+            0.135,
+        );
+        self.icon_blurs.insert(name.into(), blur.clone());
+        blur
     }
     fn icon(&mut self, c: &Canvas, name: &str, x: f32, y: f32, w: f32, h: f32, col: Color32) {
         let tex = self.icon_tex(c.p.ctx(), name);
@@ -1057,7 +1090,12 @@ impl App {
         glow: f32,
     ) {
         let tex = self.icon_tex(c.p.ctx(), name);
-        c.glow_sprite(&tex, x, y, w, h, col, glow_col, glow);
+        if glow > 0.015 {
+            let blur = self.icon_blur_tex(c.p.ctx(), name);
+            c.glow_sprite_blurred(&tex, &blur, x, y, w, h, col, glow_col, glow);
+        } else {
+            c.sprite(&tex, x, y, w, h, col);
+        }
     }
     fn play_glyph(&mut self, c: &Canvas, x: f32, y: f32, t: f32, k: f32) {
         let p = ease(t) * 18.;
@@ -3165,30 +3203,22 @@ impl App {
         c.fill(21., bar - track, 318., 2. * track, track, rgba(48));
         let gold = Color32::from_rgb(255, 214, 134);
         if amount > 0. {
-            for (radius, alpha) in [(4.5, 6), (2.2, 12), (0.95, 18)] {
-                let half = track + radius;
-                c.fill(
-                    21. - radius,
-                    bar - half,
-                    318. * amount + radius * 2.,
-                    2. * half,
-                    half,
-                    Color32::from_rgba_premultiplied(alpha, alpha / 2, alpha / 6, alpha),
-                );
-            }
+            c.glow_fill_pill(21., bar - track, 318. * amount, 2. * track, track, GOLD, 0.34);
             c.fill(21., bar - track, 318. * amount, 2. * track, track, gold);
         }
         let thumb = 21. + 318. * amount;
-        c.ambient_glow(
-            c.at(thumb, bar),
-            (22. + 18. * stretch + 14. * seek_feel.glow) * c.s,
+        let thumb_r = 5.5 + 1.0 * seek_feel.hover - 1.8 * stretch;
+        c.glow_fill_circle(
+            thumb,
+            bar,
+            thumb_r.max(3.0),
             GOLD,
-            0.18 + 0.18 * stretch + 0.18 * seek_feel.glow,
+            (0.45 + 0.35 * stretch + 0.38 * seek_feel.glow).min(1.05),
         );
         if stretch > 0. {
             c.lens(thumb, bar, 18. + stretch * 21., 9. + stretch * 3., true);
         }
-        c.circle(thumb, bar, 5.5 + 1.0 * seek_feel.hover - 1.8 * stretch, mix(gold, WHITE, seek_feel.glow * 0.35));
+        c.circle(thumb, bar, thumb_r, mix(gold, WHITE, seek_feel.glow * 0.35));
         let shuffled = if let Some((_, _, ref rst, _)) = remote {
             rst.shuffled
         } else if let Some(ref sq) = self.shell.connect_shared_queue {
@@ -3737,6 +3767,38 @@ mod polish_tests {
         assert!(mid.g() > sung.g() || mid.b() > sung.b());
         // Opacity fade scales cleanly to zero at viewport edges
         assert_eq!(views::elrc_sweep_vertex_color(40.0, sweep_x, blur_span, 0.0).a(), 0);
+        // Smart-Object blur underlay fades smoothly from glowing gold behind sung glyphs to transparent ahead
+        let blur_sung = views::elrc_blur_underlay_color(40.0, sweep_x, blur_span, 1.0);
+        let blur_unsung = views::elrc_blur_underlay_color(220.0, sweep_x, blur_span, 1.0);
+        assert_ne!(blur_sung, Color32::TRANSPARENT);
+        assert_eq!(blur_unsung, Color32::TRANSPARENT);
+    }
+    #[test]
+    fn lyric_line_holds_highlight_until_next_line_and_drops_only_at_final_end() {
+        let lines = vec![
+            Line {
+                start: 1.0,
+                end: 2.5, // Words finish at 2.5s, but next line doesn't start until 5.0s!
+                words: vec![(1.0, 1.8, "Hello ".into()), (1.8, 2.5, "world".into())],
+            },
+            Line {
+                start: 5.0,
+                end: 7.2,
+                words: vec![(5.0, 6.1, "Final ".into()), (6.1, 7.2, "line".into())],
+            },
+        ];
+        // Before first line starts -> not active
+        assert!(!views::lyric_line_is_current(&lines, 0, 0, 0.5));
+        // During words of line 0 -> active
+        assert!(views::lyric_line_is_current(&lines, 0, 0, 1.5));
+        // Between end of line 0's words (2.5s) and start of line 1 (5.0s) -> STILL highlighted!
+        assert!(views::lyric_line_is_current(&lines, 0, 0, 3.8));
+        // Exactly at 5.0s -> switches cleanly to line 1
+        assert!(!views::lyric_line_is_current(&lines, 0, 1, 5.0));
+        assert!(views::lyric_line_is_current(&lines, 1, 1, 5.0));
+        // On the final line: highlighted before end, drops ONLY once past line.end (7.2s)
+        assert!(views::lyric_line_is_current(&lines, 1, 1, 7.0));
+        assert!(!views::lyric_line_is_current(&lines, 1, 1, 7.3));
     }
     #[test]
     fn shared_queue_advances_continuously_and_respects_repeat_and_shuffle() {

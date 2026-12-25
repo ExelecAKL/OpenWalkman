@@ -1,8 +1,459 @@
 use eframe::egui::{epaint::Mesh, *};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex},
+};
 
 pub const WHITE: Color32 = Color32::WHITE;
 pub const DIM: Color32 = Color32::from_gray(191);
 pub const GOLD: Color32 = Color32::from_rgb(255, 206, 113);
+
+const BAYER4: [[f32; 4]; 4] = [
+    [0., 8., 2., 10.],
+    [12., 4., 14., 6.],
+    [3., 11., 1., 9.],
+    [15., 7., 13., 5.],
+];
+
+/// Padded Smart-Object Gaussian-blurred duplicate of an icon or logo texture.
+/// `pad_x`/`pad_y` record the padding fraction relative to the original image dimensions
+/// so `rect_for(base)` aligns the blurred duplicate 1:1 underneath the sharp original.
+#[derive(Clone)]
+pub struct BlurredTexture {
+    pub tex: TextureHandle,
+    pub pad_x: f32,
+    pub pad_y: f32,
+}
+
+impl BlurredTexture {
+    #[inline]
+    pub fn rect_for(&self, base: Rect) -> Rect {
+        base.expand2(vec2(base.width() * self.pad_x, base.height() * self.pad_y))
+    }
+}
+
+/// Exact 2-pass separable 2D Gaussian blur on a linear `f32` alpha field (Photoshop-equivalent).
+/// Operates with zero-padded edges (caller supplies >= `3 * sigma` margin so tail reaches 0 cleanly).
+pub fn gaussian_blur_alpha(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    if w == 0 || h == 0 || src.len() < w * h {
+        return Vec::new();
+    }
+    let sig = sigma.max(0.25);
+    let rad = (sig * 3.0).ceil().clamp(1.0, 56.0) as usize;
+    let inv2s2 = 0.5 / (sig * sig);
+    let mut kernel = Vec::with_capacity(rad + 1);
+    let mut sum = 1.0f32;
+    kernel.push(1.0f32);
+    for d in 1..=rad {
+        let g = (-(d as f32 * d as f32) * inv2s2).exp();
+        kernel.push(g);
+        sum += 2.0 * g;
+    }
+    let inv_sum = 1.0 / sum;
+    for v in &mut kernel {
+        *v *= inv_sum;
+    }
+
+    let mut tmp = vec![0.0f32; w * h];
+    // Pass 1: Horizontal 1D Gaussian convolution
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = src[row + x] * kernel[0];
+            for d in 1..=rad {
+                let k = kernel[d];
+                let mut pair = 0.0f32;
+                if x >= d {
+                    pair += src[row + x - d];
+                }
+                if x + d < w {
+                    pair += src[row + x + d];
+                }
+                acc += pair * k;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    let mut out = vec![0.0f32; w * h];
+    // Pass 2: Vertical 1D Gaussian convolution
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = tmp[row + x] * kernel[0];
+            for d in 1..=rad {
+                let k = kernel[d];
+                let mut pair = 0.0f32;
+                if y >= d {
+                    pair += tmp[(y - d) * w + x];
+                }
+                if y + d < h {
+                    pair += tmp[(y + d) * w + x];
+                }
+                acc += pair * k;
+            }
+            out[row + x] = acc;
+        }
+    }
+    out
+}
+
+/// Converts a blurred `f32` alpha field into a white-RGB premultiplied `ColorImage`
+/// with 4x4 ordered Bayer micro-dithering to prevent 8-bit contour banding on OLED dark backgrounds.
+pub fn alpha_to_blur_image(alpha: &[f32], w: usize, h: usize, gain: f32) -> ColorImage {
+    let mut pixels = vec![Color32::TRANSPARENT; w * h];
+    for y in 0..h {
+        let row = y * w;
+        let b_row = &BAYER4[y & 3];
+        for x in 0..w {
+            let v = (alpha[row + x] * gain).clamp(0.0, 1.0);
+            if v > 0.0018 {
+                let dither = (b_row[x & 3] / 16.0 - 0.5) * 0.65 / 255.0;
+                let a = ((v + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if a > 0 {
+                    pixels[row + x] = rgba(a);
+                }
+            }
+        }
+    }
+    ColorImage {
+        size: [w, h],
+        pixels,
+    }
+}
+
+/// Smoothly resamples an RGBA image's alpha silhouette to `(dst_w, dst_h)` using bilinear filtering.
+fn resample_rgba_alpha(rgba_pixels: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; dst_w * dst_h];
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba_pixels.len() < src_w * src_h * 4 {
+        return out;
+    }
+    let sx_scale = src_w as f32 / dst_w as f32;
+    let sy_scale = src_h as f32 / dst_h as f32;
+    for dy in 0..dst_h {
+        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let ty = fy - y0 as f32;
+        for dx in 0..dst_w {
+            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let tx = fx - x0 as f32;
+            let a00 = rgba_pixels[(y0 * src_w + x0) * 4 + 3] as f32;
+            let a10 = rgba_pixels[(y0 * src_w + x1) * 4 + 3] as f32;
+            let a01 = rgba_pixels[(y1 * src_w + x0) * 4 + 3] as f32;
+            let a11 = rgba_pixels[(y1 * src_w + x1) * 4 + 3] as f32;
+            let top = a00 + (a10 - a00) * tx;
+            let bot = a01 + (a11 - a01) * tx;
+            out[dy * dst_w + dx] = (top + (bot - top) * ty) / 255.0;
+        }
+    }
+    out
+}
+
+/// Builds a supersampled (`>= 128 px` when small, capped at `256 px` for huge assets),
+/// zero-clip padded Photoshop-style Gaussian blur image from an RGBA silhouette.
+/// Returns `(ColorImage, pad_x_ratio, pad_y_ratio)`.
+pub fn build_rgba_blur_image(
+    rgba_pixels: &[u8],
+    w: usize,
+    h: usize,
+    rel_sigma: f32,
+) -> (ColorImage, f32, f32) {
+    if w == 0 || h == 0 || rgba_pixels.len() < w * h * 4 {
+        return (ColorImage::new([2, 2], Color32::TRANSPARENT), 0.0, 0.0);
+    }
+    let max_side = w.max(h) as f32;
+    let scale = if max_side < 128.0 {
+        (128.0 / max_side).min(4.0)
+    } else if max_side > 256.0 {
+        256.0 / max_side
+    } else {
+        1.0
+    };
+    let work_w = ((w as f32 * scale).round() as usize).max(4);
+    let work_h = ((h as f32 * scale).round() as usize).max(4);
+    let work_alpha = resample_rgba_alpha(rgba_pixels, w, h, work_w, work_h);
+
+    let sigma_px = (work_w.max(work_h) as f32 * rel_sigma).clamp(2.4, 24.0);
+    let pad = (sigma_px * 3.0).ceil() as usize + 2;
+    let out_w = work_w + pad * 2;
+    let out_h = work_h + pad * 2;
+
+    let mut padded = vec![0.0f32; out_w * out_h];
+    for y in 0..work_h {
+        let dst = (y + pad) * out_w + pad;
+        let src = y * work_w;
+        padded[dst..dst + work_w].copy_from_slice(&work_alpha[src..src + work_w]);
+    }
+    let blurred = gaussian_blur_alpha(&padded, out_w, out_h, sigma_px);
+    // Gentle peak normalization keeps thin outline icons equally visible to solid icons without clipping.
+    let peak = blurred.iter().copied().fold(0.0f32, f32::max);
+    let gain = if peak > 0.01 {
+        (0.92 / peak).clamp(1.0, 1.85)
+    } else {
+        1.0
+    };
+    let img = alpha_to_blur_image(&blurred, out_w, out_h, gain);
+    (img, pad as f32 / work_w as f32, pad as f32 / work_h as f32)
+}
+
+pub fn build_blurred_texture(
+    ctx: &Context,
+    name: &str,
+    rgba_pixels: &[u8],
+    w: usize,
+    h: usize,
+    rel_sigma: f32,
+) -> BlurredTexture {
+    let (img, pad_x, pad_y) = build_rgba_blur_image(rgba_pixels, w, h, rel_sigma);
+    let tex = ctx.load_texture(
+        format!("{name}-gblur"),
+        img,
+        TextureOptions {
+            magnification: TextureFilter::Linear,
+            minification: TextureFilter::Linear,
+            wrap_mode: TextureWrapMode::ClampToEdge,
+            mipmap_mode: None,
+        },
+    );
+    BlurredTexture { tex, pad_x, pad_y }
+}
+
+/// Cached Smart-Object Gaussian-blurred duplicate of a laid-out `epaint::Galley`.
+#[derive(Clone)]
+pub struct TextBlurEntry {
+    pub tex: TextureHandle,
+    /// Top-left offset relative to snapped galley origin (in logical egui points).
+    pub offset_min: Vec2,
+    /// Full padded quad size (in logical egui points).
+    pub size_pts: Vec2,
+    pub last_use: u64,
+}
+
+/// 64-entry LRU cache of true full-HiDPI separable Gaussian-blurred text duplicates.
+/// Refreshes its internal `FontImage` snapshot ONLY when `epaint` allocates new glyphs.
+#[derive(Default)]
+pub struct TextBlurCache {
+    font_key: (usize, usize, u32),
+    font_img: Option<epaint::FontImage>,
+    entries: HashMap<u64, TextBlurEntry>,
+    clock: u64,
+}
+
+impl TextBlurCache {
+    const MAX_ENTRIES: usize = 64;
+
+    fn ensure_font_image(&mut self, ctx: &Context) -> Option<&epaint::FontImage> {
+        let key = ctx.fonts(|f| {
+            let sz = f.font_image_size();
+            let fill = (f.font_atlas_fill_ratio() * 100_000.0).round() as u32;
+            (sz[0], sz[1], fill)
+        });
+        if self.font_img.is_none() || self.font_key != key {
+            let img = ctx.fonts(|f| f.image());
+            self.font_key = key;
+            self.font_img = Some(img);
+        }
+        self.font_img.as_ref()
+    }
+
+    pub fn get_or_build(
+        &mut self,
+        ctx: &Context,
+        galley: &text::Galley,
+        sigma_pts: f32,
+    ) -> Option<TextBlurEntry> {
+        if galley.is_empty() || galley.num_vertices == 0 {
+            return None;
+        }
+        let ppp = ctx.pixels_per_point().max(1.0);
+        // Full native HiDPI resolution (1.5x–2.0x) — never chunky 1.0x upscaling!
+        let mut sample_scale = ppp.clamp(1.5, 2.0);
+        let sig = sigma_pts.clamp(1.4, 8.0);
+
+        // Compute tight glyph bounding box in galley-local points so zero ascenders/overhangs clip.
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut first_uv = Pos2::ZERO;
+        let mut last_uv = Pos2::ZERO;
+        let mut has_glyph = false;
+        for row in &galley.rows {
+            let range = row.visuals.glyph_vertex_range.clone();
+            if range.is_empty() {
+                continue;
+            }
+            for v in &row.visuals.mesh.vertices[range] {
+                if !has_glyph {
+                    first_uv = v.uv;
+                    has_glyph = true;
+                }
+                last_uv = v.uv;
+                min_x = min_x.min(v.pos.x);
+                min_y = min_y.min(v.pos.y);
+                max_x = max_x.max(v.pos.x);
+                max_y = max_y.max(v.pos.y);
+            }
+        }
+        if !has_glyph || max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+
+        let pad_pts = (sig * 3.0).ceil() + 2.0;
+        let bounds = Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y)).expand(pad_pts);
+        let max_pts = bounds.width().max(bounds.height()).max(1.0);
+        if max_pts * sample_scale > 1024.0 {
+            sample_scale = (1024.0 / max_pts).clamp(0.75, sample_scale);
+        }
+
+        // Fast deterministic 64-bit cache key
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        galley.text().hash(&mut h);
+        galley.rows.len().hash(&mut h);
+        min_x.to_bits().hash(&mut h);
+        max_x.to_bits().hash(&mut h);
+        max_y.to_bits().hash(&mut h);
+        first_uv.x.to_bits().hash(&mut h);
+        first_uv.y.to_bits().hash(&mut h);
+        last_uv.x.to_bits().hash(&mut h);
+        last_uv.y.to_bits().hash(&mut h);
+        ((sig * 20.0).round() as u32).hash(&mut h);
+        ((sample_scale * 100.0).round() as u32).hash(&mut h);
+        let key = h.finish();
+
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_use = now;
+            return Some(entry.clone());
+        }
+
+        let font_img = self.ensure_font_image(ctx)?;
+        let fw = font_img.width();
+        let fh = font_img.height();
+        if fw == 0 || fh == 0 {
+            return None;
+        }
+
+        let cw = ((bounds.width() * sample_scale).ceil() as usize).clamp(4, 1024);
+        let ch = ((bounds.height() * sample_scale).ceil() as usize).clamp(4, 1024);
+        let mut alpha = vec![0.0f32; cw * ch];
+
+        // Blit every glyph's exact bilinear-sampled coverage from epaint's FontImage
+        for row in &galley.rows {
+            let range = row.visuals.glyph_vertex_range.clone();
+            if range.len() < 4 {
+                continue;
+            }
+            let verts = &row.visuals.mesh.vertices[range];
+            for quad in verts.chunks_exact(4) {
+                let mut qx0 = f32::INFINITY;
+                let mut qy0 = f32::INFINITY;
+                let mut qx1 = f32::NEG_INFINITY;
+                let mut qy1 = f32::NEG_INFINITY;
+                let mut u0 = f32::INFINITY;
+                let mut v0 = f32::INFINITY;
+                let mut u1 = f32::NEG_INFINITY;
+                let mut v1 = f32::NEG_INFINITY;
+                for v in quad {
+                    qx0 = qx0.min(v.pos.x);
+                    qy0 = qy0.min(v.pos.y);
+                    qx1 = qx1.max(v.pos.x);
+                    qy1 = qy1.max(v.pos.y);
+                    u0 = u0.min(v.uv.x);
+                    v0 = v0.min(v.uv.y);
+                    u1 = u1.max(v.uv.x);
+                    v1 = v1.max(v.uv.y);
+                }
+                let qw = qx1 - qx0;
+                let qh = qy1 - qy0;
+                let uw = u1 - u0;
+                let vh = v1 - v0;
+                if qw <= 0.05 || qh <= 0.05 || uw <= 0.05 || vh <= 0.05 {
+                    continue;
+                }
+                let dx0 = ((qx0 - bounds.min.x) * sample_scale).floor().max(0.0) as usize;
+                let dy0 = ((qy0 - bounds.min.y) * sample_scale).floor().max(0.0) as usize;
+                let dx1 = (((qx1 - bounds.min.x) * sample_scale).ceil() as usize).min(cw);
+                let dy1 = (((qy1 - bounds.min.y) * sample_scale).ceil() as usize).min(ch);
+                let inv_qw = 1.0 / (qw * sample_scale);
+                let inv_qh = 1.0 / (qh * sample_scale);
+                let base_dx = (qx0 - bounds.min.x) * sample_scale;
+                let base_dy = (qy0 - bounds.min.y) * sample_scale;
+
+                for dy in dy0..dy1 {
+                    let ty = ((dy as f32 + 0.5 - base_dy) * inv_qh).clamp(0.0, 1.0);
+                    let sy = (v0 + ty * vh - 0.5).clamp(0.0, (fh - 1) as f32);
+                    let sy0 = sy.floor() as usize;
+                    let sy1 = (sy0 + 1).min(fh - 1);
+                    let fy = sy - sy0 as f32;
+                    let dst_row = dy * cw;
+                    for dx in dx0..dx1 {
+                        let tx = ((dx as f32 + 0.5 - base_dx) * inv_qw).clamp(0.0, 1.0);
+                        let sx = (u0 + tx * uw - 0.5).clamp(0.0, (fw - 1) as f32);
+                        let sx0 = sx.floor() as usize;
+                        let sx1 = (sx0 + 1).min(fw - 1);
+                        let fx = sx - sx0 as f32;
+                        let p00 = font_img.pixels[sy0 * fw + sx0];
+                        let p10 = font_img.pixels[sy0 * fw + sx1];
+                        let p01 = font_img.pixels[sy1 * fw + sx0];
+                        let p11 = font_img.pixels[sy1 * fw + sx1];
+                        let top = p00 + (p10 - p00) * fx;
+                        let bot = p01 + (p11 - p01) * fx;
+                        let cov = (top + (bot - top) * fy).clamp(0.0, 1.0);
+                        if cov > 0.001 {
+                            // Match epaint's `srgba_pixels` default coverage gamma (0.55)
+                            let a = cov.powf(0.55);
+                            let slot = &mut alpha[dst_row + dx];
+                            *slot = (*slot + a).min(1.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        let blurred = gaussian_blur_alpha(&alpha, cw, ch, sig * sample_scale);
+        let peak = blurred.iter().copied().fold(0.0f32, f32::max);
+        let gain = if peak > 0.01 {
+            (0.90 / peak).clamp(1.0, 1.95)
+        } else {
+            1.0
+        };
+        let img = alpha_to_blur_image(&blurred, cw, ch, gain);
+        let tex = ctx.load_texture(
+            format!("txt-gblur-{key:x}"),
+            img,
+            TextureOptions {
+                magnification: TextureFilter::Linear,
+                minification: TextureFilter::Linear,
+                wrap_mode: TextureWrapMode::ClampToEdge,
+                mipmap_mode: None,
+            },
+        );
+        let entry = TextBlurEntry {
+            tex,
+            offset_min: bounds.min.to_vec2(),
+            size_pts: vec2(cw as f32 / sample_scale, ch as f32 / sample_scale),
+            last_use: now,
+        };
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            if let Some(evict_k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_use)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&evict_k);
+            }
+        }
+        self.entries.insert(key, entry.clone());
+        Some(entry)
+    }
+}
 
 // Half-texel inset UV rects inside the 256x128 FX atlas:
 // Left 128x128 cell = 4x4 supersampled AA disc (radius 56/64 -> razor-sharp up to 112px diameter, zero polygon seams).
@@ -193,6 +644,7 @@ pub struct Canvas {
     pub p: Painter,
     pub bloom: Painter,
     pub fx: TextureId,
+    pub text_blurs: Arc<Mutex<TextBlurCache>>,
     pub start: Pos2,
     pub s: f32,
     pub h: f32,
@@ -209,10 +661,12 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         p: Painter,
         bloom: Painter,
         fx: TextureId,
+        text_blurs: Arc<Mutex<TextBlurCache>>,
         rect: Rect,
         viewport: Rect,
         s: f32,
@@ -236,6 +690,7 @@ impl Canvas {
             p,
             bloom,
             fx,
+            text_blurs,
             start: rect.min,
             s,
             h: rect.height() / s,
@@ -482,8 +937,8 @@ impl Canvas {
         self.p.add(m);
     }
 
-    /// Renders crisp 4-tap luminous glyph edges + core text WITHOUT adding an unclipped ambient smoke bloom.
-    /// Used by `glow_marquee` strips so edge fading never multiplies unclipped background smoke.
+    /// Renders a Photoshop-style Smart-Object Gaussian-blurred duplicate (`σ ≈ 2.8 px`) directly
+    /// underneath the sharp original text galley — zero smoke cloud, zero ghosting, 100% readable.
     pub fn glow_galley_glyphs(
         &self,
         pos: Pos2,
@@ -494,17 +949,29 @@ impl Canvas {
     ) {
         let g = glow.clamp(0., 1.3);
         if g > 0.015 {
-            if self.glint < 0.02 || g > self.glint * 0.90 {
-                let edge = add_glow(mix(glow_col, WHITE, 0.28), 0.046 * g);
-                if edge != Color32::TRANSPARENT {
-                    let d = 0.95 * self.s;
-                    for off in [vec2(d, d), vec2(-d, d), vec2(d, -d), vec2(-d, -d)] {
-                        self.p
-                            .galley_with_override_text_color(pos + off, galley.clone(), edge);
-                    }
+            let ppp = self.p.ctx().pixels_per_point().max(1.0);
+            let snapped = pos2((pos.x * ppp).round() / ppp, (pos.y * ppp).round() / ppp);
+            let sigma = (2.7 * self.s).clamp(1.6, 5.2);
+            if let Some(entry) = self
+                .text_blurs
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get_or_build(self.p.ctx(), &galley, sigma))
+            {
+                // Restrained, non-obstructive luminous Gaussian blur duplicate beneath sharp glyphs.
+                let strength = (0.36 * g).min(0.46);
+                let tint = add_glow(mix(glow_col, WHITE, 0.14), strength);
+                if tint != Color32::TRANSPARENT {
+                    let rect = Rect::from_min_size(snapped + entry.offset_min, entry.size_pts);
+                    self.p.image(
+                        entry.tex.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        tint,
+                    );
                 }
             }
-            let core = mix(col, WHITE, (0.14 * g).min(0.22));
+            let core = mix(col, WHITE, (0.12 * g).min(0.18));
             self.p.galley_with_override_text_color(pos, galley, core);
             return;
         }
@@ -519,21 +986,7 @@ impl Canvas {
         glow_col: Color32,
         glow: f32,
     ) {
-        let g = glow.clamp(0., 1.3);
-        if g > 0.015 {
-            // Restrained 2-triangle Gaussian glow behind text (less diffuse smoke, crisp letter edges).
-            let center = pos + galley.size() * 0.5;
-            self.ambient_ellipse(
-                center,
-                (galley.size().x * 0.58).max(20. * self.s),
-                (galley.size().y * 1.04).max(12. * self.s),
-                glow_col,
-                0.042 * g,
-            );
-            self.glow_galley_glyphs(pos, galley, col, glow_col, g);
-            return;
-        }
-        self.p.galley(pos, galley, col);
+        self.glow_galley_glyphs(pos, galley, col, glow_col, glow);
     }
 
     pub fn text(&self, x: f32, y: f32, size: f32, color: Color32, txt: &str) {
@@ -812,9 +1265,12 @@ impl Canvas {
         );
     }
 
-    pub fn glow_sprite(
+    /// Photoshop-style Smart-Object Gaussian-blurred duplicate directly below the sharp icon/sprite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glow_sprite_blurred(
         &self,
         tex: &TextureHandle,
+        blur: &BlurredTexture,
         x: f32,
         y: f32,
         w: f32,
@@ -827,23 +1283,27 @@ impl Canvas {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
         let base_rect = self.rect(x - w / 2., y - h / 2., w, h);
         if g > 0.015 {
-            self.ambient_glow(
-                self.at(x, y),
-                w.max(h) * 0.88 * self.s,
-                glow_col,
-                0.068 * g,
-            );
-            if self.glint < 0.02 || g > self.glint * 0.90 {
-                let edge = add_glow(mix(glow_col, WHITE, 0.34), 0.080 * g);
-                if edge != Color32::TRANSPARENT {
-                    let d = 1.0 * self.s;
-                    for off in [vec2(d, d), vec2(-d, d), vec2(d, -d), vec2(-d, -d)] {
-                        self.p.image(tex.id(), base_rect.translate(off), uv, edge);
-                    }
-                }
+            let tint = add_glow(mix(glow_col, WHITE, 0.14), (0.42 * g).min(0.50));
+            if tint != Color32::TRANSPARENT {
+                self.p.image(blur.tex.id(), blur.rect_for(base_rect), uv, tint);
             }
         }
         self.p.image(tex.id(), base_rect, uv, col);
+    }
+
+    #[allow(dead_code)]
+    pub fn glow_sprite(
+        &self,
+        tex: &TextureHandle,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        col: Color32,
+        _glow_col: Color32,
+        _glow: f32,
+    ) {
+        self.sprite(tex, x, y, w, h, col);
     }
 
     pub fn weight(&self, name: &'static str) -> Self {
@@ -1056,18 +1516,7 @@ impl Canvas {
         let pos = self.at(x - run * t, y) - vec2(0., g.size().y / 2.);
         let viewport_limit = self.p.clip_rect();
         let viewport = self.rect(x, y - size * 1.45, w, size * 2.9);
-        // Emit AT MOST ONE restrained luminance glow strictly constrained inside the visible marquee
-        // viewport (never centered on off-screen title length, never stacked across fade strips!).
         let g_clamped = glow.clamp(0., 1.3);
-        if g_clamped > 0.015 {
-            self.ambient_ellipse(
-                viewport.center(),
-                (w * 0.44).min(length * 0.48).max(18.) * self.s,
-                (g.size().y * 0.85).max(11. * self.s),
-                glow_col,
-                0.026 * g_clamped,
-            );
-        }
         let fade = (16. * self.s).round().min(viewport.width() * 0.24);
         let left = if t > 0.005 { fade } else { 0. };
         let right = fade;
@@ -1198,79 +1647,179 @@ impl Canvas {
         self.lens(x, y, 2. * r, r, main)
     }
 
-    /// Unclipped smooth Gaussian ambient glow (1 textured quad = 2 triangles, zero panel clipping).
-    pub fn ambient_glow(&self, center: Pos2, r: f32, col: Color32, power: f32) {
-        self.ambient_ellipse(center, r, r, col, power);
-    }
-
-    /// Unclipped smooth elliptical Gaussian bloom (1 textured quad = 2 triangles).
-    pub fn ambient_ellipse(&self, center: Pos2, rx: f32, ry: f32, col: Color32, power: f32) {
-        let p = power * self.opacity;
-        if p < 0.002 || rx <= 0.5 || ry <= 0.5 {
-            return;
-        }
-        let mut mesh = Mesh::with_texture(self.fx);
-        sprite_glow(&mut mesh, center, rx, ry, add_glow(col, p));
-        self.bloom.add(mesh);
-    }
-
-    pub fn halo(&self, center: Pos2, r: f32, col: Color32, power: f32) {
-        self.ambient_glow(center, r, col, power);
-    }
-
-    /// Borderless, dot-free surface luminance for tiles, rows, and navigation items.
-    /// Batches outer + core Gaussian bloom into ONE 2-quad mesh on the unclipped bloom layer.
-    pub fn surface_glow(
+    /// Smooth 6-step Gaussian-weighted expanded pill underlay (zero banding, zero smoke puff).
+    #[allow(clippy::too_many_arguments)]
+    pub fn glow_fill_pill(
         &self,
         x: f32,
         y: f32,
-        width: f32,
+        w: f32,
         h: f32,
-        feel: Feel,
-        active: bool,
-        tint: Color32,
+        r: f32,
+        glow_col: Color32,
+        glow: f32,
     ) {
-        let g = feel.glow;
-        let base = if active { 0.24 } else { 0. };
-        let strength = g.max(base);
-        if strength < 0.005 {
+        let g = glow.clamp(0., 1.3) * self.opacity;
+        if g < 0.012 || w <= 0.2 || h <= 0.2 {
             return;
         }
-        let center = pos2(x + width * 0.44, y);
-        let target = if feel.hover > 0.01 && can_hover(self.p.ctx()) {
-            let near = pos2(
-                self.pointer.x.clamp(x + width * 0.14, x + width * 0.86),
-                self.pointer.y.clamp(y - h * 0.26, y + h * 0.26),
-            );
-            center.lerp(near, 0.34 * feel.hover)
-        } else {
-            center
-        };
-        let pos = self.at(target.x, target.y);
-        let rx = self.s * (width * 0.54).clamp(54., 156.);
-        let ry = self.s * (h * 0.72).clamp(28., 80.);
-        let mut mesh = Mesh::with_texture(self.fx);
-        sprite_glow(
-            &mut mesh,
-            pos,
-            rx,
-            ry,
-            add_glow(tint, 0.055 * strength * self.opacity),
-        );
-        let core = (g * 0.85 + feel.impact * 0.60).min(1.3);
-        if core > 0.02 {
-            sprite_glow(
-                &mut mesh,
-                pos,
-                rx * 0.54,
-                ry * 0.56,
-                add_glow(
-                    mix(tint, WHITE, 0.28 + 0.34 * feel.impact),
-                    0.036 * core * self.opacity,
-                ),
-            );
+        let base = self.rect(x, y, w, h);
+        let rad = r * self.s;
+        // 6-layer exact Gaussian tail from outer -> inner (~3.5 px Photoshop Smart-Object blur)
+        const LAYERS: [(f32, f32); 6] = [
+            (4.8, 0.014),
+            (3.7, 0.024),
+            (2.8, 0.036),
+            (2.0, 0.048),
+            (1.3, 0.058),
+            (0.65, 0.068),
+        ];
+        for (expand, wt) in LAYERS {
+            let col = add_glow(glow_col, (wt * g * 1.35).min(0.24));
+            if col != Color32::TRANSPARENT {
+                let e = expand * self.s;
+                self.p.rect_filled(base.expand(e), rad + e, col);
+            }
         }
-        self.bloom.add(mesh);
+    }
+
+    /// Smooth 6-step Gaussian-weighted circular underlay hugging a dot or button disc.
+    pub fn glow_fill_circle(&self, x: f32, y: f32, r: f32, glow_col: Color32, glow: f32) {
+        let g = glow.clamp(0., 1.3) * self.opacity;
+        if g < 0.012 || r <= 0.1 {
+            return;
+        }
+        let center = self.at(x, y);
+        const LAYERS: [(f32, f32); 6] = [
+            (4.6, 0.014),
+            (3.6, 0.024),
+            (2.7, 0.036),
+            (1.9, 0.048),
+            (1.2, 0.058),
+            (0.6, 0.068),
+        ];
+        let mut mesh = Mesh::with_texture(self.fx);
+        for (expand, wt) in LAYERS {
+            let col = add_glow(glow_col, (wt * g * 1.35).min(0.24));
+            if col != Color32::TRANSPARENT {
+                let rp = (r + expand) * self.s;
+                if rp <= 68. {
+                    sprite_disc(&mut mesh, center, rp * 2., col);
+                } else {
+                    self.p.circle_filled(center, rp, col);
+                }
+            }
+        }
+        if !mesh.is_empty() {
+            self.p.add(mesh);
+        }
+    }
+
+    /// Smooth 6-step Gaussian-weighted stroke underlay around a vector circle silhouette.
+    pub fn glow_stroke_circle(
+        &self,
+        center: Pos2,
+        r: f32,
+        base_w: f32,
+        glow_col: Color32,
+        glow: f32,
+    ) {
+        let g = glow.clamp(0., 1.3) * self.opacity;
+        if g < 0.012 {
+            return;
+        }
+        const LAYERS: [(f32, f32); 6] = [
+            (7.6, 0.014),
+            (6.0, 0.024),
+            (4.6, 0.036),
+            (3.4, 0.048),
+            (2.2, 0.058),
+            (1.1, 0.068),
+        ];
+        for (extra, wt) in LAYERS {
+            let col = add_glow(glow_col, (wt * g * 1.35).min(0.24));
+            if col != Color32::TRANSPARENT {
+                self.p
+                    .circle_stroke(center, r, Stroke::new(base_w + extra * self.s, col));
+            }
+        }
+    }
+
+    /// Smooth 6-step Gaussian-weighted stroke underlay around a vector rounded rectangle.
+    pub fn glow_stroke_rect(
+        &self,
+        rect: Rect,
+        r: f32,
+        base_w: f32,
+        glow_col: Color32,
+        glow: f32,
+    ) {
+        let g = glow.clamp(0., 1.3) * self.opacity;
+        if g < 0.012 {
+            return;
+        }
+        const LAYERS: [(f32, f32); 6] = [
+            (7.2, 0.013),
+            (5.6, 0.022),
+            (4.2, 0.034),
+            (3.0, 0.045),
+            (2.0, 0.056),
+            (1.0, 0.065),
+        ];
+        for (extra, wt) in LAYERS {
+            let col = add_glow(glow_col, (wt * g * 1.3).min(0.22));
+            if col != Color32::TRANSPARENT {
+                self.p.rect_stroke(
+                    rect,
+                    r,
+                    Stroke::new(base_w + extra * self.s, col),
+                    StrokeKind::Middle,
+                );
+            }
+        }
+    }
+
+    /// Smooth 6-step Gaussian-weighted stroke underlay along a vector polyline/arc.
+    pub fn glow_stroke_line(
+        &self,
+        pts: &[Pos2],
+        base_w: f32,
+        glow_col: Color32,
+        glow: f32,
+    ) {
+        let g = glow.clamp(0., 1.3) * self.opacity;
+        if g < 0.012 || pts.len() < 2 {
+            return;
+        }
+        const LAYERS: [(f32, f32); 6] = [
+            (7.2, 0.013),
+            (5.6, 0.022),
+            (4.2, 0.034),
+            (3.0, 0.045),
+            (2.0, 0.056),
+            (1.0, 0.065),
+        ];
+        for (extra, wt) in LAYERS {
+            let col = add_glow(glow_col, (wt * g * 1.3).min(0.22));
+            if col != Color32::TRANSPARENT {
+                self.p
+                    .add(Shape::line(pts.to_vec(), Stroke::new(base_w + extra * self.s, col)));
+            }
+        }
+    }
+
+    /// Containerless, smoke-free hover/active hook — keeps Walkman rows pure and borderless
+    /// so the Photoshop-style Gaussian-blurred icon, text, and gold indicator carry focus cleanly.
+    pub fn surface_glow(
+        &self,
+        _x: f32,
+        _y: f32,
+        _width: f32,
+        _h: f32,
+        _feel: Feel,
+        _active: bool,
+        _tint: Color32,
+    ) {
     }
 
     pub fn lens(&self, x: f32, y: f32, width: f32, r: f32, main: bool) -> Feel {
@@ -1290,14 +1839,22 @@ impl Canvas {
         let is_circle = (rect.width() - rect.height()).abs() < 0.6;
         let safe_r = radius.min((rect.height() * 0.5 - 0.5).max(0.));
         if main {
-            let boost = 0.14 + 0.20 * feel.hover + 0.24 * feel.press + 0.30 * feel.impact;
-            self.ambient_ellipse(
-                center,
-                (width * 0.60 + r * 0.50) * self.s,
-                r * 1.78 * self.s,
-                mix(GOLD, WHITE, 0.28 * feel.impact),
-                boost.min(0.48),
-            );
+            // Crisp shape-hugging Photoshop Gaussian blur duplicate behind the primary Play/Pause button
+            let boost = (0.34 + 0.36 * feel.hover + 0.32 * feel.press + 0.38 * feel.impact).min(1.05);
+            let glow_c = mix(GOLD, WHITE, 0.20 * feel.impact);
+            if is_circle {
+                self.glow_fill_circle(x, y, (r + shift).max(1.), glow_c, boost);
+            } else {
+                self.glow_fill_pill(
+                    x - width / 2. - shift,
+                    y - r - shift,
+                    width + shift * 2.,
+                    2. * (r + shift),
+                    (r + shift).max(1.),
+                    glow_c,
+                    boost,
+                );
+            }
             let fill = mix(
                 GOLD,
                 WHITE,
@@ -1311,14 +1868,22 @@ impl Canvas {
                 self.p.rect_filled(rect, safe_r, fill);
             }
         } else {
-            if feel.glow > 0.01 {
-                self.ambient_ellipse(
-                    center,
-                    (width * 0.56 + r * 0.52) * self.s,
-                    r * 1.72 * self.s,
-                    mix(GOLD, WHITE, 0.30 * feel.impact),
-                    (0.095 * feel.glow + 0.11 * feel.impact).min(0.32),
-                );
+            if feel.glow > 0.015 {
+                let glow_c = mix(GOLD, WHITE, 0.24 * feel.impact);
+                let boost = (0.55 * feel.glow + 0.35 * feel.impact).min(0.95);
+                if is_circle {
+                    self.glow_fill_circle(x, y, (r + shift).max(1.), glow_c, boost);
+                } else {
+                    self.glow_fill_pill(
+                        x - width / 2. - shift,
+                        y - r - shift,
+                        width + shift * 2.,
+                        2. * (r + shift),
+                        (r + shift).max(1.),
+                        glow_c,
+                        boost,
+                    );
+                }
             }
             let bg_a =
                 (16. + 10. * feel.hover + 18. * feel.press + 14. * feel.impact).min(56.) as u8;
@@ -1809,5 +2374,61 @@ mod tests {
         let outer_a = img.pixels[64 * 256 + 246].a();
         assert!(center_a >= 248);
         assert!(center_a > mid_a && mid_a > outer_a);
+    }
+
+    #[test]
+    fn gaussian_blur_alpha_is_symmetric_energy_preserving_and_zero_at_border() {
+        let w = 65usize;
+        let h = 65usize;
+        let mut src = vec![0.0f32; w * h];
+        // Unit impulse centered at (32, 32)
+        src[32 * w + 32] = 1.0;
+        let out = gaussian_blur_alpha(&src, w, h, 3.2);
+        // Total energy conservation (within 1e-4)
+        let total: f32 = out.iter().sum();
+        assert!((total - 1.0).abs() < 1e-3, "total energy drifted: {total}");
+        // Exact 4-way radial symmetry
+        for d in 1..=10 {
+            let l = out[32 * w + (32 - d)];
+            let r = out[32 * w + (32 + d)];
+            let u = out[(32 - d) * w + 32];
+            let b = out[(32 + d) * w + 32];
+            assert!((l - r).abs() < 1e-6);
+            assert!((u - b).abs() < 1e-6);
+            assert!((l - u).abs() < 1e-6);
+        }
+        // Strictly monotonic radial decay & zero at outer border (zero clip edge)
+        assert!(out[32 * w + 32] > out[32 * w + 35]);
+        assert!(out[32 * w + 35] > out[32 * w + 40]);
+        assert!(out[0] < 1e-5 && out[w - 1] < 1e-5 && out[(h - 1) * w] < 1e-5);
+    }
+
+    #[test]
+    fn rgba_blur_image_padding_aligns_centered_silhouette() {
+        // Small 32x32 icon with centered 10x10 opaque square -> supersampled >= 128 px before blur
+        let w = 32usize;
+        let h = 32usize;
+        let mut raw = vec![0u8; w * h * 4];
+        for y in 11..21 {
+            for x in 11..21 {
+                let idx = (y * w + x) * 4;
+                raw[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let (img, pad_x, pad_y) = build_rgba_blur_image(&raw, w, h, 0.12);
+        // Supersampled well above 128 px so diagonal/curve blur is silky smooth
+        assert!(img.size[0] >= 140 && img.size[1] >= 140);
+        assert!(pad_x > 0.2 && pad_y > 0.2);
+        // Peak strictly centered; border strictly zero (no hard rectangular cutoff)
+        let cx = img.size[0] / 2;
+        let cy = img.size[1] / 2;
+        assert!(img.pixels[cy * img.size[0] + cx].a() >= 200);
+        assert_eq!(img.pixels[0].a(), 0);
+        assert_eq!(img.pixels[img.size[0] - 1].a(), 0);
+        // Rect expansion preserves exact center alignment
+        let base = Rect::from_center_size(pos2(100.0, 200.0), vec2(24.0, 24.0));
+        let expanded = base.expand2(vec2(base.width() * pad_x, base.height() * pad_y));
+        assert!((expanded.center().x - 100.0).abs() < 1e-4);
+        assert!((expanded.center().y - 200.0).abs() < 1e-4);
     }
 }
