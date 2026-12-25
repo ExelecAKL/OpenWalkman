@@ -770,7 +770,7 @@ impl App {
         let repeat = self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8;
         self.lib.settings = json!({"id":self.id,"eq":self.opts.equalize,"strict":self.opts.strict || self.allow_session,"bands":self.opts.bands,"repeat":repeat});
         self.lib.settings["last_played"] = encode_last_played(
-            self.has_session,
+            self.has_session && self.shell.connect_incoming_stream.is_none(),
             &self.lib.songs,
             self.id,
             self.position,
@@ -855,7 +855,10 @@ impl App {
         EMPTY.get_or_init(Song::placeholder)
     }
     fn idle_session(&self) -> bool {
-        !self.has_session && !self.is_playing() && std::env::var_os("WM_PREVIEW").is_none()
+        !self.has_session
+            && !self.is_playing()
+            && self.shell.connect_incoming_stream.is_none()
+            && std::env::var_os("WM_PREVIEW").is_none()
     }
     fn song(&self) -> &Song {
         match self.lib.songs.get(self.id) {
@@ -1115,11 +1118,7 @@ impl App {
         play_opts.auto_advance = Some(std::sync::Arc::new(move || {
             let mut d = deck_adv.lock().ok()?;
             let next = d.preload_next_for_gen(my_gen)?;
-            Some(crate::playback::NextTrack {
-                id: next.id,
-                path: next.path,
-                bits: next.bits,
-            })
+            Some(crate::playback::NextTrack::file(next.id, next.path, next.bits))
         }));
         // The supervisor is the sole OS publisher. Decoder callbacks only commit
         // their generation's state and wake it, never do artwork I/O or call JNI.
@@ -1564,6 +1563,24 @@ impl App {
     fn toggle_local(&mut self) {
         self.shell.tail = None;
         self.pulse = self.time;
+        if self.shell.connect_incoming_stream.is_some() {
+            if self.is_playing() {
+                if let Ok(g) = self.player.lock() {
+                    if let Some(p) = g.as_ref() {
+                        p.set_paused(true);
+                    }
+                }
+            } else if self.has_player() {
+                if let Ok(g) = self.player.lock() {
+                    if let Some(p) = g.as_ref() {
+                        p.set_paused(false);
+                    }
+                }
+            } else {
+                self.start_incoming_live_stream(self.position);
+            }
+            return;
+        }
         if self.lib.songs.is_empty() {
             self.choose_folder();
             return;
@@ -1619,6 +1636,20 @@ impl App {
         self.jump_local(seconds);
     }
     fn jump_local(&mut self, seconds: f64) {
+        if let Some(ref stream) = self.shell.connect_incoming_stream {
+            let clamped = seconds.clamp(0.0, stream.duration_s.max(0.0));
+            self.has_session = true;
+            self.position = clamped;
+            if self.has_player() {
+                if let Ok(g) = self.player.lock() {
+                    if let Some(p) = g.as_ref() {
+                        p.seek_in_place(clamped);
+                    }
+                }
+            }
+            self.manual_until = 0.;
+            return;
+        }
         if self.lib.songs.is_empty() {
             return;
         }
@@ -1635,6 +1666,7 @@ impl App {
         self.manual_until = 0.;
     }
     fn command(&mut self, msg: Value, play: bool) {
+        self.shell.connect_incoming_stream = None;
         if self.lib.songs.is_empty() {
             return;
         }
@@ -1713,6 +1745,30 @@ impl App {
         self.step_local(op);
     }
     fn step_local(&mut self, op: &str) {
+        if let Some(stream) = self.shell.connect_incoming_stream.clone() {
+            if op != "end" {
+                let peer = crate::connect::DiscoveredPeer {
+                    device_id: stream.from_id,
+                    name: stream.from_name,
+                    os: String::new(),
+                    ip: stream.from_ip,
+                    tcp_port: stream.from_port,
+                    playing: false,
+                    title: String::new(),
+                    artist: String::new(),
+                    trusted: true,
+                    last_seen: std::time::Instant::now(),
+                    manual: true,
+                };
+                self.shell.connect.send_remote_cmd(
+                    peer,
+                    crate::connect::RemoteCmd::StreamStep {
+                        next: op != "prev",
+                    },
+                );
+            }
+            return;
+        }
         self.command(
             json!({"op":op,"seconds":self.position}),
             self.is_playing() || op == "end",
@@ -1972,6 +2028,12 @@ impl App {
             self.shell.tail = None;
         }
         if ended {
+            if let Some(ref mut stream) = self.shell.connect_incoming_stream {
+                stream.ended = true;
+                self.position = stream.duration_s;
+                self.stop_player();
+                return;
+            }
             self.step("end");
             return;
         }
@@ -2069,7 +2131,11 @@ impl App {
         let remote_local_id = remote
             .as_ref()
             .and_then(|(_, _, st, _)| self.match_remote_local_song(st));
-        let idle = remote.is_none() && self.idle_session();
+        let live_stream = remote
+            .is_none()
+            .then(|| self.shell.connect_incoming_stream.clone())
+            .flatten();
+        let idle = remote.is_none() && live_stream.is_none() && self.idle_session();
         let (cover, base) = Self::cover_layout(c.h);
         let top = base + ((c.h - cover - 86.) * 0.5 - base) * ease(self.shell.idle);
         let meta = top + cover;
@@ -2084,6 +2150,12 @@ impl App {
             } else if rst.has_session && !self.lib.songs.is_empty() && !self.idle_session() {
                 let cp = self.song().cover.clone();
                 self.lib.cover(c.p.ctx(), &cp)
+            } else {
+                self.lib.cover(c.p.ctx(), &PathBuf::new())
+            }
+        } else if let Some(ref ls) = live_stream {
+            if let Some((ref ltex, lcols)) = ls.cover_tex {
+                (ltex.clone(), lcols)
             } else {
                 self.lib.cover(c.p.ctx(), &PathBuf::new())
             }
@@ -2313,6 +2385,13 @@ impl App {
                         is_fav,
                     )
                 }
+            } else if let Some(ref ls) = live_stream {
+                (
+                    ls.title.clone(),
+                    ls.artist.clone(),
+                    ls.album.clone(),
+                    false,
+                )
             } else {
                 let s = self.song();
                 (
@@ -2452,7 +2531,7 @@ impl App {
             &disp_album,
             ticks - 1.,
         );
-        if title_feel.clicked && remote.is_none() {
+        if title_feel.clicked && remote.is_none() && live_stream.is_none() {
             self.goto(Info)
         }
         if let Some(chosen_artist) = artist_clicked {
@@ -2507,7 +2586,16 @@ impl App {
     }
     fn transport(&mut self, c: &Canvas, playing: bool) {
         let remote = self.active_remote_state();
-        let idle = remote.is_none() && self.idle_session();
+        let (has_live_stream, ls_duration) = if remote.is_none() {
+            if let Some(ls) = self.shell.connect_incoming_stream.as_ref() {
+                (true, ls.duration_s)
+            } else {
+                (false, 0.0)
+            }
+        } else {
+            (false, 0.0)
+        };
+        let idle = remote.is_none() && !has_live_stream && self.idle_session();
         let h = c.h;
         let y = h - 49.;
         let bar = h - 108.;
@@ -2519,6 +2607,8 @@ impl App {
             } else {
                 0.0
             }
+        } else if has_live_stream {
+            ls_duration
         } else if idle {
             0.0
         } else {
@@ -2547,11 +2637,22 @@ impl App {
         c.text(39., bar - 20., 12., WHITE, &clock(current));
         c.text(320., bar - 20., 12., WHITE, &clock(duration));
         let q_feel = c.feel(Id::new(("queue-count", c.start.x as i32)), 132., bar - 32., 96., 20., GOLD);
-        let q_total = self.q["order"].as_array().map_or(0, Vec::len);
-        let q_label = if idle {
-            format!("—/{q_total}")
+        let q_label = if let Some((ref pid, _, _, _)) = remote {
+            let (ref qpid, ref qitems, qidx) = self.shell.connect_remote_queue;
+            if qpid == pid && !qitems.is_empty() {
+                format!("{}/{}", qidx + 1, qitems.len())
+            } else {
+                "—/—".to_owned()
+            }
+        } else if has_live_stream {
+            "Stream".to_owned()
         } else {
-            format!("{}/{q_total}", self.q["index"].as_u64().unwrap_or(0) + 1)
+            let q_total = self.q["order"].as_array().map_or(0, Vec::len);
+            if idle {
+                format!("—/{q_total}")
+            } else {
+                format!("{}/{q_total}", self.q["index"].as_u64().unwrap_or(0) + 1)
+            }
         };
         c.glow_text(
             180.,
@@ -2731,7 +2832,11 @@ impl App {
         let remote_local_id = remote
             .as_ref()
             .and_then(|(_, _, st, _)| self.match_remote_local_song(st));
-        let idle = remote.is_none() && self.idle_session();
+        let live_stream = remote
+            .is_none()
+            .then(|| self.shell.connect_incoming_stream.clone())
+            .flatten();
+        let idle = remote.is_none() && live_stream.is_none() && self.idle_session();
         let y = c.h - 34.;
         let c = &self.entrance(c, 180., y);
         let bar_feel = c.lens(180., y - 1., 344., 29., false);
@@ -2741,6 +2846,12 @@ impl App {
                 self.lib.cover(c.p.ctx(), &cp).0
             } else if let Some((_, rtex)) = self.shell.connect_peer_covers.get(pid) {
                 rtex.clone()
+            } else {
+                self.lib.cover(c.p.ctx(), &PathBuf::new()).0
+            }
+        } else if let Some(ref ls) = live_stream {
+            if let Some((ref ltex, _)) = ls.cover_tex {
+                ltex.clone()
             } else {
                 self.lib.cover(c.p.ctx(), &PathBuf::new()).0
             }
@@ -2759,7 +2870,9 @@ impl App {
             } else {
                 rst.title.clone()
             };
-            (t, format!("Playing on {pname}"))
+            (t, format!("Controlling {pname}"))
+        } else if let Some(ref ls) = live_stream {
+            (ls.title.clone(), format!("Streaming from {}", ls.from_name))
         } else if idle {
             (
                 "Nothing playing".to_owned(),
@@ -2791,7 +2904,7 @@ impl App {
             y + 9.,
             205.,
             13.,
-            if remote.is_some() {
+            if remote.is_some() || live_stream.is_some() {
                 GOLD
             } else {
                 mix(DIM, mix(WHITE, GOLD, 0.4), bar_feel.glow * 0.55)
@@ -2813,7 +2926,7 @@ impl App {
         if play_feel.clicked || c.hit(290., y - 28., 56., 56.) {
             self.toggle();
         } else if c.hit(8., y - 30., 274., 60.) {
-            if remote.is_some() {
+            if remote.is_some() || live_stream.is_some() {
                 self.goto(Now);
             } else if self.lib.songs.is_empty() {
                 self.choose_folder();

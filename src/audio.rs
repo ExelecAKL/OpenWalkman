@@ -1,6 +1,6 @@
 use crate::dsd;
 use serde_json::{json, Value};
-use std::io::{BufReader, ErrorKind};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{Decoder, DecoderOptions, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3},
@@ -10,6 +10,43 @@ use symphonia::core::{
     probe::Hint,
     units::{Time, TimeBase},
 };
+
+/// Seekable, thread-safe byte stream used for both local files and bit-perfect LAN streaming.
+pub trait ReadSeek: Read + Seek + Send + Sync {}
+impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
+
+/// Thin `symphonia::core::io::MediaSource` adapter around any `Box<dyn ReadSeek>`.
+pub struct SeekableMedia {
+    inner: Box<dyn ReadSeek>,
+    len: Option<u64>,
+}
+
+impl SeekableMedia {
+    pub fn new(inner: Box<dyn ReadSeek>, len: Option<u64>) -> Self {
+        Self { inner, len }
+    }
+}
+
+impl Read for SeekableMedia {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for SeekableMedia {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl MediaSource for SeekableMedia {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        self.len
+    }
+}
 
 /// Maximum consecutive corrupt/reservoir-starved packets skipped before surfacing a real decode error.
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
@@ -465,5 +502,22 @@ mod tests {
             stream.decode_frames(&mut buf, 2048).unwrap();
             assert!(!buf.is_empty(), "Expected audio after in-place seek to {target}s");
         }
+    }
+
+    #[test]
+    fn seekable_media_wrapper_decodes_and_seeks_identically() {
+        let mut bytes = Vec::new();
+        for _ in 0..40 {
+            bytes.extend_from_slice(&make_mp3_frame(0, 0));
+        }
+        let len = bytes.len() as u64;
+        let media = SeekableMedia::new(Box::new(Cursor::new(bytes.clone())), Some(len));
+        let (mut wrapped, _) = Stream::new(media, 0.25).unwrap();
+        let (mut direct, _) = Stream::new(Cursor::new(bytes), 0.25).unwrap();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        wrapped.decode_frames(&mut a, 2048).unwrap();
+        direct.decode_frames(&mut b, 2048).unwrap();
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
     }
 }

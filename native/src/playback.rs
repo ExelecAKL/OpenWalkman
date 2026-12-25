@@ -7,7 +7,7 @@ use rubato::{FftFixedInOut, Resampler};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::BufReader,
+    io::{BufReader, Seek, SeekFrom},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering},
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wm_player::{
-    audio::Stream,
+    audio::{ReadSeek, SeekableMedia, Stream},
     dsd::{self, RawDsd, NEAR_DSD_RATES},
 };
 
@@ -105,11 +105,53 @@ fn silent_device_probe() {
     }
 }
 
+/// Thread-safe factory opening a bit-perfect seekable byte stream (used for zero-storage LAN streaming).
+pub type StreamOpener =
+    Arc<dyn Fn() -> Result<(Box<dyn ReadSeek>, u64), String> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum AudioSource {
+    File(PathBuf),
+    Remote(StreamOpener),
+}
+
+impl std::fmt::Debug for AudioSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(p) => f.debug_tuple("File").field(p).finish(),
+            Self::Remote(_) => f.write_str("Remote(<lan-stream>)"),
+        }
+    }
+}
+
+impl AudioSource {
+    pub fn open(&self) -> Result<(Box<dyn ReadSeek>, u64), String> {
+        match self {
+            Self::File(path) => {
+                let file = File::open(path).map_err(|e| e.to_string())?;
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                Ok((Box::new(file), len))
+            }
+            Self::Remote(opener) => opener(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NextTrack {
     pub id: usize,
-    pub path: PathBuf,
+    pub source: AudioSource,
     pub bits: u16,
+}
+
+impl NextTrack {
+    pub fn file(id: usize, path: PathBuf, bits: u16) -> Self {
+        Self {
+            id,
+            source: AudioSource::File(path),
+            bits,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +161,7 @@ pub enum BgAction {
     Play,
     Toggle,
     Jump(NextTrack, f64),
+    SeekInPlace(f64),
     Wake,
 }
 
@@ -233,7 +276,14 @@ impl Player {
     pub fn take_tape_boundary(&self) -> i8 {
         self.tape_scrub.hit_boundary.swap(0, Ordering::AcqRel)
     }
-    pub fn play(path: PathBuf, at: f64, bits: u16, mut opts: Options) -> Self {
+    /// Seeks in-place inside the currently open decoder & audio stream without reconnecting TCP or reopening WASAPI/AAudio.
+    pub fn seek_in_place(&self, seconds: f64) {
+        let _ = self.cmd_tx.send(BgAction::SeekInPlace(seconds.max(0.0)));
+    }
+    pub fn play(path: PathBuf, at: f64, bits: u16, opts: Options) -> Self {
+        Self::play_source(AudioSource::File(path), at, bits, opts)
+    }
+    pub fn play_source(source: AudioSource, at: f64, bits: u16, mut opts: Options) -> Self {
         let mix = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
         opts.mix = Some(mix.clone());
         let dsp = Arc::new(LiveDsp::new(crate::dsp::LiveConfig {
@@ -266,7 +316,7 @@ impl Player {
                 crate::win_rt::promote_decoder_thread();
                 #[cfg(target_os = "android")]
                 crate::android_audio::boost_audio_thread();
-                if let Err(msg) = run(path, at, bits, opts, &s, &tl, &pf, &ts, &m, &d, &cmd_rx) {
+                if let Err(msg) = run(source, at, bits, opts, &s, &tl, &pf, &ts, &m, &d, &cmd_rx) {
                     m.lock().unwrap().error = Some(friendly_audio_error(msg));
                 }
             })
@@ -751,7 +801,7 @@ fn sleep_interruptible(
 
 #[allow(clippy::too_many_arguments)]
 fn run(
-    path: PathBuf,
+    source: AudioSource,
     mut at: f64,
     bits: u16,
     mut opts: Options,
@@ -765,7 +815,7 @@ fn run(
 ) -> Result<(), String> {
     let mut live_track = NextTrack {
         id: opts.track_id,
-        path,
+        source,
         bits,
     };
     let mut prefetched: Option<NextTrack> = None;
@@ -844,6 +894,10 @@ fn run(
                                         m.paused = false;
                                     }
                                     notify_live = true;
+                                    route_retries = 0;
+                                }
+                                BgAction::SeekInPlace(seek_sec) => {
+                                    at = seek_sec;
                                     route_retries = 0;
                                 }
                                 BgAction::Pause => {
@@ -1201,7 +1255,7 @@ impl NativeDsdOut {
 #[allow(clippy::too_many_arguments)]
 fn run_native_dsd(
     live_track: &mut NextTrack,
-    mut raw: RawDsd<BufReader<File>>,
+    mut raw: RawDsd<BufReader<Box<dyn ReadSeek>>>,
     mut h: dsd::Header,
     at: f64,
     prefetched: &mut Option<NextTrack>,
@@ -1334,6 +1388,10 @@ fn run_native_dsd(
                         }
                     }
                     return Ok(Some((next, seek_sec)));
+                }
+                BgAction::SeekInPlace(seek_sec) => {
+                    out.flush();
+                    return Ok(Some((live_track.clone(), seek_sec)));
                 }
                 BgAction::Wake | BgAction::Pause | BgAction::Play => {}
             }
@@ -1470,7 +1528,7 @@ fn run_native_dsd(
                 if let Some(next) = next_opt {
                     let mut chained = false;
                     if next.bits == 1 {
-                        if let Ok(mut nf) = File::open(&next.path) {
+                        if let Ok((mut nf, _)) = next.source.open() {
                             if let Some(nh) = dsd::Header::parse(&mut nf) {
                                 if nh.rate() == h.rate() && nh.channels() == h.channels() {
                                     let br = BufReader::with_capacity(256 * 1024, nf);
@@ -1637,6 +1695,10 @@ fn run_native_dsd_remaster(
                         }
                     }
                     return Ok(Some((next, seek_sec)));
+                }
+                BgAction::SeekInPlace(seek_sec) => {
+                    out.flush();
+                    return Ok(Some((live_track.clone(), seek_sec)));
                 }
                 BgAction::Wake | BgAction::Pause | BgAction::Play => {}
             }
@@ -1842,8 +1904,9 @@ fn run_native_dsd_remaster(
             if let Some(next) = next_opt {
                 if next.bits == 1 {
                     deferred_next = Some(next);
-                } else if let Ok(nf) = File::open(&next.path) {
-                    if let Ok((next_dec, next_info)) = Stream::new(nf, 0.0) {
+                } else if let Ok((nf, nlen)) = next.source.open() {
+                    let media = SeekableMedia::new(nf, (nlen > 0).then_some(nlen));
+                    if let Ok((next_dec, next_info)) = Stream::new(media, 0.0) {
                         let next_rate =
                             next_info["pcm"].as_u64().unwrap_or(src_rate as u64) as u32;
                         let next_ch = next_info["channels"].as_u64().unwrap_or(2) as usize;
@@ -1903,13 +1966,13 @@ fn run_single(
     live_dsp: &LiveDsp,
     cmd_rx: &Receiver<BgAction>,
 ) -> Result<Option<(NextTrack, f64)>, String> {
-    let mut file = File::open(&live_track.path).map_err(|e| e.to_string())?;
-    let dsd_header = dsd::Header::parse(&mut file);
+    let (mut reader, mut byte_len) = live_track.source.open()?;
+    let dsd_header = dsd::Header::parse(&mut reader);
 
     // Automatic Tier 1 & Tier 2: True Native 1-bit DSD (ASIO Native DSD / WASAPI Exclusive DoP / Android 14+ Bit-Perfect USB DoP)
     if let Some(h) = dsd_header {
         if let Some(native_out) = NativeDsdOut::try_open(h, opts) {
-            let br = BufReader::with_capacity(256 * 1024, file);
+            let br = BufReader::with_capacity(256 * 1024, reader);
             if let Some(raw) = RawDsd::open(br, h, at) {
                 return run_native_dsd(
                     live_track,
@@ -1927,8 +1990,10 @@ fn run_single(
                     cmd_rx,
                 );
             }
-            // Reopen file if RawDsd open failed unexpectedly
-            file = File::open(&live_track.path).map_err(|e| e.to_string())?;
+            // Reopen source if RawDsd open failed unexpectedly
+            let reopened = live_track.source.open()?;
+            reader = reopened.0;
+            byte_len = reopened.1;
         }
     }
 
@@ -1936,7 +2001,9 @@ fn run_single(
     let live_snap = live_dsp.snapshot();
     if dsd_header.is_none() && !live_snap.direct && live_snap.fx.dsd_remastering {
         if let Some((native_out, target_dsd)) = NativeDsdOut::try_open_remaster(opts) {
-            if let Ok((dec, inf)) = Stream::new(file, at) {
+            let _ = reader.seek(SeekFrom::Start(0));
+            let media = SeekableMedia::new(reader, (byte_len > 0).then_some(byte_len));
+            if let Ok((dec, inf)) = Stream::new(media, at) {
                 let rate = inf["pcm"].as_u64().unwrap_or(44_100) as u32;
                 let ch = inf["channels"].as_u64().unwrap_or(2) as usize;
                 return run_native_dsd_remaster(
@@ -1958,11 +2025,15 @@ fn run_single(
                     cmd_rx,
                 );
             }
-            file = File::open(&live_track.path).map_err(|e| e.to_string())?;
+            let reopened = live_track.source.open()?;
+            reader = reopened.0;
+            byte_len = reopened.1;
         }
     }
 
     // Tier 3 (for DSD when hardware cannot take Native DSD): Automatic Near-DSD Multi-Rate DXD (352.8 -> 176.4 -> 88.2 kHz)
+    let _ = reader.seek(SeekFrom::Start(0));
+    let media = SeekableMedia::new(reader, (byte_len > 0).then_some(byte_len));
     let (mut decoder, info, mut cur_dsd_mult) = if let Some(h) = dsd_header {
         let best_pcm = if opts.exclusive {
             #[cfg(windows)]
@@ -1982,10 +2053,10 @@ fn run_single(
         } else {
             Shared::best_near_dsd_rate(&opts.device)
         };
-        let (dec, inf) = Stream::new_with_dsd_pcm(file, at, best_pcm, 6.0)?;
+        let (dec, inf) = Stream::new_with_dsd_pcm(media, at, best_pcm, 6.0)?;
         (dec, inf, h.dsd_multiple())
     } else {
-        let (dec, inf) = Stream::new(file, at)?;
+        let (dec, inf) = Stream::new(media, at)?;
         (dec, inf, 0u16)
     };
 
@@ -2200,6 +2271,24 @@ fn run_single(
                         }
                     }
                     return Ok(Some((next, seek_sec)));
+                }
+                BgAction::SeekInPlace(seek_sec) => {
+                    output.flush();
+                    let played_now = output.position().unwrap_or(sent);
+                    sent = played_now;
+                    pending[0].clear();
+                    pending[1].clear();
+                    source_frames = 0;
+                    track_sent_base = sent;
+                    track_play_base = played_now;
+                    track_start_sec = seek_sec;
+                    eof = false;
+                    if decoder.seek(seek_sec).is_err() {
+                        return Ok(Some((live_track.clone(), seek_sec)));
+                    }
+                    if let Ok(mut m) = meter.lock() {
+                        m.seconds = seek_sec;
+                    }
                 }
                 BgAction::Wake | BgAction::Pause | BgAction::Play => {}
             }
@@ -2552,8 +2641,9 @@ fn run_single(
                 if next.bits == 1 {
                     // Always reopen for DSD so Native DSD / DoP / DXD negotiates automatically!
                     deferred_next = Some(next);
-                } else if let Ok(file) = File::open(&next.path) {
-                    if let Ok((next_dec, next_info)) = Stream::new(file, 0.0) {
+                } else if let Ok((nf, nlen)) = next.source.open() {
+                    let media = SeekableMedia::new(nf, (nlen > 0).then_some(nlen));
+                    if let Ok((next_dec, next_info)) = Stream::new(media, 0.0) {
                         let next_rate =
                             next_info["pcm"].as_u64().unwrap_or(rate as u64) as u32;
                         let next_ch = next_info["channels"].as_u64().unwrap_or(2) as usize;
@@ -2687,16 +2777,8 @@ fn route_change_recovery_classifier() {
 
 #[test]
 fn preserve_prefetched_keeps_earliest_queued_track_on_route_disconnect() {
-    let track_b = NextTrack {
-        id: 2,
-        path: PathBuf::from("b.flac"),
-        bits: 16,
-    };
-    let track_c = NextTrack {
-        id: 3,
-        path: PathBuf::from("c.flac"),
-        bits: 24,
-    };
+    let track_b = NextTrack::file(2, PathBuf::from("b.flac"), 16);
+    let track_c = NextTrack::file(3, PathBuf::from("c.flac"), 24);
     let mut prefetched = None;
     let mut pending = VecDeque::from([(44100, track_b.clone())]);
     let mut deferred = Some(track_c.clone());

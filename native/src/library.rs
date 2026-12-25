@@ -288,12 +288,19 @@ impl Library {
                 }
             }
         }
+        let legacy_cast_cache = folder.join("cast_cache");
+        if legacy_cast_cache.is_dir() {
+            let _ = fs::remove_dir_all(&legacy_cast_cache);
+        }
         if let Some(saved) = settings["songs"].as_array() {
             for item in saved {
                 let Some(name) = item["path"].as_str() else {
                     continue;
                 };
                 let path = PathBuf::from(name);
+                if path.starts_with(&legacy_cast_cache) {
+                    continue;
+                }
                 #[cfg(target_os = "android")]
                 if path.to_string_lossy().contains("/assets/demo/") {
                     continue;

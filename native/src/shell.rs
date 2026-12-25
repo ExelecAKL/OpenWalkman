@@ -877,20 +877,19 @@ struct Shell {
     connect_device_name: String,
     connect_trusted: Vec<crate::connect::TrustedPeer>,
     connect_selected_peer: Option<String>,
-    connect_send_target: Option<String>,
     connect_peer_states: HashMap<String, (crate::connect::RemotePlaybackState, std::time::Instant)>,
     connect_peer_covers: HashMap<String, (String, TextureHandle)>,
+    connect_remote_queue: (String, Vec<crate::connect::RemoteQueueItem>, usize),
     connect_manual_ip: String,
     connect_manual_open: bool,
     connect_consent_queue: std::collections::VecDeque<crate::connect::IncomingConsent>,
     connect_active_output: Option<(String, String, String, u16)>,
-    connect_incoming_cast: Option<IncomingCastSession>,
+    connect_incoming_stream: Option<IncomingLiveStream>,
     connect_send_picker: Option<(Vec<usize>, String)>,
-    connect_quick_share_filter: String,
-    connect_quick_share_mode: usize,
     connect_last_state_push: f64,
     connect_last_lib_rev: u64,
-    connect_precast_sent: Option<(usize, usize)>,
+    connect_last_queue_rev: u64,
+    connect_stream_end_handled: u64,
     connect_end: f32,
 }
 impl Shell {
@@ -1033,11 +1032,21 @@ impl Shell {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(crate::connect::generate_device_id);
-        let connect_device_name = saved["connect_device_name"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(crate::connect::local_device_name);
+        let connect_device_name = {
+            let raw = saved["connect_device_name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(crate::connect::local_device_name);
+            #[cfg(windows)]
+            let cleaned = raw
+                .strip_suffix(" (PC)")
+                .map(str::to_owned)
+                .unwrap_or(raw);
+            #[cfg(not(windows))]
+            let cleaned = raw;
+            cleaned
+        };
         let connect_trusted: Vec<crate::connect::TrustedPeer> = saved["connect_trusted"]
             .as_array()
             .map(|arr| {
@@ -1052,6 +1061,7 @@ impl Shell {
             .cloned()
             .unwrap_or_else(|| lib.folder.join("Music"))
             .join("Walkman Connect");
+        let connect_fallback_save_dir = lib.folder.join("Music").join("Walkman Connect");
         let connect_wake_ctx = ctx.clone();
         let connect = crate::connect::ConnectHost::start(
             crate::connect::ConnectConfig {
@@ -1060,6 +1070,7 @@ impl Shell {
                 enabled: connect_enabled && !preview_mode,
                 trusted_peers: connect_trusted.clone(),
                 save_dir: connect_save_dir,
+                fallback_save_dir: connect_fallback_save_dir,
                 cast_cache_dir: lib.folder.join("cast_cache"),
                 tcp_port: if preview_mode {
                     0
@@ -1319,20 +1330,19 @@ impl Shell {
             connect_device_name,
             connect_trusted,
             connect_selected_peer: None,
-            connect_send_target: None,
             connect_peer_states: HashMap::new(),
             connect_peer_covers: HashMap::new(),
+            connect_remote_queue: (String::new(), Vec::new(), 0),
             connect_manual_ip: String::new(),
             connect_manual_open: false,
             connect_consent_queue: Default::default(),
             connect_active_output: None,
-            connect_incoming_cast: None,
+            connect_incoming_stream: None,
             connect_send_picker: None,
-            connect_quick_share_filter: String::new(),
-            connect_quick_share_mode: 0,
             connect_last_state_push: -10.0,
             connect_last_lib_rev: 0,
-            connect_precast_sent: None,
+            connect_last_queue_rev: 0,
+            connect_stream_end_handled: 0,
             connect_end: 620.0,
         }
     }
@@ -2899,9 +2909,20 @@ impl App {
         }
         if player {
             let remote = self.active_remote_state();
-            let idle = remote.is_none() && self.idle_session();
+            let (has_live_stream, ls_hires, ls_dsd, ls_format) = if remote.is_none() {
+                if let Some(ls) = self.shell.connect_incoming_stream.as_ref() {
+                    (true, ls.hires, ls.is_dsd, ls.format.clone())
+                } else {
+                    (false, false, false, String::new())
+                }
+            } else {
+                (false, false, false, String::new())
+            };
+            let idle = remote.is_none() && !has_live_stream && self.idle_session();
             let hr = if let Some((_, _, ref rst, _)) = remote {
                 rst.format.contains("24 bit") || rst.format.contains("DSD") || rst.format.contains("96") || rst.format.contains("192")
+            } else if has_live_stream {
+                ls_hires
             } else {
                 !idle && self.song().info["hires"] == true
             };
@@ -2914,6 +2935,8 @@ impl App {
                 } else {
                     rst.format.clone()
                 }
+            } else if has_live_stream {
+                ls_format
             } else if idle {
                 "Walkman  ·  Ready".to_owned()
             } else {
@@ -2932,6 +2955,8 @@ impl App {
             );
             let is_dsd = if let Some((_, _, ref rst, _)) = remote {
                 rst.format.starts_with("DSD")
+            } else if has_live_stream {
+                ls_dsd
             } else {
                 !idle && self.song().bits() == 1
             };
@@ -2960,7 +2985,7 @@ impl App {
                     info_feel.glow,
                 )
             }
-            if !idle && remote.is_none() && info_feel.clicked {
+            if !idle && remote.is_none() && !has_live_stream && info_feel.clicked {
                 self.goto(Info)
             }
             let lyr_feel = c.glass(243., 29., 17., false);

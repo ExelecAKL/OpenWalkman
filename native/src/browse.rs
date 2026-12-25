@@ -599,6 +599,12 @@ impl App {
                     top += 31.;
                 }
             } else {
+                if self.shell.connect_active_output.is_some() {
+                    let bottom = c.h - if self.shell.wide { 22. } else { 86. };
+                    self.render_remote_queue_rows(c, w, top, bottom);
+                    self.mini(c);
+                    return;
+                }
                 // Play Queue compact header bar: track count + drag hint + Clear button.
                 let q_len = self.q["order"]
                     .as_array()

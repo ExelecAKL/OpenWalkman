@@ -2,20 +2,22 @@
 //!
 //! Unifies three capabilities over a single local Wi-Fi / Personal Hotspot protocol (`WMCONN1`)
 //! with zero external crates, zero internet, and zero Google Play Services:
-//! 1. **Discovery & 4-Digit PIN Pairing:** UDP multicast (`239.255.77.77:41720`) + IPv4 broadcast
-//!    with manual IPv4 fallback and one-time 4-digit PIN consent + persistent trusted peers.
-//! 2. **Spotify Connect–Style Audio Handoff & Lossless Casting (`CastPlay` / `CastPreload`):**
-//!    Zero-copy local track match (`< 20 ms`) or bit-exact lossless file + `.elrc` sidecar stream
-//!    into a self-cleaning `<app_data>/cast_cache/` played through the target's native engine.
-//! 3. **Bidirectional Offline Remote Control & Quick Share (`RemoteCmd` / `LibrarySave`):**
-//!    Live Now Playing mirror, transport/volume/seek/library control, and raw 256 KB TCP song,
-//!    album & playlist transfer with streaming pure-Rust SHA-256 verification and atomic rename.
+//! 1. **Discovery & Simple Trust Pairing:** UDP multicast (`239.255.77.77:41720`) + IPv4 broadcast
+//!    + unicast keepalive with manual IPv4 fallback and coalesced Allow/Decline consent.
+//! 2. **Bit-Perfect Zero-Storage Local Streaming & Smart Local Match (`CastPlayExisting` / `CastStreamPlay`):**
+//!    Instant (`< 15 ms`) local library match across filenames/sizes/metadata, or zero-disk
+//!    demand-paged LAN TCP byte-range streaming (`RemoteMediaSource`, <= 4 MB RAM cache, 0 bytes
+//!    written to storage) supporting bit-perfect FLAC/WAV/ALAC/MP3 AND Native 1-bit DSD64–DSD512.
+//! 3. **Symmetric Bidirectional Remote Control, Shared Queue & Song `⋮` Sending:**
+//!    Single persistent `TCP_NODELAY` control session, live Now Playing + shared Play Queue mirror,
+//!    symmetric mid-playback swapping in both directions, and SHA-256 verified Song `⋮` transfers
+//!    with two-phase `TransferStart → Ready` handshake and Android Scoped Storage writable fallback.
 
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     sync::{
@@ -31,8 +33,12 @@ pub const DISCOVERY_PORT: u16 = 41720;
 pub const MULTICAST_IP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
 pub const DEFAULT_TCP_PORT: u16 = 41721;
 const TRANSFER_CHUNK: usize = 256 * 1024;
+const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const STREAM_CACHE_CHUNKS: usize = 16; // 4 MB max RAM sliding cache, 0 bytes disk!
+const MAX_STREAM_READ: usize = 512 * 1024;
 const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
 const MAX_COVER_LEN: usize = 1024 * 1024;
+const MAX_LYRICS_LEN: usize = 256 * 1024;
 const PEER_TTL: Duration = Duration::from_secs(25);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -255,6 +261,7 @@ pub fn sanitize_transfer_filename(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+#[allow(dead_code)]
 pub fn is_lyric_extension(name: &str) -> bool {
     Path::new(name)
         .extension()
@@ -262,11 +269,76 @@ pub fn is_lyric_extension(name: &str) -> bool {
         .is_some_and(|e| LYRIC_EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+#[allow(dead_code)]
 pub fn is_audio_extension(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Normalizes track metadata (title, artist, album) for reliable cross-device matching
+/// even when punctuation/separators differ (e.g. `"AC/DC"` vs `"AC-DC"` vs `"AC_DC"`).
+pub fn normalize_track_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == '\'' || ch == '’' || ch == '‘' || ch == '`' {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_unknown_meta(norm: &str) -> bool {
+    norm.is_empty() || norm == "unknown" || norm == "unknown artist" || norm == "unknown album"
+}
+
+fn format_quality_rank(format: &str, hires: bool) -> u8 {
+    let f = format.to_ascii_uppercase();
+    let lossless = f.contains("DSD")
+        || f.contains("FLAC")
+        || f.contains("WAV")
+        || f.contains("ALAC")
+        || f.contains("AIFF");
+    match (hires, lossless) {
+        (true, true) => 4,
+        (false, true) => 3,
+        (true, false) => 2,
+        (false, false) => 1,
+    }
+}
+
+/// Verifies `dir` can be created and written to (handles Android 10–15 Scoped Storage EACCES).
+fn probe_writable_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".wm_probe_{}.tmp", random_hex("probe", 3)));
+    let mut f = fs::File::create(&probe)?;
+    f.write_all(b"ok")?;
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Resolves the best writable save directory (prefers user Music folder, falls back to app Music folder).
+fn resolve_writable_save_dir(primary: &Path, fallback: &Path) -> io::Result<PathBuf> {
+    if !primary.as_os_str().is_empty() && probe_writable_dir(primary).is_ok() {
+        return Ok(primary.to_path_buf());
+    }
+    probe_writable_dir(fallback)?;
+    Ok(fallback.to_path_buf())
 }
 
 /// Deterministic symmetric 4-digit pairing PIN derived from both devices' IDs.
@@ -464,6 +536,19 @@ pub struct RemotePlaybackState {
     pub cast_from_name: Option<String>,
     pub cast_is_cached_only: bool,
     pub song_count: usize,
+    pub queue_rev: u64,
+    pub live_stream_ended: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteQueueItem {
+    pub queue_index: usize,
+    pub song_id: usize,
+    pub title: String,
+    pub artist: String,
+    pub format: String,
+    pub duration_s: f64,
+    pub is_current: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -504,7 +589,11 @@ pub enum RemoteCmd {
     CycleRepeat,
     PlayTrack { id: usize },
     QueueTrack { id: usize },
+    PlayQueueIndex { queue_index: usize },
     StopCast,
+    HandoffToCaller,
+    TakeBackStream { position_s: f64, auto_play: bool },
+    StreamStep { next: bool },
     SaveCastToLibrary,
     PushCurrentToCaller,
     QueryLibrary { query: String, limit: usize },
@@ -514,7 +603,27 @@ pub enum RemoteCmd {
 pub enum TransferPurpose {
     LibrarySave,
     CastPlay,
+    #[allow(dead_code)]
     CastPreload,
+}
+
+#[derive(Clone, Debug)]
+pub struct CastStreamMeta {
+    pub stream_token: u64,
+    pub start_position_s: f64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub format: String,
+    pub duration_s: f64,
+    pub auto_play: bool,
+    pub hires: bool,
+    pub is_dsd: bool,
+    pub bits: u16,
+    pub file_name: String,
+    pub file_size: u64,
+    pub source_device_id: String,
+    pub source_device_name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -590,6 +699,11 @@ pub enum ConnectEvent {
         cover_hash: String,
         bytes: Vec<u8>,
     },
+    PeerQueueUpdated {
+        peer_id: String,
+        items: Vec<RemoteQueueItem>,
+        current_index: usize,
+    },
     PeerLibraryResults {
         #[allow(dead_code)]
         peer_id: String,
@@ -603,9 +717,10 @@ pub enum ConnectEvent {
         peer_name: String,
     },
     RemoteCommandReceived {
-        #[allow(dead_code)]
         from_id: String,
         from_name: String,
+        from_ip: String,
+        from_port: u16,
         cmd: RemoteCmd,
     },
     FilesReceived {
@@ -613,19 +728,32 @@ pub enum ConnectEvent {
         saved_paths: Vec<PathBuf>,
     },
     CastPlayReceived {
+        #[allow(dead_code)]
         from_id: String,
         from_name: String,
+        #[allow(dead_code)]
+        from_ip: String,
+        #[allow(dead_code)]
+        from_port: u16,
         audio_path: PathBuf,
         lyric_path: Option<PathBuf>,
         meta: CastPlayMeta,
+        #[allow(dead_code)]
         from_local_library: bool,
     },
+    CastStreamReceived {
+        from_id: String,
+        from_name: String,
+        from_ip: String,
+        from_port: u16,
+        meta: CastStreamMeta,
+        cover_bytes: Option<Vec<u8>>,
+        lyrics_text: Option<String>,
+    },
+    #[allow(dead_code)]
     CastPreloaded {
-        #[allow(dead_code)]
         audio_path: PathBuf,
-        #[allow(dead_code)]
         lyric_path: Option<PathBuf>,
-        #[allow(dead_code)]
         meta: CastPlayMeta,
     },
     CastOutputActive {
@@ -689,6 +817,8 @@ impl JsonCodec for RemotePlaybackState {
             "cast_from_name": self.cast_from_name,
             "cast_is_cached_only": self.cast_is_cached_only,
             "song_count": self.song_count,
+            "queue_rev": self.queue_rev,
+            "live_stream_ended": self.live_stream_ended,
         })
     }
     fn from_json(v: &Value) -> Option<Self> {
@@ -712,6 +842,74 @@ impl JsonCodec for RemotePlaybackState {
             cast_from_name: v.get("cast_from_name").and_then(|x| x.as_str()).map(str::to_owned),
             cast_is_cached_only: b_of(v, "cast_is_cached_only"),
             song_count: u64_of(v, "song_count") as usize,
+            queue_rev: u64_of(v, "queue_rev"),
+            live_stream_ended: b_of(v, "live_stream_ended"),
+        })
+    }
+}
+
+impl JsonCodec for RemoteQueueItem {
+    fn to_json(&self) -> Value {
+        json!({
+            "queue_index": self.queue_index,
+            "song_id": self.song_id,
+            "title": self.title,
+            "artist": self.artist,
+            "format": self.format,
+            "duration_s": self.duration_s,
+            "is_current": self.is_current,
+        })
+    }
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            queue_index: u64_of(v, "queue_index") as usize,
+            song_id: u64_of(v, "song_id") as usize,
+            title: s_of(v, "title"),
+            artist: s_of(v, "artist"),
+            format: s_of(v, "format"),
+            duration_s: f64_of(v, "duration_s"),
+            is_current: b_of(v, "is_current"),
+        })
+    }
+}
+
+impl JsonCodec for CastStreamMeta {
+    fn to_json(&self) -> Value {
+        json!({
+            "stream_token": self.stream_token,
+            "start_position_s": self.start_position_s,
+            "title": self.title,
+            "artist": self.artist,
+            "album": self.album,
+            "format": self.format,
+            "duration_s": self.duration_s,
+            "auto_play": self.auto_play,
+            "hires": self.hires,
+            "is_dsd": self.is_dsd,
+            "bits": self.bits,
+            "file_name": self.file_name,
+            "file_size": self.file_size,
+            "source_device_id": self.source_device_id,
+            "source_device_name": self.source_device_name,
+        })
+    }
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            stream_token: u64_of(v, "stream_token"),
+            start_position_s: f64_of(v, "start_position_s"),
+            title: s_of(v, "title"),
+            artist: s_of(v, "artist"),
+            album: s_of(v, "album"),
+            format: s_of(v, "format"),
+            duration_s: f64_of(v, "duration_s"),
+            auto_play: b_of(v, "auto_play"),
+            hires: b_of(v, "hires"),
+            is_dsd: b_of(v, "is_dsd"),
+            bits: u64_of(v, "bits") as u16,
+            file_name: s_of(v, "file_name"),
+            file_size: u64_of(v, "file_size"),
+            source_device_id: s_of(v, "source_device_id"),
+            source_device_name: s_of(v, "source_device_name"),
         })
     }
 }
@@ -808,7 +1006,20 @@ impl JsonCodec for RemoteCmd {
             Self::CycleRepeat => json!({"op": "CycleRepeat"}),
             Self::PlayTrack { id } => json!({"op": "PlayTrack", "id": id}),
             Self::QueueTrack { id } => json!({"op": "QueueTrack", "id": id}),
+            Self::PlayQueueIndex { queue_index } => {
+                json!({"op": "PlayQueueIndex", "queue_index": queue_index})
+            }
             Self::StopCast => json!({"op": "StopCast"}),
+            Self::HandoffToCaller => json!({"op": "HandoffToCaller"}),
+            Self::TakeBackStream {
+                position_s,
+                auto_play,
+            } => json!({
+                "op": "TakeBackStream",
+                "position_s": position_s,
+                "auto_play": auto_play,
+            }),
+            Self::StreamStep { next } => json!({"op": "StreamStep", "next": next}),
             Self::SaveCastToLibrary => json!({"op": "SaveCastToLibrary"}),
             Self::PushCurrentToCaller => json!({"op": "PushCurrentToCaller"}),
             Self::QueryLibrary { query, limit } => {
@@ -829,7 +1040,16 @@ impl JsonCodec for RemoteCmd {
             "CycleRepeat" => Some(Self::CycleRepeat),
             "PlayTrack" => Some(Self::PlayTrack { id: u64_of(v, "id") as usize }),
             "QueueTrack" => Some(Self::QueueTrack { id: u64_of(v, "id") as usize }),
+            "PlayQueueIndex" => Some(Self::PlayQueueIndex {
+                queue_index: u64_of(v, "queue_index") as usize,
+            }),
             "StopCast" => Some(Self::StopCast),
+            "HandoffToCaller" => Some(Self::HandoffToCaller),
+            "TakeBackStream" => Some(Self::TakeBackStream {
+                position_s: f64_of(v, "position_s"),
+                auto_play: b_of(v, "auto_play"),
+            }),
+            "StreamStep" => Some(Self::StreamStep { next: b_of(v, "next") }),
             "SaveCastToLibrary" => Some(Self::SaveCastToLibrary),
             "PushCurrentToCaller" => Some(Self::PushCurrentToCaller),
             "QueryLibrary" => Some(Self::QueryLibrary {
@@ -970,6 +1190,7 @@ impl JsonCodec for TransferFileSpec {
 
 enum WireRequest {
     GetState,
+    GetQueue,
     GetCover {
         cover_hash: String,
     },
@@ -979,9 +1200,21 @@ enum WireRequest {
     CheckTrackMatch {
         file_name: String,
         file_size: u64,
+        title: String,
+        artist: String,
+        album: String,
+        duration_s: f64,
     },
     CastPlayExisting {
         meta: CastPlayMeta,
+    },
+    CastStreamPlay {
+        meta: CastStreamMeta,
+        cover_len: u32,
+        lyrics_len: u32,
+    },
+    OpenStream {
+        stream_token: u64,
     },
     TransferStart {
         purpose: TransferPurpose,
@@ -994,16 +1227,42 @@ impl JsonCodec for WireRequest {
     fn to_json(&self) -> Value {
         match self {
             Self::GetState => json!({"type": "GetState"}),
+            Self::GetQueue => json!({"type": "GetQueue"}),
             Self::GetCover { cover_hash } => json!({"type": "GetCover", "cover_hash": cover_hash}),
             Self::SendCmd { cmd } => json!({"type": "SendCmd", "cmd": cmd.to_json()}),
-            Self::CheckTrackMatch { file_name, file_size } => json!({
+            Self::CheckTrackMatch {
+                file_name,
+                file_size,
+                title,
+                artist,
+                album,
+                duration_s,
+            } => json!({
                 "type": "CheckTrackMatch",
                 "file_name": file_name,
                 "file_size": file_size,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "duration_s": duration_s,
             }),
             Self::CastPlayExisting { meta } => {
                 json!({"type": "CastPlayExisting", "meta": meta.to_json()})
             }
+            Self::CastStreamPlay {
+                meta,
+                cover_len,
+                lyrics_len,
+            } => json!({
+                "type": "CastStreamPlay",
+                "meta": meta.to_json(),
+                "cover_len": cover_len,
+                "lyrics_len": lyrics_len,
+            }),
+            Self::OpenStream { stream_token } => json!({
+                "type": "OpenStream",
+                "stream_token": stream_token,
+            }),
             Self::TransferStart { purpose, files, cast_meta } => json!({
                 "type": "TransferStart",
                 "purpose": purpose.to_json(),
@@ -1015,15 +1274,28 @@ impl JsonCodec for WireRequest {
     fn from_json(v: &Value) -> Option<Self> {
         match v.get("type")?.as_str()? {
             "GetState" => Some(Self::GetState),
+            "GetQueue" => Some(Self::GetQueue),
             "GetCover" => Some(Self::GetCover { cover_hash: s_of(v, "cover_hash") }),
             "SendCmd" => Some(Self::SendCmd { cmd: RemoteCmd::from_json(v.get("cmd")?)? }),
             "CheckTrackMatch" => Some(Self::CheckTrackMatch {
                 file_name: s_of(v, "file_name"),
                 file_size: u64_of(v, "file_size"),
+                title: s_of(v, "title"),
+                artist: s_of(v, "artist"),
+                album: s_of(v, "album"),
+                duration_s: f64_of(v, "duration_s"),
             }),
             "CastPlayExisting" => {
                 Some(Self::CastPlayExisting { meta: CastPlayMeta::from_json(v.get("meta")?)? })
             }
+            "CastStreamPlay" => Some(Self::CastStreamPlay {
+                meta: CastStreamMeta::from_json(v.get("meta")?)?,
+                cover_len: u64_of(v, "cover_len") as u32,
+                lyrics_len: u64_of(v, "lyrics_len") as u32,
+            }),
+            "OpenStream" => Some(Self::OpenStream {
+                stream_token: u64_of(v, "stream_token"),
+            }),
             "TransferStart" => {
                 let purpose = TransferPurpose::from_json(v.get("purpose")?)?;
                 let files = v
@@ -1045,6 +1317,10 @@ impl JsonCodec for WireRequest {
 
 enum WireResponse {
     State(RemotePlaybackState),
+    Queue {
+        items: Vec<RemoteQueueItem>,
+        current_index: usize,
+    },
     Cover {
         found: bool,
         bytes_len: u32,
@@ -1070,6 +1346,14 @@ impl JsonCodec for WireResponse {
     fn to_json(&self) -> Value {
         match self {
             Self::State(st) => json!({"type": "State", "state": st.to_json()}),
+            Self::Queue {
+                items,
+                current_index,
+            } => json!({
+                "type": "Queue",
+                "items": items.iter().map(JsonCodec::to_json).collect::<Vec<_>>(),
+                "current_index": current_index,
+            }),
             Self::Cover { found, bytes_len } => {
                 json!({"type": "Cover", "found": found, "bytes_len": bytes_len})
             }
@@ -1089,6 +1373,17 @@ impl JsonCodec for WireResponse {
     fn from_json(v: &Value) -> Option<Self> {
         match v.get("type")?.as_str()? {
             "State" => Some(Self::State(RemotePlaybackState::from_json(v.get("state")?)?)),
+            "Queue" => {
+                let items = v
+                    .get("items")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(RemoteQueueItem::from_json).collect())
+                    .unwrap_or_default();
+                Some(Self::Queue {
+                    items,
+                    current_index: u64_of(v, "current_index") as usize,
+                })
+            }
             "Cover" => Some(Self::Cover {
                 found: b_of(v, "found"),
                 bytes_len: u64_of(v, "bytes_len") as u32,
@@ -1152,9 +1447,17 @@ pub struct ConnectConfig {
     pub enabled: bool,
     pub trusted_peers: Vec<TrustedPeer>,
     pub save_dir: PathBuf,
+    pub fallback_save_dir: PathBuf,
     pub cast_cache_dir: PathBuf,
     pub tcp_port: u16,
     pub enable_udp_discovery: bool,
+}
+
+struct StreamGrant {
+    peer_id: String,
+    path: PathBuf,
+    file_size: u64,
+    last_used: Instant,
 }
 
 struct PendingConsentSlot {
@@ -1178,7 +1481,10 @@ struct LocalSnapshot {
     state: RemotePlaybackState,
     cover_path: PathBuf,
     library: Vec<LocalLibraryEntry>,
+    queue: Vec<RemoteQueueItem>,
+    queue_current_index: usize,
     save_dir: PathBuf,
+    fallback_save_dir: PathBuf,
     cast_cache_dir: PathBuf,
     device_name: String,
 }
@@ -1193,6 +1499,8 @@ struct SharedHost {
     trusted: Mutex<HashMap<String, TrustedPeer>>,
     peers: Mutex<HashMap<String, DiscoveredPeer>>,
     active_peer_id: Mutex<Option<String>>,
+    active_streams: Mutex<HashMap<u64, StreamGrant>>,
+    next_stream_token: AtomicU64,
     events: Mutex<VecDeque<ConnectEvent>>,
     progress: Mutex<TransferProgress>,
     pending_consents: Mutex<HashMap<u64, Arc<PendingConsentSlot>>>,
@@ -1220,32 +1528,142 @@ impl SharedHost {
         self.set_progress(TransferProgress::default());
     }
 
-    fn find_local_match(&self, file_name: &str, file_size: u64) -> Option<(PathBuf, bool)> {
-        let safe_name = sanitize_transfer_filename(file_name)?;
-        let (lib_hit, cache_dir) = {
-            let local = self.local.lock().ok()?;
-            let hit = local
-                .library
+    fn register_stream_grant(&self, peer_id: &str, path: PathBuf, file_size: u64) -> u64 {
+        let token = self.next_stream_token.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        if let Ok(mut map) = self.active_streams.lock() {
+            // Prune stale grants (> 30 min idle) and cap to latest 4 grants per peer
+            map.retain(|_, g| now.duration_since(g.last_used) < Duration::from_secs(1800));
+            let mut peer_tokens: Vec<(u64, Instant)> = map
                 .iter()
-                .find(|e| {
-                    e.file_name.eq_ignore_ascii_case(&safe_name)
-                        && (file_size == 0 || e.file_size == file_size)
-                        && e.path.is_file()
-                })
-                .map(|e| e.path.clone());
-            (hit, local.cast_cache_dir.clone())
-        };
-        if let Some(p) = lib_hit {
-            return Some((p, true));
+                .filter(|(_, g)| g.peer_id == peer_id)
+                .map(|(&t, g)| (t, g.last_used))
+                .collect();
+            if peer_tokens.len() >= 4 {
+                peer_tokens.sort_by_key(|&(_, at)| at);
+                for (old_tok, _) in peer_tokens.into_iter().take(1) {
+                    map.remove(&old_tok);
+                }
+            }
+            map.insert(
+                token,
+                StreamGrant {
+                    peer_id: peer_id.to_owned(),
+                    path,
+                    file_size,
+                    last_used: now,
+                },
+            );
         }
-        let cached = cache_dir.join(&safe_name);
-        if cached.is_file() {
-            let ok_size = file_size == 0
-                || fs::metadata(&cached).map(|m| m.len() == file_size).unwrap_or(false);
-            if ok_size {
-                return Some((cached, false));
+        token
+    }
+
+    fn get_stream_grant(&self, peer_id: &str, token: u64) -> Option<(PathBuf, u64)> {
+        let mut map = self.active_streams.lock().ok()?;
+        let grant = map.get_mut(&token)?;
+        if grant.peer_id != peer_id || !grant.path.is_file() {
+            return None;
+        }
+        grant.last_used = Instant::now();
+        Some((grant.path.clone(), grant.file_size))
+    }
+
+    /// Smart quality-ranked local library matcher (zero `cast_cache` — strictly local library!).
+    /// Matches exact file+size, normalized title+artist+duration (preferring album/Hi-Res/lossless),
+    /// case-insensitive filename, or unknown-artist title+duration fallback.
+    fn find_local_match(
+        &self,
+        file_name: &str,
+        file_size: u64,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_s: f64,
+    ) -> Option<(PathBuf, bool)> {
+        let local = self.local.lock().ok()?;
+        let safe_name = sanitize_transfer_filename(file_name);
+        let norm_title = normalize_track_key(title);
+        let norm_artist = normalize_track_key(artist);
+        let norm_album = normalize_track_key(album);
+        let dur_compat = |entry_dur: f64, tol: f64| -> bool {
+            duration_s <= 1.0 || entry_dur <= 1.0 || (entry_dur - duration_s).abs() <= tol
+        };
+
+        // Tier 1: Exact file_name (case-insensitive) + exact file_size (> 0)
+        if let Some(ref fname) = safe_name {
+            if file_size > 0 {
+                if let Some(e) = local.library.iter().find(|e| {
+                    e.file_name.eq_ignore_ascii_case(fname)
+                        && e.file_size == file_size
+                        && e.path.is_file()
+                }) {
+                    return Some((e.path.clone(), true));
+                }
             }
         }
+
+        // Tier 2: Normalized title + artist (+ compatible duration), ranked by album match -> Hi-Res/lossless -> size
+        if !is_unknown_meta(&norm_title) && !is_unknown_meta(&norm_artist) {
+            let mut best: Option<(&LocalLibraryEntry, (u8, u8, u64))> = None;
+            for e in &local.library {
+                if !e.path.is_file() || !dur_compat(e.duration_s, 6.0) {
+                    continue;
+                }
+                if normalize_track_key(&e.title) == norm_title
+                    && normalize_track_key(&e.artist) == norm_artist
+                {
+                    let alb_hit = if !is_unknown_meta(&norm_album)
+                        && normalize_track_key(&e.album) == norm_album
+                    {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    let score = (alb_hit, format_quality_rank(&e.format, e.hires), e.file_size);
+                    if best.is_none_or(|(_, bscore)| score > bscore) {
+                        best = Some((e, score));
+                    }
+                }
+            }
+            if let Some((e, _)) = best {
+                return Some((e.path.clone(), true));
+            }
+        }
+
+        // Tier 3: Case-insensitive file_name + compatible duration
+        if let Some(ref fname) = safe_name {
+            if let Some(e) = local.library.iter().find(|e| {
+                e.file_name.eq_ignore_ascii_case(fname)
+                    && dur_compat(e.duration_s, 6.0)
+                    && e.path.is_file()
+            }) {
+                return Some((e.path.clone(), true));
+            }
+        }
+
+        // Tier 4: Unknown-artist fallback (normalized title + tight ±3.0 s duration match)
+        if !is_unknown_meta(&norm_title) && duration_s > 1.0 {
+            let mut best: Option<(&LocalLibraryEntry, (u8, u64))> = None;
+            for e in &local.library {
+                if !e.path.is_file() || e.duration_s <= 1.0 {
+                    continue;
+                }
+                let ea = normalize_track_key(&e.artist);
+                if (is_unknown_meta(&norm_artist) || is_unknown_meta(&ea))
+                    && normalize_track_key(&e.title) == norm_title
+                    && (e.duration_s - duration_s).abs() <= 3.0
+                {
+                    let score = (format_quality_rank(&e.format, e.hires), e.file_size);
+                    if best.is_none_or(|(_, bscore)| score > bscore) {
+                        best = Some((e, score));
+                    }
+                }
+            }
+            if let Some((e, _)) = best {
+                return Some((e.path.clone(), true));
+            }
+        }
+
         None
     }
 }
@@ -1295,13 +1713,18 @@ impl ConnectHost {
                 state: RemotePlaybackState::default(),
                 cover_path: PathBuf::new(),
                 library: Vec::new(),
+                queue: Vec::new(),
+                queue_current_index: 0,
                 save_dir: cfg.save_dir,
+                fallback_save_dir: cfg.fallback_save_dir,
                 cast_cache_dir: cfg.cast_cache_dir.clone(),
                 device_name: cfg.device_name,
             }),
             trusted: Mutex::new(trusted_map),
             peers: Mutex::new(HashMap::new()),
             active_peer_id: Mutex::new(None),
+            active_streams: Mutex::new(HashMap::new()),
+            next_stream_token: AtomicU64::new(1),
             events: Mutex::new(VecDeque::new()),
             progress: Mutex::new(TransferProgress::default()),
             pending_consents: Mutex::new(HashMap::new()),
@@ -1310,8 +1733,10 @@ impl ConnectHost {
             on_wake,
         });
 
-        // Clean any leftover cast cache from a previous crashed session
-        let _ = cleanup_cast_dir(&cfg.cast_cache_dir, 0, &HashSet::new());
+        // Remove any legacy cast_cache directory from v1.6.0/v1.6.1 so zero storage is wasted!
+        if cfg.cast_cache_dir.is_dir() {
+            let _ = fs::remove_dir_all(&cfg.cast_cache_dir);
+        }
 
         #[cfg(target_os = "android")]
         if cfg.enabled && cfg.enable_udp_discovery {
@@ -1418,6 +1843,34 @@ impl ConnectHost {
         if let Ok(mut g) = self.shared.local.lock() {
             g.library = entries;
         }
+    }
+
+    pub fn update_local_queue(&self, items: Vec<RemoteQueueItem>, current_index: usize) {
+        if let Ok(mut g) = self.shared.local.lock() {
+            g.queue = items;
+            g.queue_current_index = current_index;
+        }
+    }
+
+    /// Creates a zero-disk, demand-paged bit-perfect LAN stream opener for `Player::play_source`.
+    pub fn build_remote_stream_opener(
+        &self,
+        peer_ip: String,
+        peer_port: u16,
+        stream_token: u64,
+        file_size: u64,
+    ) -> crate::playback::StreamOpener {
+        let shared = self.shared.clone();
+        Arc::new(move || {
+            let src = RemoteMediaSource::open(
+                shared.clone(),
+                peer_ip.clone(),
+                peer_port,
+                stream_token,
+                file_size,
+            )?;
+            Ok((Box::new(src) as Box<dyn wm_player::audio::ReadSeek>, file_size))
+        })
     }
 
     #[allow(dead_code)]
@@ -1548,7 +2001,9 @@ impl ConnectHost {
 
     pub fn clean_cast_cache(&self) {
         if let Ok(g) = self.shared.local.lock() {
-            let _ = cleanup_cast_dir(&g.cast_cache_dir, 0, &HashSet::new());
+            if g.cast_cache_dir.is_dir() {
+                let _ = fs::remove_dir_all(&g.cast_cache_dir);
+            }
         }
     }
 
@@ -1703,20 +2158,35 @@ impl ConnectHost {
         });
     }
 
-    /// Spotify Connect–style Audio Handoff & Lossless Casting (`CastPlay` or `CastPreload`).
-    /// Performs a `< 20 ms` zero-copy check first; if not already present on the target, streams
-    /// the bit-exact lossless file + optional `.elrc`/`.lrc` sidecar into `cast_cache/`.
+    /// Bit-perfect zero-storage audio handoff (`CastPlayExisting` if target owns the track,
+    /// otherwise instant demand-paged LAN TCP streaming via `CastStreamPlay` with 0 disk writes!).
+    #[allow(clippy::too_many_arguments)]
     pub fn cast_track(
         &self,
         peer: DiscoveredPeer,
         audio_path: PathBuf,
+        cover_path: PathBuf,
         lyric_path: Option<PathBuf>,
         meta: CastPlayMeta,
+        bits: u16,
+        hires: bool,
+        is_dsd: bool,
         purpose: TransferPurpose,
     ) {
         let shared = self.shared.clone();
         thread::spawn(move || {
-            let res = run_outgoing_cast(&shared, &peer, audio_path, lyric_path, meta, purpose);
+            let res = run_outgoing_cast(
+                &shared,
+                &peer,
+                audio_path,
+                cover_path,
+                lyric_path,
+                meta,
+                bits,
+                hires,
+                is_dsd,
+                purpose,
+            );
             if let Err(e) = res {
                 shared.emit(ConnectEvent::TransferFinished {
                     outgoing: true,
@@ -1945,7 +2415,7 @@ fn handle_incoming_tcp(
                 last_seen: Instant::now(),
                 manual: true,
             });
-        entry.ip = peer_ip;
+        entry.ip = peer_ip.clone();
         entry.tcp_port = hello.tcp_port;
         entry.trusted = trusted;
         entry.last_seen = Instant::now();
@@ -1971,6 +2441,20 @@ fn handle_incoming_tcp(
                     .map(|g| g.state.clone())
                     .unwrap_or_default();
                 write_json_frame(&mut stream, &WireResponse::State(st))?;
+            }
+            WireRequest::GetQueue => {
+                let (items, current_index) = shared
+                    .local
+                    .lock()
+                    .map(|g| (g.queue.clone(), g.queue_current_index))
+                    .unwrap_or_default();
+                write_json_frame(
+                    &mut stream,
+                    &WireResponse::Queue {
+                        items,
+                        current_index,
+                    },
+                )?;
             }
             WireRequest::GetCover { cover_hash } => {
                 let cover_bytes = shared
@@ -2038,6 +2522,8 @@ fn handle_incoming_tcp(
                     shared.emit(ConnectEvent::RemoteCommandReceived {
                         from_id: hello.device_id.clone(),
                         from_name: hello.name.clone(),
+                        from_ip: peer_ip.clone(),
+                        from_port: hello.tcp_port,
                         cmd,
                     });
                 }
@@ -2058,8 +2544,14 @@ fn handle_incoming_tcp(
             WireRequest::CheckTrackMatch {
                 file_name,
                 file_size,
+                title,
+                artist,
+                album,
+                duration_s,
             } => {
-                let found = shared.find_local_match(&file_name, file_size);
+                let found = shared.find_local_match(
+                    &file_name, file_size, &title, &artist, &album, duration_s,
+                );
                 write_json_frame(
                     &mut stream,
                     &WireResponse::TrackMatch {
@@ -2069,9 +2561,14 @@ fn handle_incoming_tcp(
                 )?;
             }
             WireRequest::CastPlayExisting { meta } => {
-                if let Some((audio_path, from_local_library)) =
-                    shared.find_local_match(&meta.audio_file_name, meta.audio_file_size)
-                {
+                if let Some((audio_path, from_local_library)) = shared.find_local_match(
+                    &meta.audio_file_name,
+                    meta.audio_file_size,
+                    &meta.title,
+                    &meta.artist,
+                    &meta.album,
+                    meta.duration_s,
+                ) {
                     let lyric_path = meta
                         .lyric_file_name
                         .as_deref()
@@ -2083,6 +2580,8 @@ fn handle_incoming_tcp(
                     shared.emit(ConnectEvent::CastPlayReceived {
                         from_id: hello.device_id.clone(),
                         from_name: hello.name.clone(),
+                        from_ip: peer_ip.clone(),
+                        from_port: hello.tcp_port,
                         audio_path,
                         lyric_path,
                         meta,
@@ -2103,6 +2602,64 @@ fn handle_incoming_tcp(
                     )?;
                 }
             }
+            WireRequest::CastStreamPlay {
+                meta,
+                cover_len,
+                lyrics_len,
+            } => {
+                let c_len = (cover_len as usize).min(MAX_COVER_LEN);
+                let l_len = (lyrics_len as usize).min(MAX_LYRICS_LEN);
+                let cover_bytes = if c_len > 0 {
+                    let mut buf = vec![0u8; c_len];
+                    stream.read_exact(&mut buf)?;
+                    Some(buf)
+                } else {
+                    None
+                };
+                let lyrics_text = if l_len > 0 {
+                    let mut buf = vec![0u8; l_len];
+                    stream.read_exact(&mut buf)?;
+                    String::from_utf8(buf).ok()
+                } else {
+                    None
+                };
+                shared.emit(ConnectEvent::CastStreamReceived {
+                    from_id: hello.device_id.clone(),
+                    from_name: hello.name.clone(),
+                    from_ip: peer_ip.clone(),
+                    from_port: hello.tcp_port,
+                    meta,
+                    cover_bytes,
+                    lyrics_text,
+                });
+                write_json_frame(
+                    &mut stream,
+                    &WireResponse::Ok {
+                        message: "Streaming bit-perfect audio".into(),
+                    },
+                )?;
+            }
+            WireRequest::OpenStream { stream_token } => {
+                if let Some((path, file_size)) =
+                    shared.get_stream_grant(&hello.device_id, stream_token)
+                {
+                    write_json_frame(
+                        &mut stream,
+                        &WireResponse::Ok {
+                            message: file_size.to_string(),
+                        },
+                    )?;
+                    serve_binary_stream_loop(&mut stream, &shared, &hello.device_id, stream_token, &path, file_size)?;
+                } else {
+                    write_json_frame(
+                        &mut stream,
+                        &WireResponse::Err {
+                            message: "Stream expired or unauthorized".into(),
+                        },
+                    )?;
+                }
+                break;
+            }
             WireRequest::TransferStart {
                 purpose,
                 files,
@@ -2112,6 +2669,61 @@ fn handle_incoming_tcp(
                 break;
             }
         }
+    }
+    Ok(())
+}
+
+/// Raw binary byte-range streaming server loop (12-byte request -> raw file bytes, zero JSON overhead).
+/// Allows receiver's native `Stream` / `RawDsd` decoders to play bit-perfect audio with zero disk writes!
+fn serve_binary_stream_loop(
+    stream: &mut TcpStream,
+    shared: &Arc<SharedHost>,
+    peer_id: &str,
+    stream_token: u64,
+    path: &Path,
+    file_size: u64,
+) -> io::Result<()> {
+    let mut file = fs::File::open(path)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_nodelay(true);
+    let mut req_buf = [0u8; 12];
+    let mut data_buf = vec![0u8; MAX_STREAM_READ];
+
+    while !shared.stop.load(Ordering::Acquire) && shared.enabled.load(Ordering::Relaxed) {
+        if stream.read_exact(&mut req_buf).is_err() {
+            break;
+        }
+        let offset = u64::from_be_bytes(req_buf[0..8].try_into().unwrap());
+        let len = u32::from_be_bytes(req_buf[8..12].try_into().unwrap()) as usize;
+        if len == 0 {
+            break;
+        }
+        if shared.get_stream_grant(peer_id, stream_token).is_none() {
+            break;
+        }
+        let clamped_len = len.min(MAX_STREAM_READ);
+        if offset >= file_size {
+            stream.write_all(&0u32.to_be_bytes())?;
+            stream.flush()?;
+            continue;
+        }
+        let max_avail = (file_size - offset).min(clamped_len as u64) as usize;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut total = 0usize;
+        while total < max_avail {
+            match file.read(&mut data_buf[total..max_avail]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        stream.write_all(&(total as u32).to_be_bytes())?;
+        if total > 0 {
+            stream.write_all(&data_buf[..total])?;
+        }
+        stream.flush()?;
     }
     Ok(())
 }
@@ -2239,12 +2851,34 @@ fn fetch_cover_on_stream(
     Ok(())
 }
 
+fn fetch_queue_on_stream(
+    shared: &Arc<SharedHost>,
+    stream: &mut TcpStream,
+    peer_id: &str,
+) -> io::Result<()> {
+    write_json_frame(stream, &WireRequest::GetQueue)?;
+    if let WireResponse::Queue {
+        items,
+        current_index,
+    } = read_json_frame::<WireResponse>(stream)?
+    {
+        shared.emit(ConnectEvent::PeerQueueUpdated {
+            peer_id: peer_id.to_owned(),
+            items,
+            current_index,
+        });
+    }
+    Ok(())
+}
+
 /// Dedicated persistent TCP control loop for the active connected peer.
-/// Holds ONE open socket (`TCP_NODELAY`) for instant `< 2 ms` commands and smooth 350 ms live sync.
+/// Holds ONE open socket (`TCP_NODELAY`) for instant `< 2 ms` commands, smooth 350 ms live sync,
+/// cover sync, and change-driven shared Play Queue sync.
 fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSignal>) {
     let mut active_peer: Option<DiscoveredPeer> = None;
     let mut stream: Option<TcpStream> = None;
     let mut known_cover_hash = String::new();
+    let mut known_queue_rev: Option<u64> = None;
     let mut next_reconnect_at = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
 
@@ -2268,6 +2902,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                         if !same {
                             stream = None;
                             known_cover_hash.clear();
+                            known_queue_rev = None;
                             next_reconnect_at = Instant::now();
                         }
                         active_peer = p;
@@ -2342,6 +2977,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                 match read_json_frame::<WireResponse>(s) {
                     Ok(WireResponse::CmdResult { state, library, .. }) => {
                         let chash = state.cover_hash.clone();
+                        let qrev = state.queue_rev;
                         update_peer_presence(&shared, &peer.device_id, &state);
                         shared.emit(ConnectEvent::PeerStateUpdated {
                             peer_id: peer.device_id.clone(),
@@ -2358,6 +2994,11 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                         if !chash.is_empty() && chash != known_cover_hash {
                             if fetch_cover_on_stream(&shared, s, &peer.device_id, &chash).is_ok() {
                                 known_cover_hash = chash;
+                            }
+                        }
+                        if known_queue_rev != Some(qrev) {
+                            if fetch_queue_on_stream(&shared, s, &peer.device_id).is_ok() {
+                                known_queue_rev = Some(qrev);
                             }
                         }
                         last_poll = Instant::now();
@@ -2378,6 +3019,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                     match read_json_frame::<WireResponse>(s) {
                         Ok(WireResponse::State(state)) => {
                             let chash = state.cover_hash.clone();
+                            let qrev = state.queue_rev;
                             update_peer_presence(&shared, &peer.device_id, &state);
                             shared.emit(ConnectEvent::PeerStateUpdated {
                                 peer_id: peer.device_id.clone(),
@@ -2389,6 +3031,11 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                                     .is_ok()
                                 {
                                     known_cover_hash = chash;
+                                }
+                            }
+                            if known_queue_rev != Some(qrev) {
+                                if fetch_queue_on_stream(&shared, s, &peer.device_id).is_ok() {
+                                    known_queue_rev = Some(qrev);
                                 }
                             }
                         }
@@ -2423,7 +3070,7 @@ fn handle_incoming_transfer(
     hello: &HelloPacket,
     purpose: TransferPurpose,
     files: Vec<TransferFileSpec>,
-    cast_meta: Option<CastPlayMeta>,
+    _cast_meta: Option<CastPlayMeta>,
 ) -> io::Result<()> {
     if files.is_empty() || files.len() > 2000 {
         let _ = write_json_frame(
@@ -2434,24 +3081,45 @@ fn handle_incoming_transfer(
         );
         return Ok(());
     }
-    let (dest_dir, cast_cache_dir) = {
+    // Validate ALL filenames up front before accepting raw stream bytes
+    let mut safe_names = Vec::with_capacity(files.len());
+    for spec in &files {
+        let Some(safe_name) = sanitize_transfer_filename(&spec.name) else {
+            let _ = write_json_frame(
+                stream,
+                &WireResponse::Err {
+                    message: format!("Rejected unsafe filename: {}", spec.name),
+                },
+            );
+            return Ok(());
+        };
+        safe_names.push(safe_name);
+    }
+
+    let (primary_dir, fallback_dir) = {
         let g = shared.local.lock().unwrap();
-        match purpose {
-            TransferPurpose::LibrarySave => (g.save_dir.clone(), g.cast_cache_dir.clone()),
-            TransferPurpose::CastPlay | TransferPurpose::CastPreload => {
-                (g.cast_cache_dir.clone(), g.cast_cache_dir.clone())
-            }
+        (g.save_dir.clone(), g.fallback_save_dir.clone())
+    };
+    let dest_dir = match resolve_writable_save_dir(&primary_dir, &fallback_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = write_json_frame(
+                stream,
+                &WireResponse::Err {
+                    message: format!("Storage unavailable: {e}"),
+                },
+            );
+            return Ok(());
         }
     };
-    if let Err(e) = fs::create_dir_all(&dest_dir) {
-        let _ = write_json_frame(
-            stream,
-            &WireResponse::Err {
-                message: format!("Cannot prepare folder: {e}"),
-            },
-        );
-        return Ok(());
-    }
+
+    // Two-phase handshake: confirm receiver is ready & folder is writable BEFORE sender writes bytes!
+    write_json_frame(
+        stream,
+        &WireResponse::Ok {
+            message: "Ready".into(),
+        },
+    )?;
 
     let bytes_total: u64 = files.iter().map(|f| f.size).sum();
     let file_count = files.len();
@@ -2461,21 +3129,8 @@ fn handle_incoming_transfer(
     let mut buf = vec![0u8; TRANSFER_CHUNK];
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
 
-    for (idx, spec) in files.iter().enumerate() {
-        let Some(safe_name) = sanitize_transfer_filename(&spec.name) else {
-            shared.clear_progress();
-            let _ = write_json_frame(
-                stream,
-                &WireResponse::Err {
-                    message: format!("Rejected unsafe filename: {}", spec.name),
-                },
-            );
-            return Ok(());
-        };
-        let final_path = match purpose {
-            TransferPurpose::LibrarySave => unique_save_path(&dest_dir, &safe_name),
-            TransferPurpose::CastPlay | TransferPurpose::CastPreload => dest_dir.join(&safe_name),
-        };
+    for (idx, (spec, safe_name)) in files.iter().zip(safe_names.iter()).enumerate() {
+        let final_path = unique_save_path(&dest_dir, safe_name);
         let tmp_path = dest_dir.join(format!(".{safe_name}.{}.wmtmp", idx));
         let mut out = match fs::File::create(&tmp_path) {
             Ok(f) => f,
@@ -2574,66 +3229,19 @@ fn handle_incoming_transfer(
 
     shared.clear_progress();
 
-    // Prune older cast cache tracks so cache stays sleek (keep active + preloaded track only)
-    if matches!(purpose, TransferPurpose::CastPlay | TransferPurpose::CastPreload) {
-        let keep: HashSet<PathBuf> = saved_paths.iter().cloned().collect();
-        let _ = cleanup_cast_dir(&cast_cache_dir, 4, &keep);
-    }
-
-    match purpose {
-        TransferPurpose::LibrarySave => {
-            let count = saved_paths.len();
-            shared.emit(ConnectEvent::FilesReceived {
-                from_name: hello.name.clone(),
-                saved_paths,
-            });
-            shared.emit(ConnectEvent::TransferFinished {
-                outgoing: false,
-                purpose,
-                peer_name: hello.name.clone(),
-                count,
-                ok: true,
-                message: format!("Received {count} file(s) from {}", hello.name),
-            });
-        }
-        TransferPurpose::CastPlay => {
-            let audio_path = saved_paths
-                .iter()
-                .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_audio_extension))
-                .cloned();
-            let lyric_path = saved_paths
-                .iter()
-                .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_lyric_extension))
-                .cloned();
-            if let (Some(audio_path), Some(meta)) = (audio_path, cast_meta) {
-                shared.emit(ConnectEvent::CastPlayReceived {
-                    from_id: hello.device_id.clone(),
-                    from_name: hello.name.clone(),
-                    audio_path,
-                    lyric_path,
-                    meta,
-                    from_local_library: false,
-                });
-            }
-        }
-        TransferPurpose::CastPreload => {
-            let audio_path = saved_paths
-                .iter()
-                .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_audio_extension))
-                .cloned();
-            let lyric_path = saved_paths
-                .iter()
-                .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_lyric_extension))
-                .cloned();
-            if let (Some(audio_path), Some(meta)) = (audio_path, cast_meta) {
-                shared.emit(ConnectEvent::CastPreloaded {
-                    audio_path,
-                    lyric_path,
-                    meta,
-                });
-            }
-        }
-    }
+    let count = saved_paths.len();
+    shared.emit(ConnectEvent::FilesReceived {
+        from_name: hello.name.clone(),
+        saved_paths,
+    });
+    shared.emit(ConnectEvent::TransferFinished {
+        outgoing: false,
+        purpose: TransferPurpose::LibrarySave,
+        peer_name: hello.name.clone(),
+        count,
+        ok: true,
+        message: format!("Received {count} file(s) from {}", hello.name),
+    });
 
     write_json_frame(
         stream,
@@ -2802,6 +3410,13 @@ fn run_outgoing_transfer(
     )
     .map_err(|e| e.to_string())?;
 
+    // Wait for receiver's two-phase Ready ACK BEFORE writing raw bytes (prevents os error 10054!).
+    match read_json_frame::<WireResponse>(&mut stream).map_err(|e| e.to_string())? {
+        WireResponse::Ok { .. } => {}
+        WireResponse::Err { message } => return Err(message),
+        _ => return Err("Peer rejected transfer start".into()),
+    }
+
     let started = Instant::now();
     let mut bytes_done = 0u64;
     let mut buf = vec![0u8; TRANSFER_CHUNK];
@@ -2873,181 +3488,137 @@ fn run_outgoing_transfer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_outgoing_cast(
     shared: &Arc<SharedHost>,
     peer: &DiscoveredPeer,
     audio_path: PathBuf,
+    cover_path: PathBuf,
     lyric_path: Option<PathBuf>,
     meta: CastPlayMeta,
+    bits: u16,
+    hires: bool,
+    is_dsd: bool,
     purpose: TransferPurpose,
 ) -> Result<(), String> {
-    // Open ONE single TCP connection for both zero-copy track check AND immediate playback/stream!
-    let action = match purpose {
-        TransferPurpose::CastPlay => "Play audio on this Walkman",
-        TransferPurpose::CastPreload => "Preload next track",
-        TransferPurpose::LibrarySave => "Send files",
-    };
-    let (mut stream, ack) = connect_and_hello(shared, &peer.ip, peer.tcp_port, action)?;
+    // Open ONE single TCP connection for both instant local-library check AND bit-perfect streaming!
+    let (mut stream, ack) =
+        connect_and_hello(shared, &peer.ip, peer.tcp_port, "Play audio on this Walkman")?;
 
-    if purpose == TransferPurpose::CastPlay {
-        if write_json_frame(
-            &mut stream,
-            &WireRequest::CheckTrackMatch {
-                file_name: meta.audio_file_name.clone(),
-                file_size: meta.audio_file_size,
-            },
-        )
-        .is_ok()
-        {
-            if let Ok(WireResponse::TrackMatch { found: true, .. }) =
-                read_json_frame::<WireResponse>(&mut stream)
-            {
-                write_json_frame(
-                    &mut stream,
-                    &WireRequest::CastPlayExisting { meta: meta.clone() },
-                )
-                .map_err(|e| e.to_string())?;
-                match read_json_frame::<WireResponse>(&mut stream).map_err(|e| e.to_string())? {
-                    WireResponse::Ok { message } => {
-                        shared.emit(ConnectEvent::CastOutputActive {
-                            peer_id: ack.device_id,
-                            peer_name: ack.name.clone(),
-                            peer_ip: peer.ip.clone(),
-                            peer_port: peer.tcp_port,
-                        });
-                        shared.emit(ConnectEvent::TransferFinished {
-                            outgoing: true,
-                            purpose,
-                            peer_name: ack.name,
-                            count: 1,
-                            ok: true,
-                            message,
-                        });
-                        return Ok(());
-                    }
-                    WireResponse::Err { .. } => {
-                        // Fall through to full lossless stream on same connection
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // Stream bit-exact lossless audio (+ optional .elrc/.lrc sidecar) over the SAME authenticated socket!
-    let mut raw_files = vec![audio_path];
-    if let Some(lp) = lyric_path {
-        if lp.is_file() {
-            raw_files.push(lp);
-        }
-    }
-    let mut prepared: Vec<(PathBuf, TransferFileSpec)> = Vec::new();
-    let mut seen_paths = HashSet::new();
-    for path in raw_files {
-        if !path.is_file() || !seen_paths.insert(path.clone()) {
-            continue;
-        }
-        let Some(fname) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(sanitize_transfer_filename)
-        else {
-            continue;
-        };
-        let (sha256, size) = sha256_file(&path).map_err(|e| format!("Read error ({fname}): {e}"))?;
-        prepared.push((
-            path,
-            TransferFileSpec {
-                name: fname,
-                size,
-                sha256,
-            },
-        ));
-    }
-    if prepared.is_empty() {
-        return Err("No valid audio file to cast".into());
-    }
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-    let specs: Vec<TransferFileSpec> = prepared
-        .iter()
-        .map(|(_, s)| TransferFileSpec {
-            name: s.name.clone(),
-            size: s.size,
-            sha256: s.sha256.clone(),
-        })
-        .collect();
-    let bytes_total: u64 = specs.iter().map(|s| s.size).sum();
-    let file_count = specs.len();
-
-    write_json_frame(
+    // Step 1 (< 15 ms): If target already owns this track in its local library, play natively (0 bytes sent!).
+    if write_json_frame(
         &mut stream,
-        &WireRequest::TransferStart {
-            purpose,
-            files: specs,
-            cast_meta: Some(meta),
+        &WireRequest::CheckTrackMatch {
+            file_name: meta.audio_file_name.clone(),
+            file_size: meta.audio_file_size,
+            title: meta.title.clone(),
+            artist: meta.artist.clone(),
+            album: meta.album.clone(),
+            duration_s: meta.duration_s,
         },
     )
-    .map_err(|e| e.to_string())?;
-
-    let started = Instant::now();
-    let mut bytes_done = 0u64;
-    let mut buf = vec![0u8; TRANSFER_CHUNK];
-    for (idx, (path, spec)) in prepared.iter().enumerate() {
-        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-        let mut rem = spec.size;
-        let mut last_ui = Instant::now() - Duration::from_secs(1);
-        while rem > 0 {
-            let want = (rem as usize).min(buf.len());
-            let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            if let Err(e) = stream.write_all(&buf[..n]) {
-                shared.clear_progress();
-                return Err(format!("Cast interrupted: {e}"));
-            }
-            rem = rem.saturating_sub(n as u64);
-            bytes_done += n as u64;
-            if last_ui.elapsed() >= Duration::from_millis(60) || rem == 0 {
-                last_ui = Instant::now();
-                let secs = started.elapsed().as_secs_f32().max(0.01);
-                shared.set_progress(TransferProgress {
-                    active: true,
-                    outgoing: true,
-                    purpose: Some(purpose),
-                    peer_name: ack.name.clone(),
-                    current_file: spec.name.clone(),
-                    file_index: idx + 1,
-                    file_count,
-                    bytes_done,
-                    bytes_total,
-                    speed_mb_s: (bytes_done as f32 / 1_048_576.0) / secs,
-                });
-            }
-        }
-    }
-    let _ = stream.flush();
-
-    let resp: WireResponse = read_json_frame(&mut stream).map_err(|e| {
-        shared.clear_progress();
-        e.to_string()
-    })?;
-    shared.clear_progress();
-    match resp {
-        WireResponse::Ok { message } => {
-            if purpose == TransferPurpose::CastPlay {
+    .is_ok()
+    {
+        if let Ok(WireResponse::TrackMatch { found: true, .. }) =
+            read_json_frame::<WireResponse>(&mut stream)
+        {
+            write_json_frame(
+                &mut stream,
+                &WireRequest::CastPlayExisting { meta: meta.clone() },
+            )
+            .map_err(|e| e.to_string())?;
+            if let Ok(WireResponse::Ok { message }) = read_json_frame::<WireResponse>(&mut stream) {
                 shared.emit(ConnectEvent::CastOutputActive {
                     peer_id: ack.device_id,
                     peer_name: ack.name.clone(),
                     peer_ip: peer.ip.clone(),
                     peer_port: peer.tcp_port,
                 });
+                shared.emit(ConnectEvent::TransferFinished {
+                    outgoing: true,
+                    purpose,
+                    peer_name: ack.name,
+                    count: 1,
+                    ok: true,
+                    message,
+                });
+                return Ok(());
             }
+        }
+    }
+
+    // Step 2 (< 40 ms, ZERO storage): Target doesn't own the track -> grant ephemeral byte-range
+    // token and send metadata + cover + lyrics in RAM so target streams bit-perfect audio directly!
+    if !audio_path.is_file() {
+        return Err("Track file unavailable".into());
+    }
+    let file_size = fs::metadata(&audio_path)
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())?;
+    let stream_token = shared.register_stream_grant(&ack.device_id, audio_path, file_size);
+
+    let cover_bytes = if cover_path.is_file() {
+        fs::read(&cover_path)
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= MAX_COVER_LEN)
+    } else {
+        None
+    };
+    let lyrics_bytes = lyric_path
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| crate::lyrics::read_text_file(p))
+        .map(|s| s.into_bytes())
+        .filter(|b| !b.is_empty() && b.len() <= MAX_LYRICS_LEN);
+
+    let stream_meta = CastStreamMeta {
+        stream_token,
+        start_position_s: meta.start_position_s,
+        title: meta.title,
+        artist: meta.artist,
+        album: meta.album,
+        format: meta.format,
+        duration_s: meta.duration_s,
+        auto_play: meta.auto_play,
+        hires,
+        is_dsd,
+        bits,
+        file_name: meta.audio_file_name,
+        file_size,
+        source_device_id: meta.source_device_id,
+        source_device_name: meta.source_device_name,
+    };
+
+    write_json_frame(
+        &mut stream,
+        &WireRequest::CastStreamPlay {
+            meta: stream_meta,
+            cover_len: cover_bytes.as_ref().map_or(0, Vec::len) as u32,
+            lyrics_len: lyrics_bytes.as_ref().map_or(0, Vec::len) as u32,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(ref cb) = cover_bytes {
+        stream.write_all(cb).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref lb) = lyrics_bytes {
+        stream.write_all(lb).map_err(|e| e.to_string())?;
+    }
+    stream.flush().map_err(|e| e.to_string())?;
+
+    match read_json_frame::<WireResponse>(&mut stream).map_err(|e| e.to_string())? {
+        WireResponse::Ok { message } => {
+            shared.emit(ConnectEvent::CastOutputActive {
+                peer_id: ack.device_id,
+                peer_name: ack.name.clone(),
+                peer_ip: peer.ip.clone(),
+                peer_port: peer.tcp_port,
+            });
             shared.emit(ConnectEvent::TransferFinished {
                 outgoing: true,
                 purpose,
                 peer_name: ack.name,
-                count: file_count,
+                count: 1,
                 ok: true,
                 message,
             });
@@ -3055,6 +3626,183 @@ fn run_outgoing_cast(
         }
         WireResponse::Err { message } => Err(message),
         _ => Err("Unexpected response from peer".into()),
+    }
+}
+
+// ============================================================================
+// Zero-Disk Bit-Perfect Demand-Paged LAN Byte-Range Streamer (RemoteMediaSource)
+// ============================================================================
+
+/// Implements `Read + Seek + Send + Sync` backed by an authenticated LAN TCP range socket
+/// and a bounded sliding 4 MB RAM LRU cache (`16 × 256 KB` chunks, ZERO disk writes!).
+/// Feeds unmodified original FLAC / WAV / ALAC / MP3 / DSF / DFF bytes directly into
+/// Walkman's native bit-perfect `Stream` and 1-bit `RawDsd` decoders.
+struct RemoteMediaSource {
+    shared: Arc<SharedHost>,
+    peer_ip: String,
+    peer_port: u16,
+    stream_token: u64,
+    file_size: u64,
+    pos: u64,
+    stream: Option<TcpStream>,
+    cache: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl Drop for RemoteMediaSource {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.stream.take() {
+            let close = [0u8; 12];
+            let _ = s.write_all(&close);
+            let _ = s.flush();
+        }
+    }
+}
+
+impl RemoteMediaSource {
+    fn open(
+        shared: Arc<SharedHost>,
+        peer_ip: String,
+        peer_port: u16,
+        stream_token: u64,
+        file_size: u64,
+    ) -> Result<Self, String> {
+        let mut src = Self {
+            shared,
+            peer_ip,
+            peer_port,
+            stream_token,
+            file_size,
+            pos: 0,
+            stream: None,
+            cache: VecDeque::with_capacity(STREAM_CACHE_CHUNKS),
+        };
+        src.ensure_conn().map_err(|e| e.to_string())?;
+        Ok(src)
+    }
+
+    fn ensure_conn(&mut self) -> io::Result<()> {
+        if self.stream.is_some() {
+            return Ok(());
+        }
+        let (mut s, _ack) = connect_and_hello(
+            &self.shared,
+            &self.peer_ip,
+            self.peer_port,
+            "Stream bit-perfect audio",
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+        let _ = s.set_nodelay(true);
+        write_json_frame(
+            &mut s,
+            &WireRequest::OpenStream {
+                stream_token: self.stream_token,
+            },
+        )?;
+        match read_json_frame::<WireResponse>(&mut s)? {
+            WireResponse::Ok { .. } => {
+                self.stream = Some(s);
+                Ok(())
+            }
+            WireResponse::Err { message } => Err(io::Error::new(io::ErrorKind::PermissionDenied, message)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid stream ack")),
+        }
+    }
+
+    fn read_range_once(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.ensure_conn()?;
+        let s = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Stream closed"))?;
+        let mut req = [0u8; 12];
+        req[0..8].copy_from_slice(&offset.to_be_bytes());
+        req[8..12].copy_from_slice(&(len as u32).to_be_bytes());
+        s.write_all(&req)?;
+        s.flush()?;
+        let mut hdr = [0u8; 4];
+        s.read_exact(&mut hdr)?;
+        let got = (u32::from_be_bytes(hdr) as usize).min(MAX_STREAM_READ);
+        let mut data = vec![0u8; got];
+        if got > 0 {
+            s.read_exact(&mut data)?;
+        }
+        Ok(data)
+    }
+
+    fn fetch_chunk(&mut self, chunk_offset: u64) -> io::Result<usize> {
+        // O(16) LRU cache hit check
+        if let Some(idx) = self.cache.iter().position(|(off, _)| *off == chunk_offset) {
+            if idx + 1 < self.cache.len() {
+                if let Some(entry) = self.cache.remove(idx) {
+                    self.cache.push_back(entry);
+                }
+            }
+            return Ok(self.cache.len() - 1);
+        }
+        let want = (self.file_size.saturating_sub(chunk_offset))
+            .min(STREAM_CHUNK_SIZE as u64) as usize;
+        if want == 0 {
+            self.cache.push_back((chunk_offset, Vec::new()));
+            return Ok(self.cache.len() - 1);
+        }
+        // Single transparent reconnect retry if a Wi-Fi blip dropped the socket
+        let data = match self.read_range_once(chunk_offset, want) {
+            Ok(d) => d,
+            Err(_) => {
+                self.stream = None;
+                self.read_range_once(chunk_offset, want)?
+            }
+        };
+        if self.cache.len() >= STREAM_CACHE_CHUNKS {
+            // Keep chunk 0 (container header/seektable) pinned when possible for zero-RTT seeks!
+            if self.cache.front().is_some_and(|(o, _)| *o == 0) && self.cache.len() > 1 {
+                self.cache.remove(1);
+            } else {
+                self.cache.pop_front();
+            }
+        }
+        self.cache.push_back((chunk_offset, data));
+        Ok(self.cache.len() - 1)
+    }
+}
+
+impl Read for RemoteMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.file_size {
+            return Ok(0);
+        }
+        let chunk_size = STREAM_CHUNK_SIZE as u64;
+        let chunk_offset = (self.pos / chunk_size) * chunk_size;
+        let in_chunk = (self.pos - chunk_offset) as usize;
+        let idx = self.fetch_chunk(chunk_offset)?;
+        let data = &self.cache[idx].1;
+        if in_chunk >= data.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(data.len() - in_chunk);
+        buf[..n].copy_from_slice(&data[in_chunk..in_chunk + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for RemoteMediaSource {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next = match style {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::End(delta) => self.file_size as i128 + delta as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Negative seek position",
+            ));
+        }
+        self.pos = (next as u64).min(self.file_size);
+        Ok(self.pos)
     }
 }
 
@@ -3073,45 +3821,6 @@ fn unique_save_path(dir: &Path, safe_name: &str) -> PathBuf {
         }
     }
     dir.join(format!("{stem}-{}.{ext}", random_hex("dup", 3)))
-}
-
-fn cleanup_cast_dir(dir: &Path, max_keep: usize, protected: &HashSet<PathBuf>) -> io::Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let mut entries: Vec<(PathBuf, SystemTime)> = fs::read_dir(dir)?
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if !p.is_file() {
-                return None;
-            }
-            let modified = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
-            Some((p, modified))
-        })
-        .collect();
-    if max_keep == 0 {
-        for (p, _) in entries {
-            if !protected.contains(&p) {
-                let _ = fs::remove_file(p);
-            }
-        }
-        return Ok(());
-    }
-    entries.sort_by(|a, b| b.1.cmp(&a.1)); // newest first
-    let mut kept = 0usize;
-    for (p, _) in entries {
-        if protected.contains(&p) {
-            kept += 1;
-            continue;
-        }
-        if kept < max_keep {
-            kept += 1;
-        } else {
-            let _ = fs::remove_file(p);
-        }
-    }
-    Ok(())
 }
 
 // ============================================================================
@@ -3183,6 +3892,7 @@ mod tests {
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_a.join("saved"),
+                fallback_save_dir: root_a.join("fallback"),
                 cast_cache_dir: root_a.join("cast"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
@@ -3196,6 +3906,7 @@ mod tests {
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_b.join("saved"),
+                fallback_save_dir: root_b.join("fallback"),
                 cast_cache_dir: root_b.join("cast"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
@@ -3335,32 +4046,117 @@ mod tests {
         assert_eq!(fs::read(root_b.join("saved").join("demo_track.flac")).unwrap(), audio_payload);
         assert_eq!(fs::read(root_b.join("saved").join("demo_track.elrc")).unwrap(), lyric_payload);
 
-        // 4) Spotify Connect–style Lossless CastPlay (stream to cast_cache + exact position)
+        // 4) Zero-Storage Bit-Perfect Local LAN Streaming (CastStreamPlay + RemoteMediaSource)
         let cast_src = root_a.join("cast_only.flac");
-        let cast_bytes = vec![0xAA; 8192];
+        let mut cast_bytes = vec![0u8; 320 * 1024]; // > 1 chunk (256 KB) to exercise multi-chunk seeks!
+        for (i, b) in cast_bytes.iter_mut().enumerate() {
+            *b = ((i * 31 + 17) & 0xFF) as u8;
+        }
         fs::write(&cast_src, &cast_bytes).unwrap();
         let meta = CastPlayMeta {
             start_position_s: 67.25,
             title: "Cast Only".into(),
             artist: "Sony".into(),
             album: "Hi-Res".into(),
-            format: "FLAC".into(),
+            format: "FLAC  96 kHz / 24 bit".into(),
             duration_s: 210.0,
             auto_play: true,
             source_device_id: "wm-test-pc".into(),
             source_device_name: "Aaron PC".into(),
             audio_file_name: "cast_only.flac".into(),
             audio_file_size: cast_bytes.len() as u64,
-            lyric_file_name: None,
+            lyric_file_name: Some("demo_track.elrc".into()),
         };
         host_a.cast_track(
             peer_b.clone(),
             cast_src.clone(),
-            None,
+            PathBuf::new(),
+            Some(src_lyric.clone()),
             meta.clone(),
+            24,
+            true,
+            false,
             TransferPurpose::CastPlay,
         );
-        let mut cast_hit_1 = false;
+        let mut stream_ev = None;
+        for _ in 0..80 {
+            for ev in host_b.drain_events() {
+                if let ConnectEvent::CastStreamReceived {
+                    from_ip,
+                    from_port,
+                    meta: sm,
+                    lyrics_text,
+                    ..
+                } = ev
+                {
+                    stream_ev = Some((from_ip, from_port, sm, lyrics_text));
+                }
+            }
+            if stream_ev.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let (sip, sport, sm, slyrics) =
+            stream_ev.expect("Unmatched track must trigger zero-storage CastStreamReceived");
+        assert!((sm.start_position_s - 67.25).abs() < 0.01);
+        assert!(slyrics.unwrap_or_default().contains("Hello"));
+        assert!(
+            !root_b.join("cast").exists(),
+            "Bit-perfect streaming must NEVER create cast_cache on disk!"
+        );
+
+        // Open RemoteMediaSource on host_b and verify bit-exact reads + cross-chunk seeks
+        let opener =
+            host_b.build_remote_stream_opener(sip, sport, sm.stream_token, sm.file_size);
+        let (mut rsrc, rlen) = opener().expect("RemoteMediaSource must open over LAN TCP");
+        assert_eq!(rlen, cast_bytes.len() as u64);
+        let mut tail = vec![0u8; 4096];
+        rsrc.seek(SeekFrom::Start(300 * 1024)).unwrap();
+        rsrc.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, cast_bytes[300 * 1024..300 * 1024 + 4096]);
+        let mut head = vec![0u8; 1024];
+        rsrc.seek(SeekFrom::Start(0)).unwrap();
+        rsrc.read_exact(&mut head).unwrap();
+        assert_eq!(head, cast_bytes[..1024]);
+        drop(rsrc);
+
+        // 5) Smart Local Library Match: different filename & different size still matches locally!
+        let local_bib = root_b.join("06 - Back In Black (Remaster).flac");
+        fs::write(&local_bib, b"fake-local-hires-flac").unwrap();
+        host_b.update_local_library(vec![LocalLibraryEntry {
+            id: 9,
+            title: "Back In Black".into(),
+            artist: "AC-DC".into(),
+            album: "Back In Black".into(),
+            format: "FLAC  96 kHz / 24 bit".into(),
+            duration_s: 255.0,
+            hires: true,
+            path: local_bib.clone(),
+            file_name: "06 - Back In Black (Remaster).flac".into(),
+            file_size: 21,
+        }]);
+        host_a.cast_track(
+            peer_b,
+            cast_src,
+            PathBuf::new(),
+            None,
+            CastPlayMeta {
+                start_position_s: 91.5,
+                title: "Back In Black".into(),
+                artist: "AC/DC".into(),
+                album: "Back In Black".into(),
+                duration_s: 256.0,
+                audio_file_name: "Back In Black - AC_DC.flac".into(),
+                audio_file_size: 85_000_000,
+                ..meta
+            },
+            24,
+            true,
+            false,
+            TransferPurpose::CastPlay,
+        );
+        let mut local_match_hit = false;
         for _ in 0..80 {
             for ev in host_b.drain_events() {
                 if let ConnectEvent::CastPlayReceived {
@@ -3370,44 +4166,21 @@ mod tests {
                     ..
                 } = ev
                 {
-                    assert!(!from_local_library);
-                    assert!((m.start_position_s - 67.25).abs() < 0.01);
-                    assert_eq!(fs::read(&audio_path).unwrap(), cast_bytes);
-                    cast_hit_1 = true;
-                }
-            }
-            if cast_hit_1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        assert!(cast_hit_1, "First cast must stream to cast_cache and trigger CastPlayReceived");
-
-        // 5) Second CastPlay of the same track hits cast_cache instantly (zero-copy handoff!)
-        host_a.cast_track(
-            peer_b,
-            cast_src,
-            None,
-            CastPlayMeta {
-                start_position_s: 91.5,
-                ..meta
-            },
-            TransferPurpose::CastPlay,
-        );
-        let mut cast_hit_2 = false;
-        for _ in 0..80 {
-            for ev in host_b.drain_events() {
-                if let ConnectEvent::CastPlayReceived { meta: m, .. } = ev {
+                    assert!(from_local_library);
+                    assert_eq!(audio_path, local_bib);
                     assert!((m.start_position_s - 91.5).abs() < 0.01);
-                    cast_hit_2 = true;
+                    local_match_hit = true;
                 }
             }
-            if cast_hit_2 {
+            if local_match_hit {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
-        assert!(cast_hit_2, "Second cast must reuse cast_cache zero-copy");
+        assert!(
+            local_match_hit,
+            "Back In Black must match locally across different filenames/sizes without downloading or streaming!"
+        );
 
         drop(host_a);
         drop(host_b);
@@ -3427,6 +4200,7 @@ mod tests {
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_a.join("saved"),
+                fallback_save_dir: root_a.join("fallback"),
                 cast_cache_dir: root_a.join("cast"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
@@ -3440,11 +4214,35 @@ mod tests {
                 enabled: true,
                 trusted_peers: vec![],
                 save_dir: root_b.join("saved"),
+                fallback_save_dir: root_b.join("fallback"),
                 cast_cache_dir: root_b.join("cast"),
                 tcp_port: 0,
                 enable_udp_discovery: false,
             },
             Arc::new(|| {}),
+        );
+        host_b.update_local_queue(
+            vec![
+                RemoteQueueItem {
+                    queue_index: 0,
+                    song_id: 1,
+                    title: "Back In Black".into(),
+                    artist: "AC/DC".into(),
+                    format: "FLAC  96 kHz / 24 bit".into(),
+                    duration_s: 256.0,
+                    is_current: true,
+                },
+                RemoteQueueItem {
+                    queue_index: 1,
+                    song_id: 2,
+                    title: "Sailing".into(),
+                    artist: "Christopher Cross".into(),
+                    format: "FLAC  44.1 kHz / 16 bit".into(),
+                    duration_s: 256.0,
+                    is_current: false,
+                },
+            ],
+            0,
         );
         host_b.update_local_state(
             RemotePlaybackState {
@@ -3456,6 +4254,7 @@ mod tests {
                 position_s: 41.0,
                 volume: 110,
                 ceiling: 120,
+                queue_rev: 7,
                 ..Default::default()
             },
             PathBuf::new(),
@@ -3495,40 +4294,197 @@ mod tests {
         host_b.respond_consent(consents[0].request_id, ConsentDecision::AllowAndTrust);
         thread::sleep(Duration::from_millis(200));
 
-        // Now open ONE persistent control session and verify instant state sync + multi-command delivery
-        host_a.set_active_peer(Some(peer_b));
+        // Open ONE persistent control session, send commands + send a file WHILE connected!
+        let song_to_send = root_a.join("Think For Yourself (2026 Mix).flac");
+        fs::write(&song_to_send, vec![0x55u8; 4096]).unwrap();
+
+        host_a.set_active_peer(Some(peer_b.clone()));
         host_a.send_session_cmd(RemoteCmd::SetVolume { volume: 88 });
-        host_a.send_session_cmd(RemoteCmd::Seek { position_s: 90.0 });
+        host_a.send_session_cmd(RemoteCmd::HandoffToCaller);
+        host_a.send_files(peer_b, vec![song_to_send]);
+
         let mut saw_state = false;
+        let mut saw_queue = false;
         let mut received_cmds = 0usize;
-        for _ in 0..80 {
+        let mut saw_handoff = false;
+        let mut saw_sent_while_connected = false;
+        for _ in 0..100 {
             for ev in host_b.drain_events() {
                 match ev {
                     ConnectEvent::ConsentNeeded(_) => {
                         panic!("Trusted persistent session must never re-prompt consent");
                     }
-                    ConnectEvent::RemoteCommandReceived { .. } => {
+                    ConnectEvent::RemoteCommandReceived { cmd, .. } => {
                         received_cmds += 1;
+                        if matches!(cmd, RemoteCmd::HandoffToCaller) {
+                            saw_handoff = true;
+                        }
+                    }
+                    ConnectEvent::FilesReceived { saved_paths, .. } => {
+                        if !saved_paths.is_empty() {
+                            saw_sent_while_connected = true;
+                        }
                     }
                     _ => {}
                 }
             }
             for ev in host_a.drain_events() {
-                if let ConnectEvent::PeerStateUpdated { state, .. } = ev {
-                    if state.title == "Back In Black" {
+                match ev {
+                    ConnectEvent::PeerStateUpdated { state, .. } if state.title == "Back In Black" => {
                         saw_state = true;
                     }
+                    ConnectEvent::PeerQueueUpdated { items, .. } if items.len() == 2 => {
+                        saw_queue = true;
+                    }
+                    _ => {}
                 }
             }
-            if saw_state && received_cmds >= 2 {
+            if saw_state && saw_queue && received_cmds >= 2 && saw_handoff && saw_sent_while_connected {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
         assert!(saw_state, "Persistent session must sync live peer playback state");
-        assert!(received_cmds >= 2, "Persistent session must deliver multiple commands over one socket");
+        assert!(saw_queue, "Persistent session must auto-sync shared Play Queue");
+        assert!(received_cmds >= 2 && saw_handoff, "Symmetric handoff command must deliver cleanly");
+        assert!(
+            saw_sent_while_connected,
+            "Sending a song from ⋮ while actively connected must succeed without os error 10054!"
+        );
 
         host_a.set_active_peer(None);
+        drop(host_a);
+        drop(host_b);
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn normalize_track_key_and_writable_fallback_work() {
+        assert_eq!(normalize_track_key("AC/DC"), normalize_track_key("AC-DC"));
+        assert_eq!(normalize_track_key("AC_DC"), normalize_track_key("ac dc"));
+        assert_eq!(
+            normalize_track_key("You'll Be in My Heart"),
+            normalize_track_key("Youll Be In My Heart")
+        );
+        // If primary save dir is a file (unwritable as dir), fallback succeeds cleanly!
+        let root = test_temp_dir("fallback");
+        let blocked_primary = root.join("not_a_dir");
+        fs::write(&blocked_primary, b"blocked").unwrap();
+        let fallback = root.join("app_music_connect");
+        let chosen = resolve_writable_save_dir(&blocked_primary, &fallback).unwrap();
+        assert_eq!(chosen, fallback);
+        assert!(fallback.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_media_source_decodes_wav_bit_identical_to_local_file() {
+        let root_a = test_temp_dir("bitexact-a");
+        let root_b = test_temp_dir("bitexact-b");
+
+        // Build a valid 44.1 kHz / 16-bit stereo PCM WAV (~352 KB > 256 KB chunk boundary!)
+        let num_frames = 88_200usize; // 2.0 seconds
+        let data_bytes = (num_frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_frames {
+            let l = (((i as f32) * 0.05).sin() * 20_000.0) as i16;
+            let r = (((i as f32) * 0.08).cos() * 18_000.0) as i16;
+            wav.extend_from_slice(&l.to_le_bytes());
+            wav.extend_from_slice(&r.to_le_bytes());
+        }
+        let wav_path = root_a.join("studio_ref.wav");
+        fs::write(&wav_path, &wav).unwrap();
+
+        let secret = "bitexact-shared-secret".to_owned();
+        let host_a = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-src".into(),
+                device_name: "PC".into(),
+                enabled: true,
+                trusted_peers: vec![TrustedPeer {
+                    device_id: "wm-dst".into(),
+                    name: "Phone".into(),
+                    os: "Android".into(),
+                    pair_secret: secret.clone(),
+                    last_ip: "127.0.0.1".into(),
+                    last_port: 0,
+                }],
+                save_dir: root_a.join("saved"),
+                fallback_save_dir: root_a.join("fb"),
+                cast_cache_dir: root_a.join("cast"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+            },
+            Arc::new(|| {}),
+        );
+        let host_b = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-dst".into(),
+                device_name: "Phone".into(),
+                enabled: true,
+                trusted_peers: vec![TrustedPeer {
+                    device_id: "wm-src".into(),
+                    name: "PC".into(),
+                    os: "Windows".into(),
+                    pair_secret: secret,
+                    last_ip: "127.0.0.1".into(),
+                    last_port: host_a.tcp_port(),
+                }],
+                save_dir: root_b.join("saved"),
+                fallback_save_dir: root_b.join("fb"),
+                cast_cache_dir: root_b.join("cast"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+            },
+            Arc::new(|| {}),
+        );
+
+        let token = host_a
+            .shared
+            .register_stream_grant("wm-dst", wav_path.clone(), wav.len() as u64);
+        let opener = host_b.build_remote_stream_opener(
+            "127.0.0.1".into(),
+            host_a.tcp_port(),
+            token,
+            wav.len() as u64,
+        );
+        let (remote_reader, len) = opener().unwrap();
+        let media = wm_player::audio::SeekableMedia::new(remote_reader, Some(len));
+        let (mut remote_stream, _) = wm_player::audio::Stream::new(media, 1.5).unwrap();
+        let (mut local_stream, _) =
+            wm_player::audio::Stream::new(fs::File::open(&wav_path).unwrap(), 1.5).unwrap();
+
+        let (mut remote_pcm, mut local_pcm) = (Vec::new(), Vec::new());
+        remote_stream.decode_frames(&mut remote_pcm, 8192).unwrap();
+        local_stream.decode_frames(&mut local_pcm, 8192).unwrap();
+        assert!(!remote_pcm.is_empty());
+        assert_eq!(
+            remote_pcm, local_pcm,
+            "Remote LAN stream must decode 100% bit-identically to local file at mid-track seek!"
+        );
+
+        // Verify in-place seek backwards across chunk boundary (1.5s -> 0.25s) also stays bit-exact!
+        remote_stream.seek(0.25).unwrap();
+        local_stream.seek(0.25).unwrap();
+        remote_pcm.clear();
+        local_pcm.clear();
+        remote_stream.decode_frames(&mut remote_pcm, 8192).unwrap();
+        local_stream.decode_frames(&mut local_pcm, 8192).unwrap();
+        assert_eq!(remote_pcm, local_pcm);
+
         drop(host_a);
         drop(host_b);
         let _ = fs::remove_dir_all(&root_a);

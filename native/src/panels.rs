@@ -3143,7 +3143,7 @@ impl App {
         let cw = 316.;
         let cx = (360. - cw) * 0.5;
         let row_h = 46.;
-        let ch = 80. + 5. * row_h + 12.;
+        let ch = 80. + 4. * row_h + 12.;
         let cy = ((c.h - ch) * 0.5).max(20.);
         let card = Self::draw_modal_card(c, cx, cy, cw, ch);
 
@@ -3197,7 +3197,6 @@ impl App {
         let items = [
             (0u8, "Play Next", "btn_audio_next_track_normal", false),
             (1, "Add to Play Queue", "btn_listsort_handle_normal", false),
-            (4, "Send to nearby Walkman", "__connect__", false),
             (
                 2,
                 "Rename playlist",
@@ -3295,11 +3294,6 @@ impl App {
                     self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
                     self.save();
                     self.notice(format!("Deleted {removed}"));
-                }
-                4 => {
-                    self.dismiss_modal();
-                    let ids = self.resolve_playlist_ids(list_idx);
-                    self.start_connect_send_tracks(ids, name);
                 }
                 _ => self.dismiss_modal(),
             }
