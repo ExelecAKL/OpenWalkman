@@ -1,5 +1,5 @@
-// Unified Walkman Connect UI, Spotify Connect-style Audio Handoff/Casting,
-// Bidirectional Offline Remote Control & Quick Share Transfer handlers.
+// Unified Walkman Connect: Spotify Connect-style live playback sync,
+// containerless Sony Walkman UI, simple confirmation modal & Quick Share.
 
 #[derive(Clone, Debug)]
 struct IncomingCastSession {
@@ -24,6 +24,96 @@ impl App {
 
     fn connect_cast_cache_dir(&self) -> PathBuf {
         self.lib.folder.join("cast_cache")
+    }
+
+    /// Returns live interpolated playback state of the active remote Walkman when connected.
+    fn active_remote_state(&self) -> Option<(String, String, crate::connect::RemotePlaybackState, f64)> {
+        let (peer_id, peer_name, _, _) = self.shell.connect_active_output.as_ref()?;
+        let (st, at) = self
+            .shell
+            .connect_peer_states
+            .get(peer_id)
+            .cloned()
+            .unwrap_or_else(|| (crate::connect::RemotePlaybackState::default(), std::time::Instant::now()));
+        let elapsed = if st.playing {
+            at.elapsed().as_secs_f64().clamp(0.0, 2.5)
+        } else {
+            0.0
+        };
+        let pos = if st.duration_s > 0.0 {
+            (st.position_s + elapsed).clamp(0.0, st.duration_s)
+        } else {
+            (st.position_s + elapsed).max(0.0)
+        };
+        Some((peer_id.clone(), peer_name.clone(), st, pos))
+    }
+
+    fn effective_playing(&self) -> bool {
+        if let Some((_, _, st, _)) = self.active_remote_state() {
+            st.playing
+        } else {
+            self.is_playing()
+        }
+    }
+
+    fn effective_volume(&self) -> u8 {
+        if let Some((_, _, st, _)) = self.active_remote_state() {
+            if st.has_session || st.ceiling > 0 {
+                return st.volume;
+            }
+        }
+        self.volume()
+    }
+
+    /// Finds a matching local library song for a remote track so full-res cover art & lyrics
+    /// appear automatically whenever both devices have the track.
+    fn match_remote_local_song(&self, st: &crate::connect::RemotePlaybackState) -> Option<usize> {
+        if self.lib.songs.is_empty() {
+            return None;
+        }
+        let matches_song = |s: &Song| -> bool {
+            if !st.track_file_name.is_empty()
+                && s.path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&st.track_file_name))
+            {
+                return true;
+            }
+            !st.title.is_empty()
+                && s.text("title").eq_ignore_ascii_case(&st.title)
+                && (st.artist.is_empty() || s.text("artist").eq_ignore_ascii_case(&st.artist))
+        };
+        if let Some(cur) = self.lib.songs.get(self.id) {
+            if matches_song(cur) {
+                return Some(self.id);
+            }
+        }
+        self.lib.songs.iter().position(matches_song)
+    }
+
+    /// Applies an instant optimistic mutation to the active remote peer's cached state so UI
+    /// controls feel < 16 ms instantaneous while the persistent TCP packet travels (< 5 ms).
+    fn optimistic_remote_update(&mut self, f: impl FnOnce(&mut crate::connect::RemotePlaybackState)) {
+        if let Some((ref peer_id, _, _, _)) = self.shell.connect_active_output.clone() {
+            let entry = self
+                .shell
+                .connect_peer_states
+                .entry(peer_id.clone())
+                .or_insert_with(|| {
+                    (
+                        crate::connect::RemotePlaybackState::default(),
+                        std::time::Instant::now(),
+                    )
+                });
+            let elapsed = if entry.0.playing {
+                entry.1.elapsed().as_secs_f64().clamp(0.0, 2.5)
+            } else {
+                0.0
+            };
+            entry.0.position_s = (entry.0.position_s + elapsed).max(0.0);
+            f(&mut entry.0);
+            entry.1 = std::time::Instant::now();
+        }
     }
 
     fn build_local_connect_state(&self) -> crate::connect::RemotePlaybackState {
@@ -54,8 +144,7 @@ impl App {
                     .or_else(|| std::fs::metadata(&s.path).ok().map(|m| m.len()))
                     .unwrap_or(0);
                 let chash = if !s.cover.as_os_str().is_empty() {
-                    crate::connect::sha256_bytes(s.cover.to_string_lossy().as_bytes())
-                        [..16]
+                    crate::connect::sha256_bytes(s.cover.to_string_lossy().as_bytes())[..16]
                         .to_owned()
                 } else {
                     String::new()
@@ -174,7 +263,7 @@ impl App {
             return;
         }
         self.shell.connect_send_picker = Some((song_ids, label));
-        self.shell.connect_sub_tab = 1;
+        self.shell.connect_send_target = None;
         self.goto(Connect);
     }
 
@@ -184,11 +273,55 @@ impl App {
             files.extend(self.collect_song_with_lyrics(sid));
         }
         if files.is_empty() {
-            self.notice("Selected tracks could not be read from disk");
+            self.notice("Could not read selected files");
             return;
         }
-        self.notice(format!("Sending {} file(s) to {}…", files.len(), peer.name));
+        self.notice(format!("Sending to {}…", peer.name));
         self.shell.connect.send_files(peer, files);
+    }
+
+    /// Connects to a Walkman device cleanly:
+    /// - If THIS device is playing -> hands off our current song at the exact timestamp.
+    /// - If the OTHER device is already playing -> adapts our player live to control it without interrupting!
+    /// - Otherwise -> hands off selected song (if any) or links for live sync.
+    fn connect_or_handoff_to_peer(&mut self, peer: crate::connect::DiscoveredPeer) {
+        if self.is_playing() && !self.lib.songs.is_empty() {
+            let pos = self.position;
+            self.cast_song_to_peer(
+                peer,
+                self.id,
+                pos,
+                crate::connect::TransferPurpose::CastPlay,
+            );
+        } else if peer.playing {
+            // Peer is already playing -> adapt our Now Playing immediately without interrupting it!
+            self.stop_player();
+            self.shell.connect_active_output = Some((
+                peer.device_id.clone(),
+                peer.name.clone(),
+                peer.ip.clone(),
+                peer.tcp_port,
+            ));
+            self.shell.connect_selected_peer = Some(peer.device_id.clone());
+            self.shell.connect.set_active_peer(Some(peer));
+        } else if !self.idle_session() && !self.lib.songs.is_empty() {
+            let pos = self.position;
+            self.cast_song_to_peer(
+                peer,
+                self.id,
+                pos,
+                crate::connect::TransferPurpose::CastPlay,
+            );
+        } else {
+            self.shell.connect_active_output = Some((
+                peer.device_id.clone(),
+                peer.name.clone(),
+                peer.ip.clone(),
+                peer.tcp_port,
+            ));
+            self.shell.connect_selected_peer = Some(peer.device_id.clone());
+            self.shell.connect.set_active_peer(Some(peer));
+        }
     }
 
     fn cast_song_to_peer(
@@ -202,7 +335,7 @@ impl App {
             return;
         };
         if !song.path.is_file() {
-            self.notice("Track file unavailable on disk");
+            self.notice("Track file unavailable");
             return;
         }
         let audio_path = song.path.clone();
@@ -232,19 +365,46 @@ impl App {
             auto_play: true,
             source_device_id: self.shell.connect.device_id().to_owned(),
             source_device_name: self.shell.connect.device_name(),
-            audio_file_name,
+            audio_file_name: audio_file_name.clone(),
             audio_file_size,
             lyric_file_name,
         };
         if purpose == crate::connect::TransferPurpose::CastPlay {
-            // Spotify Connect handoff: immediately pause/stop local output so audio moves cleanly!
+            // Pause local output immediately and seed optimistic state so Now Playing never stalls at 00:00!
             self.stop_player();
             self.sync_bg_deck();
             self.sync_os_media(true);
             self.shell.connect_selected_peer = Some(peer.device_id.clone());
-            self.shell.connect_sub_tab = 0;
             self.shell.connect_precast_sent = None;
-            self.notice(format!("Handing off audio to {}…", peer.name));
+            let seeded = crate::connect::RemotePlaybackState {
+                has_session: true,
+                playing: true,
+                title: meta.title.clone(),
+                artist: meta.artist.clone(),
+                album: meta.album.clone(),
+                format: meta.format.clone(),
+                position_s: start_pos_s.max(0.0),
+                duration_s: meta.duration_s,
+                volume: self
+                    .shell
+                    .connect_peer_states
+                    .get(&peer.device_id)
+                    .map(|(s, _)| s.volume)
+                    .unwrap_or(120),
+                ceiling: 120,
+                shuffled: self.q["shuffled"] == true,
+                repeat: self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8,
+                cover_hash: String::new(),
+                track_file_name: audio_file_name,
+                track_file_size: audio_file_size,
+                cast_from_device_id: Some(self.shell.connect.device_id().to_owned()),
+                cast_from_name: Some(self.shell.connect.device_name()),
+                cast_is_cached_only: false,
+                song_count: self.lib.songs.len(),
+            };
+            self.shell
+                .connect_peer_states
+                .insert(peer.device_id.clone(), (seeded, std::time::Instant::now()));
         }
         self.shell
             .connect
@@ -255,12 +415,21 @@ impl App {
         let Some((peer_id, peer_name, ip, port)) = self.shell.connect_active_output.take() else {
             return;
         };
-        let resume_pos = self
+        let (resume_pos, was_playing, matched_id, remote_has_track) = self
             .shell
             .connect_peer_states
             .get(&peer_id)
-            .map(|s| s.position_s)
-            .unwrap_or(self.position);
+            .map(|(st, at)| {
+                let elapsed = if st.playing {
+                    at.elapsed().as_secs_f64().clamp(0.0, 2.5)
+                } else {
+                    0.0
+                };
+                let p = (st.position_s + elapsed).clamp(0.0, st.duration_s.max(0.0));
+                (p, st.playing, self.match_remote_local_song(st), st.has_session && !st.title.is_empty())
+            })
+            .unwrap_or((self.position, true, None, false));
+
         let peer = self
             .shell
             .connect
@@ -269,7 +438,7 @@ impl App {
             .find(|p| p.device_id == peer_id)
             .unwrap_or_else(|| crate::connect::DiscoveredPeer {
                 device_id: peer_id,
-                name: peer_name.clone(),
+                name: peer_name,
                 os: String::new(),
                 ip,
                 tcp_port: port,
@@ -280,16 +449,49 @@ impl App {
                 last_seen: std::time::Instant::now(),
                 manual: true,
             });
+
+        // If the remote device is playing a song that THIS device does NOT have locally,
+        // pull it right over losslessly at its exact timestamp!
+        if matched_id.is_none() && remote_has_track {
+            self.shell
+                .connect
+                .send_session_cmd(crate::connect::RemoteCmd::PushCurrentToCaller);
+            self.shell.connect.set_active_peer(None);
+            self.shell.connect_precast_sent = None;
+            return;
+        }
+
+        // Otherwise stop remote output and resume the local matching track immediately!
+        self.shell
+            .connect
+            .send_session_cmd(crate::connect::RemoteCmd::StopCast);
         self.shell
             .connect
             .send_remote_cmd(peer, crate::connect::RemoteCmd::StopCast);
+        self.shell.connect.set_active_peer(None);
         self.shell.connect_precast_sent = None;
+
+        if let Some(sid) = matched_id {
+            if sid != self.id && sid < self.lib.songs.len() {
+                self.id = sid;
+                self.prev = sid;
+                self.lines = self.song().lyrics();
+                let all: Vec<usize> = (0..self.lib.songs.len()).collect();
+                self.q = self
+                    .queue
+                    .update(&json!({"op": "load", "id": sid, "items": all}));
+            }
+        }
         if !self.lib.songs.is_empty() {
             self.has_session = true;
             self.position = resume_pos.clamp(0.0, self.song().duration().max(0.0));
-            self.start();
+            if was_playing {
+                self.start();
+            } else {
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+            }
         }
-        self.notice(format!("Returned playback from {peer_name}"));
     }
 
     fn save_incoming_cast_to_library(&mut self) {
@@ -302,7 +504,7 @@ impl App {
         }
         let save_dir = self.connect_save_dir();
         if let Err(e) = std::fs::create_dir_all(&save_dir) {
-            self.notice(format!("Could not create folder: {e}"));
+            self.notice(format!("Save failed: {e}"));
             return;
         }
         let Some(fname) = ic.audio_path.file_name().map(|n| n.to_string_lossy().into_owned())
@@ -342,19 +544,18 @@ impl App {
         }
         self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
         self.save();
-        self.notice("Saved track to Walkman Connect library");
+        self.notice("Saved to library");
     }
 
     fn pump_connect(&mut self, ctx: &Context) {
         if std::env::var_os("WM_PREVIEW").is_some() {
             return;
         }
-        // Keep local library index fresh for remote search & zero-copy cast matching
         if self.shell.connect_last_lib_rev != self.shell.list_rev {
             self.sync_connect_library_index();
         }
-        // Push local playback snapshot every ~0.35s so remote controllers stay live
-        if self.time - self.shell.connect_last_state_push >= 0.35 {
+        // Keep local snapshot up to date (~0.25 s) so connected controllers see instant truth!
+        if self.time - self.shell.connect_last_state_push >= 0.25 {
             self.shell.connect_last_state_push = self.time;
             let st = self.build_local_connect_state();
             let cover = if self.idle_session() || self.lib.songs.is_empty() {
@@ -367,42 +568,16 @@ impl App {
                 .update_local_state(st, cover, self.connect_save_dir());
         }
 
-        // Poll selected or active-cast peer's live state
-        let poll_interval = if self.page == Connect { 0.65 } else { 1.25 };
-        if self.time - self.shell.connect_last_poll >= poll_interval {
-            let target_id = self
-                .shell
-                .connect_active_output
-                .as_ref()
-                .map(|(id, _, _, _)| id.clone())
-                .or_else(|| {
-                    (self.page == Connect)
-                        .then(|| self.shell.connect_selected_peer.clone())
-                        .flatten()
-                });
-            if let Some(tid) = target_id {
-                self.shell.connect_last_poll = self.time;
-                if let Some(peer) = self
-                    .shell
-                    .connect
-                    .peers()
-                    .into_iter()
-                    .find(|p| p.device_id == tid)
-                {
-                    let known_hash = self
-                        .shell
-                        .connect_peer_covers
-                        .get(&tid)
-                        .map(|(h, _)| h.clone())
-                        .unwrap_or_default();
-                    self.shell.connect.poll_peer_state(peer, known_hash);
-                }
+        // Keep smooth 60 FPS progress bar interpolation ticking while remote device is playing
+        if let Some((_, _, st, _)) = self.active_remote_state() {
+            if st.playing {
+                ctx.request_repaint();
             }
         }
 
         // Auto next-track pre-casting (~10 s before cast track finishes) & seamless queue advance!
         if let Some((ref peer_id, _, _, _)) = self.shell.connect_active_output.clone() {
-            if let Some(rstate) = self.shell.connect_peer_states.get(peer_id).cloned() {
+            if let Some((rstate, _)) = self.shell.connect_peer_states.get(peer_id).cloned() {
                 if rstate.cast_from_device_id.as_deref() == Some(self.shell.connect.device_id())
                     && rstate.duration_s > 12.0
                 {
@@ -429,7 +604,10 @@ impl App {
                         }
                     } else if !rstate.playing
                         && rstate.position_s >= rstate.duration_s - 0.85
-                        && self.shell.connect_precast_sent.is_some_and(|(cur, _)| cur == self.id)
+                        && self
+                            .shell
+                            .connect_precast_sent
+                            .is_some_and(|(cur, _)| cur == self.id)
                     {
                         if let Some((_, next_id)) = self.shell.connect_precast_sent.take() {
                             if let Some(peer) = self
@@ -459,9 +637,16 @@ impl App {
             use crate::connect::{ConnectEvent, RemoteCmd, TransferPurpose};
             match ev {
                 ConnectEvent::ConsentNeeded(req) => {
-                    self.shell.connect_consent_queue.push_back(req);
-                    self.shell.modal_closing = false;
-                    if self.shell.modal_t < 0.05 {
+                    // Never duplicate a pending modal for the same peer
+                    if !self
+                        .shell
+                        .connect_consent_queue
+                        .iter()
+                        .any(|r| r.peer_id == req.peer_id)
+                    {
+                        self.reset_modal_flags();
+                        self.shell.connect_consent_queue.push_back(req);
+                        self.shell.modal_closing = false;
                         self.shell.modal_t = 0.0;
                     }
                     ctx.request_repaint();
@@ -479,8 +664,29 @@ impl App {
                     }
                     self.save();
                 }
-                ConnectEvent::PeerStateUpdated { peer_id, state } => {
-                    self.shell.connect_peer_states.insert(peer_id, state);
+                ConnectEvent::PeerStateUpdated {
+                    peer_id,
+                    state,
+                    received_at,
+                } => {
+                    // Keep our local `id` synced if the active remote track matches a local song
+                    if self
+                        .shell
+                        .connect_active_output
+                        .as_ref()
+                        .is_some_and(|(id, _, _, _)| id == &peer_id)
+                    {
+                        if let Some(matched) = self.match_remote_local_song(&state) {
+                            if matched != self.id {
+                                self.id = matched;
+                                self.lines = self.song().lyrics();
+                            }
+                        }
+                        self.position = state.position_s;
+                    }
+                    self.shell
+                        .connect_peer_states
+                        .insert(peer_id, (state, received_at));
                     ctx.request_repaint();
                 }
                 ConnectEvent::PeerCoverReceived {
@@ -488,7 +694,8 @@ impl App {
                     cover_hash,
                     bytes,
                 } => {
-                    if let Ok(im) = image::load_from_memory(&bytes) {
+                    if let Ok(raw) = image::load_from_memory(&bytes) {
+                        let im = crate::library::crop_square_cover(raw);
                         let rgba = im.into_rgba8();
                         let tex = ctx.load_texture(
                             format!("connect-cover-{peer_id}-{cover_hash}"),
@@ -504,37 +711,40 @@ impl App {
                         ctx.request_repaint();
                     }
                 }
-                ConnectEvent::PeerLibraryResults {
-                    peer_id,
-                    query,
-                    items,
-                } => {
-                    if self.shell.connect_selected_peer.as_deref() == Some(peer_id.as_str()) {
-                        self.shell.connect_peer_lib = items;
-                        self.shell.connect_peer_lib_loaded_for = Some((peer_id, query));
-                        ctx.request_repaint();
+                ConnectEvent::PeerLibraryResults { .. } => {}
+                ConnectEvent::SessionDeclined { peer_id, peer_name } => {
+                    if self
+                        .shell
+                        .connect_active_output
+                        .as_ref()
+                        .is_some_and(|(id, _, _, _)| id == &peer_id)
+                    {
+                        self.shell.connect_active_output = None;
                     }
+                    self.notice(format!("{peer_name} declined connection"));
                 }
                 ConnectEvent::RemoteCommandReceived {
-                    from_name, cmd, ..
+                    from_id,
+                    from_name,
+                    cmd,
                 } => {
                     match cmd {
                         RemoteCmd::Play => {
                             if !self.is_playing() {
-                                self.toggle();
+                                self.toggle_local();
                             }
                         }
                         RemoteCmd::Pause => {
                             if self.is_playing() {
-                                self.toggle();
+                                self.toggle_local();
                             }
                         }
-                        RemoteCmd::Toggle => self.toggle(),
-                        RemoteCmd::Next => self.step("next"),
-                        RemoteCmd::Prev => self.step("prev"),
-                        RemoteCmd::Seek { position_s } => self.jump(position_s),
+                        RemoteCmd::Toggle => self.toggle_local(),
+                        RemoteCmd::Next => self.step_local("next"),
+                        RemoteCmd::Prev => self.step_local("prev"),
+                        RemoteCmd::Seek { position_s } => self.jump_local(position_s),
                         RemoteCmd::SetVolume { volume } => {
-                            self.set_volume(volume);
+                            self.set_volume_local(volume);
                             self.save();
                         }
                         RemoteCmd::ToggleShuffle => {
@@ -551,7 +761,7 @@ impl App {
                         RemoteCmd::PlayTrack { id } => {
                             if id < self.lib.songs.len() {
                                 let all: Vec<usize> = (0..self.lib.songs.len()).collect();
-                                self.select(id, Library, &all);
+                                self.select_local(id, Library, &all);
                             }
                         }
                         RemoteCmd::QueueTrack { id } => {
@@ -559,7 +769,6 @@ impl App {
                                 self.q = self.queue.update(&json!({"op": "append", "id": id}));
                                 self.sync_bg_deck();
                                 self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
-                                self.notice(format!("Queued by {from_name}"));
                             }
                         }
                         RemoteCmd::StopCast => {
@@ -570,14 +779,33 @@ impl App {
                             }
                             self.shell.connect_incoming_cast = None;
                             self.shell.connect.clean_cast_cache();
-                            self.notice(format!("Returned playback to {from_name}"));
                         }
                         RemoteCmd::SaveCastToLibrary => {
                             self.save_incoming_cast_to_library();
                         }
+                        RemoteCmd::PushCurrentToCaller => {
+                            if !self.lib.songs.is_empty() && !self.idle_session() {
+                                if let Some(caller) = self
+                                    .shell
+                                    .connect
+                                    .peers()
+                                    .into_iter()
+                                    .find(|p| p.device_id == from_id)
+                                {
+                                    let pos = self.position;
+                                    self.cast_song_to_peer(
+                                        caller,
+                                        self.id,
+                                        pos,
+                                        TransferPurpose::CastPlay,
+                                    );
+                                }
+                            }
+                            let _ = from_name;
+                        }
                         RemoteCmd::QueryLibrary { .. } => {}
                     }
-                    // Immediately push refreshed local state so remote UI reflects changes instantly
+                    // Immediately push refreshed local state so remote UI reflects changes in < 5 ms!
                     let st = self.build_local_connect_state();
                     let cover = if self.idle_session() || self.lib.songs.is_empty() {
                         PathBuf::new()
@@ -592,7 +820,6 @@ impl App {
                     from_name,
                     saved_paths,
                 } => {
-                    let count = saved_paths.len();
                     if let Some(parent) = self.connect_save_dir().parent() {
                         let p = parent.to_path_buf();
                         if !self.shell.folders.contains(&p) {
@@ -608,7 +835,6 @@ impl App {
                             imported_songs += 1;
                         }
                     }
-                    // Attach any received lyric sidecars to matching library songs
                     for lp in lyric_paths {
                         let lkey = lp
                             .file_stem()
@@ -629,15 +855,12 @@ impl App {
                     self.shell.counts = None;
                     self.save();
                     self.notice(format!(
-                        "Received {} ({} file{}) from {}",
+                        "Received {} from {from_name}",
                         if imported_songs == 1 {
                             "1 track".to_owned()
                         } else {
                             format!("{imported_songs} tracks")
-                        },
-                        count,
-                        if count == 1 { "" } else { "s" },
-                        from_name
+                        }
                     ));
                 }
                 ConnectEvent::CastPlayReceived {
@@ -671,8 +894,10 @@ impl App {
                             from_local_library,
                             song_id: sid,
                         });
-                        // Stop casting out if we were previously casting elsewhere
-                        self.shell.connect_active_output = None;
+                        // Stop casting out if we were previously controlling another device
+                        if self.shell.connect_active_output.take().is_some() {
+                            self.shell.connect.set_active_peer(None);
+                        }
                         self.has_session = true;
                         self.id = sid;
                         self.prev = sid;
@@ -690,24 +915,50 @@ impl App {
                         if meta.auto_play {
                             self.start();
                         }
-                        self.notice(format!("Playing from {from_name}"));
+                        let st = self.build_local_connect_state();
+                        let cover = self.song().cover.clone();
+                        self.shell
+                            .connect
+                            .update_local_state(st, cover, self.connect_save_dir());
                     } else {
-                        self.notice(format!("Could not decode cast audio from {from_name}"));
+                        self.notice(format!("Could not play track from {from_name}"));
                     }
                 }
-                ConnectEvent::CastPreloaded { .. } => {
-                    // Ready in cast_cache/ for zero-copy instant switch when track ends!
-                }
+                ConnectEvent::CastPreloaded { .. } => {}
                 ConnectEvent::CastOutputActive {
                     peer_id,
                     peer_name,
                     peer_ip,
                     peer_port,
                 } => {
-                    self.shell.connect_active_output =
-                        Some((peer_id.clone(), peer_name.clone(), peer_ip, peer_port));
-                    self.shell.connect_selected_peer = Some(peer_id);
-                    self.notice(format!("Playing on {peer_name}"));
+                    self.shell.connect_active_output = Some((
+                        peer_id.clone(),
+                        peer_name.clone(),
+                        peer_ip.clone(),
+                        peer_port,
+                    ));
+                    self.shell.connect_selected_peer = Some(peer_id.clone());
+                    let peer = self
+                        .shell
+                        .connect
+                        .peers()
+                        .into_iter()
+                        .find(|p| p.device_id == peer_id)
+                        .unwrap_or_else(|| crate::connect::DiscoveredPeer {
+                            device_id: peer_id,
+                            name: peer_name.clone(),
+                            os: String::new(),
+                            ip: peer_ip,
+                            tcp_port: peer_port,
+                            playing: true,
+                            title: String::new(),
+                            artist: String::new(),
+                            trusted: true,
+                            last_seen: std::time::Instant::now(),
+                            manual: true,
+                        });
+                    // Pin persistent TCP control session so playback & transport stay 100% live synced!
+                    self.shell.connect.set_active_peer(Some(peer));
                     ctx.request_repaint();
                 }
                 ConnectEvent::TransferFinished {
@@ -719,10 +970,17 @@ impl App {
                     message,
                 } => {
                     if !ok {
-                        self.notice(format!("Walkman Connect: {message}"));
+                        self.notice(message);
                     } else if outgoing && purpose == TransferPurpose::LibrarySave {
                         self.shell.connect_send_picker = None;
-                        self.notice(format!("Sent {count} file(s) to {peer_name}"));
+                        self.notice(format!(
+                            "Sent {} to {peer_name}",
+                            if count == 1 {
+                                "1 file".to_owned()
+                            } else {
+                                format!("{count} files")
+                            }
+                        ));
                     }
                     ctx.request_repaint();
                 }
@@ -737,7 +995,12 @@ impl App {
     fn draw_connect_icon(&self, c: &Canvas, x: f32, y: f32, col: Color32, glow: f32, active: bool) {
         let center = c.at(x, y);
         if glow > 0.02 || active {
-            c.ambient_glow(center, 22. * c.s, GOLD, 0.16 * glow.max(if active { 0.45 } else { 0. }));
+            c.ambient_glow(
+                center,
+                22. * c.s,
+                GOLD,
+                0.16 * glow.max(if active { 0.45 } else { 0. }),
+            );
         }
         let sw = 1.45 * c.s;
         c.circle(x, y + 3.8, 2.2, col);
@@ -756,42 +1019,33 @@ impl App {
         }
     }
 
-    /// Slim gold active-output banner displayed on Now Playing / mini bar when casting to another Walkman.
+    /// Whisper-clean slim gold strip on Now Playing when casting to or receiving from another Walkman.
     fn render_cast_banner(&mut self, c: &Canvas, y: f32) -> bool {
         if let Some((_, ref peer_name, _, _)) = self.shell.connect_active_output.clone() {
-            let bf = c.feel(Id::new("cast-out-banner"), 16., y, 328., 32., GOLD);
-            c.fill(16., y, 328., 32., 16., Color32::from_rgb(34, 28, 16));
-            c.p.rect_stroke(
-                c.rect(16., y, 328., 32.),
-                16. * c.s,
-                Stroke::new(0.85 * c.s, GOLD.gamma_multiply(0.68)),
-                StrokeKind::Inside,
-            );
-            c.circle(30., y + 16., 3.5, GOLD);
-            c.weight("SST Medium").label(
-                40.,
-                y + 16.,
-                194.,
-                11.8,
+            let bf = c.feel(Id::new("cast-out-banner"), 20., y, 224., 26., GOLD);
+            c.circle(32., y + 13., 3.2, GOLD);
+            c.weight("SST Medium").glow_label(
+                42.,
+                y + 13.,
+                198.,
+                12.0,
                 GOLD,
+                GOLD,
+                bf.glow.max(0.2),
                 &format!("Playing on {peer_name}"),
                 false,
             );
-            let sf = c.feel(Id::new("cast-switch-back"), 240., y + 4., 98., 24., GOLD);
-            c.fill(
-                240.,
-                y + 4.,
-                98.,
-                24.,
-                12.,
-                mix(GOLD, WHITE, sf.hover * 0.16),
-            );
-            c.weight("SST Bold").text(
-                289.,
-                y + 16.,
-                11.,
-                Color32::from_rgb(20, 16, 10),
-                "Switch back",
+            let sf = c.feel(Id::new("cast-switch-back"), 248., y, 92., 26., GOLD);
+            c.weight("SST Bold").glow_label(
+                248.,
+                y + 13.,
+                92.,
+                11.8,
+                mix(rgba(215), GOLD, sf.glow),
+                GOLD,
+                sf.glow,
+                "This device",
+                true,
             );
             if sf.clicked {
                 self.return_cast_to_this_device();
@@ -802,45 +1056,28 @@ impl App {
         }
         if let Some(ref ic) = self.shell.connect_incoming_cast.clone() {
             if ic.song_id == self.id && !self.idle_session() {
-                c.fill(16., y, 328., 32., 16., Color32::from_rgb(24, 22, 18));
-                c.p.rect_stroke(
-                    c.rect(16., y, 328., 32.),
-                    16. * c.s,
-                    Stroke::new(0.75 * c.s, GOLD.gamma_multiply(0.42)),
-                    StrokeKind::Inside,
-                );
-                c.circle(30., y + 16., 3.2, GOLD);
+                c.circle(32., y + 13., 3.0, GOLD);
                 c.weight("SST Medium").label(
-                    40.,
-                    y + 16.,
-                    if ic.from_local_library { 286. } else { 184. },
-                    11.5,
-                    rgba(220),
-                    &format!("Cast from {}", ic.from_name),
+                    42.,
+                    y + 13.,
+                    if ic.from_local_library { 294. } else { 224. },
+                    11.8,
+                    rgba(195),
+                    &format!("From {}", ic.from_name),
                     false,
                 );
                 if !ic.from_local_library {
-                    let svf = c.feel(Id::new("cast-save-lib"), 230., y + 4., 108., 24., GOLD);
-                    c.fill(
-                        230.,
-                        y + 4.,
-                        108.,
-                        24.,
-                        12.,
-                        mix(rgba(36), GOLD, svf.hover * 0.35),
-                    );
-                    c.p.rect_stroke(
-                        c.rect(230., y + 4., 108., 24.),
-                        12. * c.s,
-                        Stroke::new(0.8 * c.s, GOLD.gamma_multiply(0.6)),
-                        StrokeKind::Inside,
-                    );
-                    c.weight("SST Bold").text(
-                        284.,
-                        y + 16.,
-                        10.8,
+                    let svf = c.feel(Id::new("cast-save-lib"), 272., y, 68., 26., GOLD);
+                    c.weight("SST Bold").glow_label(
+                        272.,
+                        y + 13.,
+                        68.,
+                        11.8,
                         GOLD,
-                        "Save to Library",
+                        GOLD,
+                        svf.glow,
+                        "Save",
+                        true,
                     );
                     if svf.clicked {
                         self.save_incoming_cast_to_library();
@@ -852,8 +1089,8 @@ impl App {
         false
     }
 
-    /// Unified Walkman Connect Hub (`Page::Connect`) — Output & Nearby Devices,
-    /// Spotify Connect–style Audio Handoff, Offline Remote Control, and Quick Share.
+    /// Minimal, containerless Sony Walkman Connect page (`Page::Connect`):
+    /// simply lists This Device + Available Walkman Devices (with optional Quick Share drawer on tap).
     fn connect_page(&mut self, c: &Canvas) {
         let top = 62.;
         let bottom = c.h - if self.shell.wide { 12. } else { 74. };
@@ -880,195 +1117,280 @@ impl App {
         let enabled = self.shell.connect_enabled;
         let peers = self.shell.connect.peers();
         let progress = self.shell.connect.progress();
-        let local_ip = crate::connect::local_ipv4();
-        let local_port = self.shell.connect.tcp_port();
 
-        // Pending Quick Share send-tracks banner (when opened from Song ⋮ or Playlist ⋮)
-        if let Some((ref ids, ref label)) = self.shell.connect_send_picker.clone() {
-            b.fill(14., y, 332., 48., 14., Color32::from_rgb(36, 30, 17));
-            b.p.rect_stroke(
-                b.rect(14., y, 332., 48.),
-                14. * b.s,
-                Stroke::new(0.9 * b.s, GOLD.gamma_multiply(0.75)),
-                StrokeKind::Inside,
-            );
-            b.weight("SST Bold")
-                .label(26., y + 17., 242., 13., GOLD, &format!("Ready to send: {label}"), false);
-            b.label(
-                26.,
-                y + 34.,
-                242.,
-                11.,
-                rgba(210),
-                &format!("Tap Send on any Walkman below ({} track{})", ids.len(), if ids.len() == 1 { "" } else { "s" }),
-                false,
-            );
-            if self.pill(b, 276., y + 10., 60., 28., "Cancel") {
-                self.shell.connect_send_picker = None;
-            }
-            y += 58.;
-        }
-
-        // Live Transfer / Cast Progress Banner
+        // Slim borderless transfer progress strip (only while sending/receiving files)
         if progress.active {
             let frac = if progress.bytes_total > 0 {
                 (progress.bytes_done as f32 / progress.bytes_total as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            b.fill(14., y, 332., 66., 14., Color32::from_rgb(20, 22, 28));
-            b.p.rect_stroke(
-                b.rect(14., y, 332., 66.),
-                14. * b.s,
-                Stroke::new(0.9 * b.s, GOLD.gamma_multiply(0.65)),
-                StrokeKind::Inside,
-            );
-            let verb = if progress.outgoing { "Sending to" } else { "Receiving from" };
-            b.weight("SST Bold").label(
-                26.,
-                y + 18.,
-                220.,
-                13.,
+            let verb = if progress.outgoing { "Sending" } else { "Receiving" };
+            b.weight("SST Medium").label(
+                22.,
+                y + 12.,
+                232.,
+                12.5,
                 WHITE,
-                &format!("{verb} {}", progress.peer_name),
+                &format!("{verb}  ·  {}", progress.current_file),
                 false,
             );
             b.weight("SST Bold").label(
-                248.,
-                y + 18.,
-                86.,
-                11.8,
+                258.,
+                y + 12.,
+                80.,
+                11.5,
                 GOLD,
-                &format!("{:.1} MB/s", progress.speed_mb_s),
+                &format!("{:.0}%", frac * 100.0),
                 true,
             );
-            b.label(
-                26.,
-                y + 36.,
-                308.,
-                11.,
-                DIM,
-                &format!(
-                    "{} ({}/{})  ·  {:.0}%",
-                    progress.current_file,
-                    progress.file_index,
-                    progress.file_count,
-                    frac * 100.0
-                ),
-                false,
-            );
-            b.fill(26., y + 51., 308., 4.0, 2.0, rgba(36));
-            b.fill(26., y + 51., (308. * frac).max(6.), 4.0, 2.0, GOLD);
-            y += 76.;
+            b.fill(22., y + 28., 316., 2.5, 1.25, rgba(36));
+            b.fill(22., y + 28., (316. * frac).max(6.), 2.5, 1.25, GOLD);
+            y += 42.;
             c.p.ctx().request_repaint();
         }
 
-        // Top Identity & Status Card ("This Device")
-        let casting_out = self.shell.connect_active_output.is_some();
-        let this_active = !casting_out;
-        let card_h = 84.;
-        b.fill(14., y, 332., card_h, 16., rgba(12));
-        b.p.rect_stroke(
-            b.rect(14., y, 332., card_h),
-            16. * b.s,
-            Stroke::new(
-                0.85 * b.s,
-                if this_active && enabled {
-                    GOLD.gamma_multiply(0.55)
-                } else {
-                    rgba(28)
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        self.draw_connect_icon(b, 36., y + 30., if enabled { GOLD } else { DIM }, 0.35, enabled);
-        let my_name = self.shell.connect.device_name();
-        b.weight("SST Bold")
-            .label(56., y + 22., 186., 14.5, WHITE, &my_name, false);
-        b.label(
-            56.,
-            y + 40.,
-            186.,
-            11.4,
-            if enabled { GOLD } else { DIM },
-            &if !enabled {
-                "Offline Connect is turned off".into()
-            } else if casting_out {
-                format!("Controlling remote  ·  {local_ip}:{local_port}")
+        // If user tapped "Send" on a specific device, show the focused containerless Quick Share picker
+        if let Some(target_id) = self.shell.connect_send_target.clone() {
+            if let Some(peer) = peers.iter().find(|p| p.device_id == target_id).cloned() {
+                y = self.render_connect_quick_share_view(b, &peer, y);
+                self.shell.connect_end = y + 20.;
+                if self.shell.connect_end > h {
+                    c.fill(
+                        355.,
+                        top + h * self.scroll / self.shell.connect_end,
+                        2.,
+                        (h * h / self.shell.connect_end).max(24.),
+                        1.,
+                        rgba(56),
+                    );
+                }
+                self.mini(c);
+                return;
             } else {
-                format!("This Device  ·  {local_ip}:{local_port}")
-            },
-            false,
-        );
-        b.label(
-            56.,
-            y + 58.,
-            274.,
-            10.8,
-            DIM,
-            "100% offline over Wi-Fi or Phone Hotspot  ·  Zero internet",
-            false,
-        );
-        if casting_out {
-            let ret_f = b.feel(Id::new("conn-return-here"), 246., y + 16., 88., 30., GOLD);
-            b.fill(246., y + 16., 88., 30., 15., mix(GOLD, WHITE, ret_f.hover * 0.15));
-            b.weight("SST Bold")
-                .text(290., y + 31., 11.4, Color32::from_rgb(20, 16, 10), "Play here");
-            if ret_f.clicked {
-                self.return_cast_to_this_device();
+                self.shell.connect_send_target = None;
             }
-        } else if self.sa_switch(b, Id::new("conn-master-sw"), 290., y + 30., enabled) {
+        }
+
+        // Pending "Send from Song ⋮" subtle prompt
+        if let Some((_, ref label)) = self.shell.connect_send_picker.clone() {
+            b.weight("SST Medium").label(
+                22.,
+                y + 14.,
+                244.,
+                12.8,
+                GOLD,
+                &format!("Send \"{label}\" — select a device"),
+                false,
+            );
+            let cf = b.feel(Id::new("conn-send-cancel"), 276., y + 2., 64., 24., GOLD);
+            b.weight("SST Medium").glow_label(
+                276.,
+                y + 14.,
+                64.,
+                12.,
+                mix(DIM, WHITE, cf.glow),
+                GOLD,
+                cf.glow,
+                "Cancel",
+                true,
+            );
+            if cf.clicked {
+                self.shell.connect_send_picker = None;
+            }
+            b.hairline_h(22., y + 32., 316., 26);
+            y += 42.;
+        }
+
+        // Top section header + clean master toggle switch (containerless Walkman style)
+        b.weight("SST Bold")
+            .label(22., y + 14., 240., 11.2, GOLD, "AVAILABLE DEVICES", false);
+        if self.sa_switch(b, Id::new("conn-master-sw"), 296., y + 14., enabled) {
             self.shell.connect_enabled = !enabled;
             self.shell.connect.set_enabled(self.shell.connect_enabled);
+            if !self.shell.connect_enabled {
+                self.shell.connect_active_output = None;
+            }
             self.save();
         }
-        y += card_h + 14.;
+        y += 34.;
 
         if !enabled {
             b.label(
                 22.,
-                y + 18.,
+                y + 20.,
                 316.,
                 13.,
                 DIM,
-                "Enable Walkman Connect to discover nearby PCs & Android devices, hand off lossless audio, remote control, and share songs offline.",
-                true,
+                "Turn on Connect to see nearby Walkman devices.",
+                false,
             );
-            self.shell.connect_end = y + 90.;
+            self.shell.connect_end = y + 80.;
             self.mini(c);
             return;
         }
 
-        // Section: Nearby Walkman Devices
-        b.weight("SST Bold").label(
-            20.,
-            y + 6.,
-            200.,
-            11.,
+        // Row 0: This Device (pure containerless Walkman row, zero subtext)
+        let casting_out = self.shell.connect_active_output.is_some();
+        let this_active = !casting_out;
+        let my_name = self.shell.connect.device_name();
+        let row_h = 52.;
+        let this_f = b.feel(Id::new("conn-this-device"), 12., y, 336., row_h, GOLD);
+        b.surface_glow(12., y + row_h * 0.5, 336., row_h - 2., this_f, this_active, GOLD);
+        let this_col = if this_active {
+            mix(GOLD, WHITE, this_f.glow * 0.25)
+        } else {
+            mix(WHITE, GOLD, this_f.glow * 0.8)
+        };
+        self.icon(
+            b,
+            "a_mdr_paired_device_icon",
+            34.,
+            y + row_h * 0.5,
+            19.,
+            19.,
+            this_col,
+        );
+        b.weight("SST Medium").glow_label(
+            56. + this_f.hover * 1.5,
+            y + row_h * 0.5,
+            246.,
+            14.8,
+            this_col,
             GOLD,
-            &format!("NEARBY WALKMAN DEVICES ({})", peers.len()),
+            this_f.glow.max(if this_active { 0.22 } else { 0. }),
+            &my_name,
             false,
         );
-        let man_lbl = if self.shell.connect_manual_open {
-            "Hide IP"
+        if this_active {
+            b.ambient_glow(b.at(328., y + row_h * 0.5), 16. * b.s, GOLD, 0.25);
+            b.circle(328., y + row_h * 0.5, 3.8, GOLD);
+        }
+        if this_f.clicked && casting_out {
+            self.return_cast_to_this_device();
+        }
+        b.hairline_h(22., y + row_h, 316., 22);
+        y += row_h + 2.;
+
+        // Nearby Walkman Devices (pure containerless rows, zero subtext, zero clutter!)
+        if peers.is_empty() {
+            b.label(22., y + 26., 316., 13., DIM, "Searching…", false);
+            y += 56.;
         } else {
-            "+ Manual IP"
-        };
-        if self.pill(b, 248., y - 6., 96., 26., man_lbl) {
+            for (idx, peer) in peers.iter().enumerate() {
+                let is_active = self
+                    .shell
+                    .connect_active_output
+                    .as_ref()
+                    .is_some_and(|(id, _, _, _)| id == &peer.device_id);
+                let row_f = b.feel(Id::new(("conn-peer-row", idx)), 12., y, 272., row_h, GOLD);
+                b.surface_glow(12., y + row_h * 0.5, 336., row_h - 2., row_f, is_active, GOLD);
+                let col = if is_active {
+                    mix(GOLD, WHITE, row_f.glow * 0.25)
+                } else {
+                    mix(WHITE, GOLD, row_f.glow * 0.82)
+                };
+                self.draw_connect_icon(
+                    b,
+                    34.,
+                    y + row_h * 0.5,
+                    col,
+                    row_f.glow,
+                    is_active,
+                );
+                b.weight("SST Medium").glow_label(
+                    56. + row_f.hover * 1.5,
+                    y + row_h * 0.5,
+                    216.,
+                    14.8,
+                    col,
+                    GOLD,
+                    row_f.glow.max(if is_active { 0.24 } else { 0. }),
+                    &peer.name,
+                    false,
+                );
+
+                // Right side: luminous gold dot when active + subtle borderless "Send"
+                if is_active {
+                    b.ambient_glow(b.at(286., y + row_h * 0.5), 14. * b.s, GOLD, 0.25);
+                    b.circle(286., y + row_h * 0.5, 3.6, GOLD);
+                }
+                let send_f = b.feel(
+                    Id::new(("conn-peer-send", idx)),
+                    294.,
+                    y + 8.,
+                    52.,
+                    row_h - 16.,
+                    GOLD,
+                );
+                b.weight("SST Medium").glow_label(
+                    294.,
+                    y + row_h * 0.5,
+                    50.,
+                    12.2,
+                    mix(DIM, GOLD, send_f.glow),
+                    GOLD,
+                    send_f.glow,
+                    "Send",
+                    true,
+                );
+
+                if send_f.clicked {
+                    if let Some((ids, _)) = self.shell.connect_send_picker.clone() {
+                        self.send_tracks_to_peer(peer.clone(), &ids);
+                    } else {
+                        self.shell.connect_send_target = Some(peer.device_id.clone());
+                        self.scroll = 0.;
+                        self.shell.scroll_main.reset();
+                    }
+                } else if row_f.clicked {
+                    if let Some((ids, _)) = self.shell.connect_send_picker.clone() {
+                        self.send_tracks_to_peer(peer.clone(), &ids);
+                    } else if !is_active {
+                        self.connect_or_handoff_to_peer(peer.clone());
+                    }
+                }
+                b.hairline_h(22., y + row_h, 316., 22);
+                y += row_h + 2.;
+            }
+        }
+
+        // Quiet Manual IP link tucked at the bottom (only reveals IP input when needed)
+        y += 12.;
+        let man_f = b.feel(Id::new("conn-manual-toggle"), 16., y, 160., 32., GOLD);
+        b.weight("SST Medium").glow_label(
+            22.,
+            y + 16.,
+            150.,
+            12.4,
+            mix(DIM, GOLD, man_f.glow),
+            GOLD,
+            man_f.glow,
+            if self.shell.connect_manual_open {
+                "Hide IP"
+            } else {
+                "Connect by IP"
+            },
+            false,
+        );
+        if man_f.clicked {
             self.shell.connect_manual_open = !self.shell.connect_manual_open;
         }
-        y += 28.;
+        y += 34.;
 
-        // Optional Manual IPv4 Connect Bar (for isolated guest Wi-Fi routers)
         if self.shell.connect_manual_open {
-            b.fill(14., y, 332., 44., 12., Color32::from_rgb(14, 15, 20));
-            b.p.rect_stroke(
-                b.rect(14., y, 332., 44.),
-                12. * b.s,
-                Stroke::new(0.8 * b.s, GOLD.gamma_multiply(0.45)),
-                StrokeKind::Inside,
+            let local_ip = crate::connect::local_ipv4();
+            b.label(
+                22.,
+                y + 8.,
+                316.,
+                11.4,
+                DIM,
+                &format!("This device IP: {local_ip}"),
+                false,
             );
-            let er = b.rect(24., y + 5., 226., 34.);
+            y += 22.;
+            let er = b.rect(22., y + 2., 226., 32.);
             let mut ui = Ui::new(
                 b.p.ctx().clone(),
                 Id::new("conn-manual-ip-ui"),
@@ -1079,249 +1401,31 @@ impl App {
                 er,
                 TextEdit::singleline(&mut self.shell.connect_manual_ip)
                     .id(Id::new("conn-manual-ip-input"))
-                    .hint_text("192.168.x.x (or ip:41721)")
-                    .font(FontId::proportional(13. * b.s))
+                    .hint_text("192.168.x.x")
+                    .font(FontId::proportional(13.5 * b.s))
                     .text_color(WHITE)
                     .frame(false)
                     .vertical_align(Align::Center)
                     .margin(0),
             );
-            let cf = b.feel(Id::new("conn-manual-go"), 258., y + 7., 80., 30., GOLD);
-            b.fill(258., y + 7., 80., 30., 15., mix(GOLD, WHITE, cf.hover * 0.16));
-            b.weight("SST Bold")
-                .text(298., y + 22., 12., Color32::from_rgb(20, 16, 10), "Connect");
-            if cf.clicked {
+            b.hairline_h(22., y + 35., 226., 42);
+            let go_f = b.feel(Id::new("conn-manual-go"), 260., y + 2., 78., 32., GOLD);
+            b.weight("SST Bold").glow_label(
+                260.,
+                y + 18.,
+                78.,
+                13.0,
+                GOLD,
+                GOLD,
+                go_f.glow,
+                "Connect",
+                true,
+            );
+            if go_f.clicked {
                 let target = self.shell.connect_manual_ip.clone();
                 self.shell.connect.add_manual_peer(target);
             }
-            y += 52.;
-        }
-
-        if peers.is_empty() {
-            b.fill(14., y, 332., 76., 14., rgba(10));
-            b.p.rect_stroke(
-                b.rect(14., y, 332., 76.),
-                14. * b.s,
-                Stroke::new(0.75 * b.s, rgba(24)),
-                StrokeKind::Inside,
-            );
-            b.weight("SST Medium").text(
-                180.,
-                y + 26.,
-                13.5,
-                rgba(205),
-                "Listening for nearby Walkman devices…",
-            );
-            b.text(
-                180.,
-                y + 50.,
-                11.2,
-                DIM,
-                "Open Walkman on your PC & phone on the same Wi-Fi or Hotspot",
-            );
-            y += 88.;
-        } else {
-            for (idx, peer) in peers.iter().enumerate() {
-                let is_selected = self.shell.connect_selected_peer.as_deref()
-                    == Some(peer.device_id.as_str());
-                let is_casting = self
-                    .shell
-                    .connect_active_output
-                    .as_ref()
-                    .is_some_and(|(id, _, _, _)| id == &peer.device_id);
-                let ph = 84.;
-                let pf = b.feel(Id::new(("conn-peer-card", idx)), 14., y, 332., ph, GOLD);
-                b.fill(
-                    14.,
-                    y,
-                    332.,
-                    ph,
-                    15.,
-                    if is_selected || is_casting {
-                        Color32::from_rgb(24, 22, 18)
-                    } else {
-                        rgba(12)
-                    },
-                );
-                b.p.rect_stroke(
-                    b.rect(14., y, 332., ph),
-                    15. * b.s,
-                    Stroke::new(
-                        0.9 * b.s,
-                        if is_casting {
-                            GOLD.gamma_multiply(0.85)
-                        } else if is_selected {
-                            GOLD.gamma_multiply(0.50)
-                        } else {
-                            mix(rgba(26), GOLD, pf.glow * 0.45)
-                        },
-                    ),
-                    StrokeKind::Inside,
-                );
-                let status_line = if is_casting {
-                    "Playing your audio now".to_owned()
-                } else if peer.playing && !peer.title.is_empty() {
-                    format!("▶ {} · {}", peer.title, peer.artist)
-                } else if peer.trusted {
-                    format!("{} · Trusted · {}", peer.os, peer.ip)
-                } else {
-                    format!("{} · {}", peer.os, peer.ip)
-                };
-                b.weight("SST Bold").label(
-                    26.,
-                    y + 20.,
-                    220.,
-                    14.2,
-                    if is_casting { GOLD } else { WHITE },
-                    &peer.name,
-                    false,
-                );
-                b.label(
-                    26.,
-                    y + 39.,
-                    304.,
-                    11.4,
-                    if is_casting || peer.playing { GOLD } else { DIM },
-                    &status_line,
-                    false,
-                );
-                // Inline action buttons: "Play here" (Spotify Connect handoff) + "Send" (Quick Share)
-                let play_lbl = if is_casting { "Switch back" } else { "Play here" };
-                let pbf = b.feel(Id::new(("conn-play-here", idx)), 26., y + 51., 144., 25., GOLD);
-                b.fill(
-                    26.,
-                    y + 51.,
-                    144.,
-                    25.,
-                    12.5,
-                    if is_casting {
-                        rgba(34)
-                    } else {
-                        mix(GOLD, WHITE, pbf.hover * 0.16)
-                    },
-                );
-                if is_casting {
-                    b.p.rect_stroke(
-                        b.rect(26., y + 51., 144., 25.),
-                        12.5 * b.s,
-                        Stroke::new(0.8 * b.s, GOLD.gamma_multiply(0.7)),
-                        StrokeKind::Inside,
-                    );
-                }
-                b.weight("SST Bold").text(
-                    98.,
-                    y + 63.5,
-                    11.4,
-                    if is_casting {
-                        GOLD
-                    } else {
-                        Color32::from_rgb(20, 16, 10)
-                    },
-                    play_lbl,
-                );
-
-                let sbf = b.feel(Id::new(("conn-send-btn", idx)), 178., y + 51., 156., 25., GOLD);
-                b.fill(
-                    178.,
-                    y + 51.,
-                    156.,
-                    25.,
-                    12.5,
-                    mix(rgba(26), rgba(40), sbf.hover),
-                );
-                b.p.rect_stroke(
-                    b.rect(178., y + 51., 156., 25.),
-                    12.5 * b.s,
-                    Stroke::new(0.8 * b.s, mix(rgba(48), GOLD, sbf.glow * 0.65)),
-                    StrokeKind::Inside,
-                );
-                b.weight("SST Medium").text(
-                    256.,
-                    y + 63.5,
-                    11.4,
-                    WHITE,
-                    if self.shell.connect_send_picker.is_some() {
-                        "Send selected ›"
-                    } else {
-                        "Quick Share"
-                    },
-                );
-
-                if pbf.clicked {
-                    if is_casting {
-                        self.return_cast_to_this_device();
-                    } else if !self.lib.songs.is_empty() {
-                        let start_p = if self.idle_session() { 0.0 } else { self.position };
-                        self.cast_song_to_peer(
-                            peer.clone(),
-                            self.id,
-                            start_p,
-                            crate::connect::TransferPurpose::CastPlay,
-                        );
-                    } else {
-                        self.shell.connect_selected_peer = Some(peer.device_id.clone());
-                        self.shell.connect_sub_tab = 0;
-                        self.shell.connect.poll_peer_state(peer.clone(), String::new());
-                    }
-                } else if sbf.clicked {
-                    self.shell.connect_selected_peer = Some(peer.device_id.clone());
-                    self.shell.connect_sub_tab = 1;
-                    if let Some((ids, _)) = self.shell.connect_send_picker.clone() {
-                        self.send_tracks_to_peer(peer.clone(), &ids);
-                    }
-                } else if pf.clicked {
-                    self.shell.connect_selected_peer = Some(peer.device_id.clone());
-                    self.shell.connect.poll_peer_state(peer.clone(), String::new());
-                }
-                y += ph + 10.;
-            }
-        }
-
-        // Active Session Panel for Selected Peer (Remote Control | Quick Share)
-        let active_peer = self
-            .shell
-            .connect_selected_peer
-            .as_deref()
-            .and_then(|sid| peers.iter().find(|p| p.device_id == sid).cloned())
-            .or_else(|| peers.first().cloned());
-
-        if let Some(peer) = active_peer {
-            if self.shell.connect_selected_peer.as_deref() != Some(peer.device_id.as_str()) {
-                self.shell.connect_selected_peer = Some(peer.device_id.clone());
-            }
-            y += 4.;
-            b.hairline_h(18., y, 324., 26);
-            y += 14.;
-
-            // Segmented inline tab switcher: Remote Control | Quick Share
-            let tw = 162.;
-            for (ti, lbl) in ["Now Playing / Remote", "Quick Share"].into_iter().enumerate() {
-                let tx = 14. + ti as f32 * (tw + 8.);
-                let on = self.shell.connect_sub_tab == ti;
-                let tf = b.feel(Id::new(("conn-subtab", ti)), tx, y, tw, 30., GOLD);
-                b.fill(tx, y, tw, 30., 15., if on { GOLD } else { rgba(22) });
-                b.weight("SST Medium").text(
-                    tx + tw * 0.5,
-                    y + 15.,
-                    11.8,
-                    if on {
-                        Color32::from_rgb(20, 16, 10)
-                    } else {
-                        mix(WHITE, GOLD, tf.glow * 0.7)
-                    },
-                    lbl,
-                );
-                if tf.clicked {
-                    self.shell.connect_sub_tab = ti;
-                }
-            }
-            y += 40.;
-
-            if self.shell.connect_sub_tab == 0 {
-                y = self.render_connect_remote_panel(b, &peer, y);
-            } else {
-                y = self.render_connect_quick_share_panel(b, &peer, y);
-            }
+            y += 48.;
         }
 
         self.shell.connect_end = y + 24.;
@@ -1338,314 +1442,59 @@ impl App {
         self.mini(c);
     }
 
-    fn render_connect_remote_panel(
+    fn render_connect_quick_share_view(
         &mut self,
         b: &Canvas,
         peer: &crate::connect::DiscoveredPeer,
         mut y: f32,
     ) -> f32 {
-        use crate::connect::RemoteCmd;
-
-        let rstate = self
-            .shell
-            .connect_peer_states
-            .get(&peer.device_id)
-            .cloned()
-            .unwrap_or_default();
-
-        // Live Remote Now Playing Card
-        let card_h = 204.;
-        b.fill(14., y, 332., card_h, 16., rgba(12));
-        b.p.rect_stroke(
-            b.rect(14., y, 332., card_h),
-            16. * b.s,
-            Stroke::new(0.8 * b.s, rgba(28)),
-            StrokeKind::Inside,
-        );
-
-        // Cover art thumbnail
-        let cover_tex = self
-            .shell
-            .connect_peer_covers
-            .get(&peer.device_id)
-            .map(|(_, t)| t.clone());
-        if let Some(tex) = cover_tex {
-            b.art(&tex, 54., y + 46., 58., 8.);
-        } else {
-            b.fill(25., y + 17., 58., 58., 8., rgba(24));
-            self.draw_connect_icon(b, 54., y + 46., GOLD.gamma_multiply(0.75), 0.15, false);
-        }
-
-        let title = if rstate.title.is_empty() {
-            "Nothing playing on device"
-        } else {
-            rstate.title.as_str()
-        };
-        let artist = if rstate.artist.is_empty() {
-            peer.name.as_str()
-        } else {
-            rstate.artist.as_str()
-        };
         b.weight("SST Bold")
-            .label(94., y + 26., 238., 14.5, WHITE, title, false);
-        b.weight("SST Medium")
-            .label(94., y + 46., 238., 12.2, rgba(192), artist, false);
-        let fmt_txt = if rstate.format.is_empty() {
-            format!("{} tracks in library", rstate.song_count)
-        } else {
-            rstate.format.clone()
-        };
-        b.label(94., y + 65., 238., 10.8, GOLD, &fmt_txt, false);
-
-        // Interactive Remote Seek Bar
-        let bar_y = y + 96.;
-        let dur = rstate.duration_s.max(0.01);
-        let frac = (rstate.position_s / dur).clamp(0.0, 1.0) as f32;
-        b.text(38., bar_y - 11., 10.5, DIM, &clock(rstate.position_s));
-        b.text(320., bar_y - 11., 10.5, DIM, &clock(rstate.duration_s));
-        let sk_f = b.feel(Id::new("conn-rem-seek"), 24., bar_y - 8., 312., 18., GOLD);
-        b.fill(26., bar_y, 308., 3.5, 1.75, rgba(42));
-        b.fill(26., bar_y, 308. * frac, 3.5, 1.75, GOLD);
-        b.circle(26. + 308. * frac, bar_y + 1.75, 4.5, WHITE);
-        if sk_f.clicked && rstate.duration_s > 0.5 {
-            let target = ((b.pointer.x - 26.) / 308.).clamp(0.0, 1.0) as f64 * rstate.duration_s;
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::Seek { position_s: target });
-        }
-
-        // Transport Buttons: Shuffle · Prev · Play/Pause · Next · Repeat
-        let ty = y + 132.;
-        if self.pill(
-            b,
-            24.,
-            ty - 14.,
-            48.,
-            28.,
-            if rstate.shuffled { "SHF*" } else { "SHF" },
-        ) {
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::ToggleShuffle);
-        }
-        if self.pill(b, 80., ty - 14., 52., 28., "⏮") {
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::Prev);
-        }
-        let ppf = b.feel(Id::new("conn-rem-toggle"), 140., ty - 16., 80., 32., GOLD);
-        b.fill(140., ty - 16., 80., 32., 16., mix(GOLD, WHITE, ppf.hover * 0.16));
-        b.weight("SST Bold").text(
-            180.,
-            ty,
+            .label(22., y + 14., 250., 14.5, WHITE, &format!("Send to {}", peer.name), false);
+        let done_f = b.feel(Id::new("conn-qs-done"), 280., y, 60., 28., GOLD);
+        b.weight("SST Medium").glow_label(
+            280.,
+            y + 14.,
+            58.,
             13.,
-            Color32::from_rgb(20, 16, 10),
-            if rstate.playing { "Pause" } else { "Play" },
+            GOLD,
+            GOLD,
+            done_f.glow,
+            "Done",
+            true,
         );
-        if ppf.clicked {
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::Toggle);
+        if done_f.clicked {
+            self.shell.connect_send_target = None;
+            return y + 36.;
         }
-        if self.pill(b, 228., ty - 14., 52., 28., "⏭") {
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::Next);
-        }
-        let rep_lbl = match rstate.repeat {
-            1 => "ALL",
-            2 => "1",
-            _ => "REP",
-        };
-        if self.pill(b, 288., ty - 14., 48., 28., rep_lbl) {
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::CycleRepeat);
-        }
+        y += 34.;
 
-        // Remote Volume Controls (0..ceiling)
-        let vy = y + 174.;
-        b.label(
-            26.,
-            vy,
-            92.,
-            11.8,
-            DIM,
-            &format!("Vol  {}/{}", rstate.volume, rstate.ceiling.max(1)),
-            false,
-        );
-        if self.pill(b, 126., vy - 13., 48., 26., "−") {
-            let v = rstate.volume.saturating_sub(6);
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::SetVolume { volume: v });
-        }
-        if self.pill(b, 182., vy - 13., 48., 26., "+") {
-            let v = (rstate.volume + 6).min(rstate.ceiling.max(120));
-            self.shell
-                .connect
-                .send_remote_cmd(peer.clone(), RemoteCmd::SetVolume { volume: v });
-        }
-        if self.pill(b, 240., vy - 13., 94., 26., "Refresh") {
-            self.shell.connect.poll_peer_state(peer.clone(), String::new());
-        }
-        y += card_h + 14.;
-
-        // Searchable Remote Library Section
-        b.weight("SST Bold")
-            .label(20., y + 6., 320., 11., GOLD, &format!("{} LIBRARY", peer.name.to_uppercase()), false);
-        y += 22.;
-        b.fill(14., y, 332., 34., 17., rgba(14));
-        b.p.rect_stroke(
-            b.rect(14., y, 332., 34.),
-            17. * b.s,
-            Stroke::new(0.8 * b.s, rgba(34)),
-            StrokeKind::Inside,
-        );
-        let qrect = b.rect(28., y + 2., 228., 30.);
-        let mut qui = Ui::new(
-            b.p.ctx().clone(),
-            Id::new("conn-rem-lib-search"),
-            UiBuilder::new().layer_id(b.p.layer_id()).max_rect(qrect),
-        );
-        qui.set_clip_rect(qrect);
-        let qresp = qui.put(
-            qrect,
-            TextEdit::singleline(&mut self.shell.connect_peer_lib_query)
-                .id(Id::new("conn-rem-lib-input"))
-                .hint_text("Search remote songs, artists…")
-                .font(FontId::proportional(12.5 * b.s))
-                .text_color(WHITE)
-                .frame(false)
-                .vertical_align(Align::Center)
-                .margin(0),
-        );
-        let load_clicked = self.pill(b, 264., y + 3., 76., 28., "Browse");
-        let need_initial = self
-            .shell
-            .connect_peer_lib_loaded_for
-            .as_ref()
-            .is_none_or(|(pid, _)| pid != &peer.device_id);
-        if load_clicked
-            || (qresp.lost_focus() && b.p.ctx().input(|i| i.key_pressed(Key::Enter)))
-            || (need_initial && peer.trusted)
-        {
-            self.shell.connect_peer_lib_loaded_for = Some((
-                peer.device_id.clone(),
-                self.shell.connect_peer_lib_query.clone(),
-            ));
-            self.shell.connect.send_remote_cmd(
-                peer.clone(),
-                RemoteCmd::QueryLibrary {
-                    query: self.shell.connect_peer_lib_query.clone(),
-                    limit: 40,
-                },
-            );
-        }
-        y += 42.;
-
-        let items = self.shell.connect_peer_lib.clone();
-        if items.is_empty() {
-            b.label(
-                20.,
-                y + 14.,
-                320.,
-                12.,
-                DIM,
-                "Tap Browse to view and play songs on this Walkman.",
-                true,
-            );
-            y += 38.;
-        } else {
-            for (i, item) in items.iter().take(30).enumerate() {
-                let rf = b.feel(Id::new(("conn-rem-song", i)), 14., y, 332., 48., GOLD);
-                b.surface_glow(14., y + 24., 332., 46., rf, false, GOLD);
-                b.weight("SST Medium").glow_label(
-                    24.,
-                    y + 16.,
-                    246.,
-                    13.5,
-                    mix(WHITE, GOLD, rf.glow * 0.8),
-                    GOLD,
-                    rf.glow,
-                    &item.title,
-                    false,
-                );
-                b.label(
-                    24.,
-                    y + 34.,
-                    246.,
-                    11.2,
-                    if item.hires { GOLD } else { DIM },
-                    &format!("{}  ·  {}", item.artist, item.format),
-                    false,
-                );
-                b.text(308., y + 24., 11., DIM, &clock(item.duration_s));
-                if rf.clicked {
-                    self.shell
-                        .connect
-                        .send_remote_cmd(peer.clone(), RemoteCmd::PlayTrack { id: item.id });
-                }
-                b.hairline_h(22., y + 47., 316., 18);
-                y += 48.;
-            }
-        }
-        y
-    }
-
-    fn render_connect_quick_share_panel(
-        &mut self,
-        b: &Canvas,
-        peer: &crate::connect::DiscoveredPeer,
-        mut y: f32,
-    ) -> f32 {
-        b.label(
-            18.,
-            y + 6.,
-            324.,
-            11.5,
-            DIM,
-            &format!(
-                "Send permanent copies (+ .elrc/.lrc lyrics) directly into {}'s Music folder.",
-                peer.name
-            ),
-            false,
-        );
-        y += 24.;
-
-        // Mode chips: Songs | Albums | Playlists
-        let cw = 104.;
+        // Clean borderless Walkman underline tabs: Songs | Albums | Playlists
+        let tab_w = 106.;
         for (mi, lbl) in ["Songs", "Albums", "Playlists"].into_iter().enumerate() {
-            let cx = 16. + mi as f32 * (cw + 8.);
+            let tx = 20. + mi as f32 * tab_w;
             let on = self.shell.connect_quick_share_mode == mi;
-            let mf = b.feel(Id::new(("conn-qs-mode", mi)), cx, y, cw, 28., GOLD);
-            b.fill(cx, y, cw, 28., 14., if on { GOLD } else { rgba(22) });
-            b.weight("SST Medium").text(
-                cx + cw * 0.5,
-                y + 14.,
-                11.6,
-                if on {
-                    Color32::from_rgb(20, 16, 10)
-                } else {
-                    mix(WHITE, GOLD, mf.glow * 0.7)
-                },
+            let mf = b.feel(Id::new(("conn-qs-mode", mi)), tx, y, tab_w, 30., GOLD);
+            b.weight("SST Medium").glow_text(
+                tx + tab_w * 0.5,
+                y + 15.,
+                12.8,
+                if on { GOLD } else { mix(DIM, GOLD, mf.glow * 0.8) },
+                GOLD,
+                mf.glow.max(if on { 0.3 } else { 0. }),
                 lbl,
             );
+            if on {
+                b.fill(tx + tab_w * 0.5 - 12., y + 28., 24., 1.8, 0.9, GOLD);
+            }
             if mf.clicked {
                 self.shell.connect_quick_share_mode = mi;
             }
         }
-        y += 36.;
+        b.hairline_h(22., y + 31., 316., 24);
+        y += 38.;
 
-        // Filter box
-        b.fill(14., y, 332., 32., 16., rgba(14));
-        b.p.rect_stroke(
-            b.rect(14., y, 332., 32.),
-            16. * b.s,
-            Stroke::new(0.8 * b.s, rgba(32)),
-            StrokeKind::Inside,
-        );
-        let fr = b.rect(28., y + 1., 304., 30.);
+        // Minimal borderless filter line
+        let fr = b.rect(22., y + 2., 316., 28.);
         let mut fui = Ui::new(
             b.p.ctx().clone(),
             Id::new("conn-qs-filter"),
@@ -1656,14 +1505,15 @@ impl App {
             fr,
             TextEdit::singleline(&mut self.shell.connect_quick_share_filter)
                 .id(Id::new("conn-qs-filter-input"))
-                .hint_text("Filter your library to send…")
-                .font(FontId::proportional(12.5 * b.s))
+                .hint_text("Search")
+                .font(FontId::proportional(13. * b.s))
                 .text_color(WHITE)
                 .frame(false)
                 .vertical_align(Align::Center)
                 .margin(0),
         );
-        y += 40.;
+        b.hairline_h(22., y + 31., 316., 28);
+        y += 38.;
 
         let q = self.shell.connect_quick_share_filter.trim().to_lowercase();
         let cache_dir = self.connect_cast_cache_dir();
@@ -1671,8 +1521,7 @@ impl App {
 
         match self.shell.connect_quick_share_mode {
             0 => {
-                // Songs (A-Z)
-                let mut rows: Vec<(usize, String, String, String)> = self
+                let mut rows: Vec<(usize, String, String)> = self
                     .lib
                     .songs
                     .iter()
@@ -1682,43 +1531,26 @@ impl App {
                         q.is_empty()
                             || s.text("title").to_lowercase().contains(&q)
                             || s.text("artist").to_lowercase().contains(&q)
-                            || s.text("album").to_lowercase().contains(&q)
                     })
-                    .map(|(id, s)| {
-                        (
-                            id,
-                            s.text("title").to_owned(),
-                            s.text("artist").to_owned(),
-                            s.label().to_owned(),
-                        )
-                    })
+                    .map(|(id, s)| (id, s.text("title").to_owned(), s.text("artist").to_owned()))
                     .collect();
                 rows.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
-                for (i, (sid, title, artist, fmt)) in rows.into_iter().take(40).enumerate() {
-                    let sf = b.feel(Id::new(("conn-qs-song", i)), 14., y, 332., 48., GOLD);
-                    b.surface_glow(14., y + 24., 332., 46., sf, false, GOLD);
+                for (i, (sid, title, artist)) in rows.into_iter().take(50).enumerate() {
+                    let sf = b.feel(Id::new(("conn-qs-song", i)), 12., y, 336., 48., GOLD);
+                    b.surface_glow(12., y + 24., 336., 46., sf, false, GOLD);
                     b.weight("SST Medium").glow_label(
-                        24.,
+                        22.,
                         y + 16.,
-                        242.,
-                        13.5,
+                        260.,
+                        13.6,
                         mix(WHITE, GOLD, sf.glow * 0.8),
                         GOLD,
                         sf.glow,
                         &title,
                         false,
                     );
-                    b.label(
-                        24.,
-                        y + 34.,
-                        242.,
-                        11.0,
-                        DIM,
-                        &format!("{artist}  ·  {fmt}"),
-                        false,
-                    );
-                    b.weight("SST Bold")
-                        .text(308., y + 24., 11.5, GOLD, "Send ›");
+                    b.label(22., y + 34., 260., 11.4, DIM, &artist, false);
+                    b.glow_text(326., y + 24., 16., mix(DIM, GOLD, sf.glow), GOLD, sf.glow, "›");
                     if sf.clicked {
                         send_batch = Some(vec![sid]);
                     }
@@ -1727,7 +1559,6 @@ impl App {
                 }
             }
             1 => {
-                // Albums (A-Z)
                 let mut albums: std::collections::BTreeMap<String, Vec<usize>> =
                     std::collections::BTreeMap::new();
                 for (id, s) in self.lib.songs.iter().enumerate() {
@@ -1739,14 +1570,14 @@ impl App {
                         albums.entry(alb).or_default().push(id);
                     }
                 }
-                for (i, (alb, ids)) in albums.into_iter().take(40).enumerate() {
-                    let af = b.feel(Id::new(("conn-qs-alb", i)), 14., y, 332., 48., GOLD);
-                    b.surface_glow(14., y + 24., 332., 46., af, false, GOLD);
+                for (i, (alb, ids)) in albums.into_iter().take(50).enumerate() {
+                    let af = b.feel(Id::new(("conn-qs-alb", i)), 12., y, 336., 48., GOLD);
+                    b.surface_glow(12., y + 24., 336., 46., af, false, GOLD);
                     b.weight("SST Medium").glow_label(
-                        24.,
+                        22.,
                         y + 16.,
-                        242.,
-                        13.5,
+                        260.,
+                        13.6,
                         mix(WHITE, GOLD, af.glow * 0.8),
                         GOLD,
                         af.glow,
@@ -1754,16 +1585,15 @@ impl App {
                         false,
                     );
                     b.label(
-                        24.,
+                        22.,
                         y + 34.,
-                        242.,
-                        11.2,
+                        260.,
+                        11.4,
                         DIM,
                         &format!("{} track{}", ids.len(), if ids.len() == 1 { "" } else { "s" }),
                         false,
                     );
-                    b.weight("SST Bold")
-                        .text(308., y + 24., 11.5, GOLD, "Send ›");
+                    b.glow_text(326., y + 24., 16., mix(DIM, GOLD, af.glow), GOLD, af.glow, "›");
                     if af.clicked {
                         send_batch = Some(ids);
                     }
@@ -1772,10 +1602,9 @@ impl App {
                 }
             }
             _ => {
-                // Playlists
                 let lists = self.shell.lists.clone();
                 if lists.is_empty() {
-                    b.label(20., y + 18., 320., 12.5, DIM, "No custom playlists yet.", true);
+                    b.label(22., y + 18., 316., 12.5, DIM, "No playlists yet.", false);
                     y += 44.;
                 }
                 for (i, (name, _)) in lists.iter().enumerate() {
@@ -1783,13 +1612,13 @@ impl App {
                         continue;
                     }
                     let ids = self.resolve_playlist_ids(i);
-                    let pf = b.feel(Id::new(("conn-qs-pl", i)), 14., y, 332., 48., GOLD);
-                    b.surface_glow(14., y + 24., 332., 46., pf, false, GOLD);
+                    let pf = b.feel(Id::new(("conn-qs-pl", i)), 12., y, 336., 48., GOLD);
+                    b.surface_glow(12., y + 24., 336., 46., pf, false, GOLD);
                     b.weight("SST Medium").glow_label(
-                        24.,
+                        22.,
                         y + 16.,
-                        242.,
-                        13.5,
+                        260.,
+                        13.6,
                         mix(WHITE, GOLD, pf.glow * 0.8),
                         GOLD,
                         pf.glow,
@@ -1797,16 +1626,15 @@ impl App {
                         false,
                     );
                     b.label(
-                        24.,
+                        22.,
                         y + 34.,
-                        242.,
-                        11.2,
+                        260.,
+                        11.4,
                         DIM,
                         &format!("{} track{}", ids.len(), if ids.len() == 1 { "" } else { "s" }),
                         false,
                     );
-                    b.weight("SST Bold")
-                        .text(308., y + 24., 11.5, GOLD, "Send ›");
+                    b.glow_text(326., y + 24., 16., mix(DIM, GOLD, pf.glow), GOLD, pf.glow, "›");
                     if pf.clicked && !ids.is_empty() {
                         send_batch = Some(ids);
                     }
@@ -1822,85 +1650,53 @@ impl App {
         y
     }
 
-    /// Single unified 4-digit PIN pairing & consent modal for Walkman Connect.
+    /// Ultra-simple, zero-subtext connection confirmation modal (matches Quit Walkman? elegance).
     fn render_connect_consent_modal(&mut self, c: &Canvas) {
         let Some(req) = self.shell.connect_consent_queue.front().cloned() else {
             return;
         };
-        let cw = 322.;
-        let ch = 266.;
+        let cw = 296.;
+        let ch = 126.;
         let cx = (360. - cw) * 0.5;
-        let cy = ((c.h - ch) * 0.5).max(18.);
+        let cy = ((c.h - ch) * 0.5).max(20.);
         let _card = Self::draw_modal_card(c, cx, cy, cw, ch);
 
-        self.draw_connect_icon(c, cx + cw * 0.5, cy + 32., GOLD, 0.5, true);
-        c.weight("SST Bold")
-            .text(cx + cw * 0.5, cy + 62., 16.5, WHITE, "Walkman Connect");
-        c.weight("SST Medium").label(
+        c.weight("SST Bold").label(
             cx + 18.,
-            cy + 85.,
+            cy + 36.,
             cw - 36.,
-            13.,
-            GOLD,
-            &format!("{} ({}) · {}", req.peer_name, req.peer_os, req.peer_ip),
-            true,
-        );
-        c.label(
-            cx + 18.,
-            cy + 106.,
-            cw - 36.,
-            12.,
-            rgba(204),
-            &req.action_summary,
+            16.,
+            WHITE,
+            &format!("Connect {}?", req.peer_name),
             true,
         );
 
-        // Luminous Gold 4-Digit Verification PIN Box
-        c.fill(cx + 84., cy + 124., cw - 168., 44., 12., Color32::from_rgb(13, 14, 18));
-        c.p.rect_stroke(
-            c.rect(cx + 84., cy + 124., cw - 168., 44.),
-            12. * c.s,
-            Stroke::new(1.0 * c.s, GOLD.gamma_multiply(0.6)),
-            StrokeKind::Inside,
-        );
-        c.weight("SST Bold")
-            .text(cx + cw * 0.5, cy + 146., 22., GOLD, &req.pin);
+        let btn_y = cy + 68.;
+        let half = (cw - 48.) * 0.5;
+        let decline = self.pill(c, cx + 18., btn_y, half, 40., "Decline");
 
-        // Primary CTA: Allow & Trust
-        let trust_f = c.feel(
-            Id::new("conn-consent-trust"),
-            cx + 18.,
-            cy + 180.,
-            cw - 36.,
-            36.,
-            GOLD,
-        );
+        let ax = cx + 30. + half;
+        let allow_f = c.feel(Id::new("conn-consent-allow"), ax, btn_y, half, 40., GOLD);
         c.fill(
-            cx + 18.,
-            cy + 180.,
-            cw - 36.,
-            36.,
-            18.,
-            mix(GOLD, WHITE, trust_f.hover * 0.16),
+            ax,
+            btn_y,
+            half,
+            40.,
+            20.,
+            mix(GOLD, WHITE, 0.16 * allow_f.hover + 0.14 * allow_f.impact),
         );
         c.weight("SST Bold").text(
-            cx + cw * 0.5,
-            cy + 198.,
-            13.4,
-            Color32::from_rgb(20, 16, 10),
-            "Allow & Trust Device",
+            ax + half * 0.5,
+            btn_y + 20.,
+            13.8,
+            Color32::from_rgb(24, 19, 10),
+            "Allow",
         );
 
-        // Secondary row: Allow Once | Decline
-        let bw = (cw - 48.) * 0.5;
-        let once = self.pill(c, cx + 18., cy + 224., bw, 32., "Allow Once");
-        let deny = self.pill(c, cx + 30. + bw, cy + 224., bw, 32., "Decline");
-
-        let decision = if trust_f.clicked {
+        let enter_ok = !self.shell.modal_closing && c.p.ctx().input(|i| i.key_pressed(Key::Enter));
+        let decision = if allow_f.clicked || enter_ok {
             Some(crate::connect::ConsentDecision::AllowAndTrust)
-        } else if once {
-            Some(crate::connect::ConsentDecision::AllowOnce)
-        } else if deny {
+        } else if decline {
             Some(crate::connect::ConsentDecision::Decline)
         } else {
             None
@@ -1909,8 +1705,8 @@ impl App {
             self.shell.connect_consent_queue.pop_front();
             self.shell.connect.respond_consent(req.request_id, d);
             if self.shell.connect_consent_queue.is_empty() {
-                self.shell.modal_t = 0.0;
                 self.shell.modal_closing = false;
+                self.shell.modal_t = 0.0;
             }
         }
     }

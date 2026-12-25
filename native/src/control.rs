@@ -1268,7 +1268,7 @@ impl App {
             y += 52.;
         }
 
-        // Section 3b: Walkman Connect (Offline Audio Handoff, Remote & Quick Share)
+        // Section 3b: Walkman Connect (containerless Walkman style)
         {
             y += 8.;
             b.hairline_h(20., y, 320., 26);
@@ -1276,9 +1276,12 @@ impl App {
             b.weight("SST Bold")
                 .label(22., y, 316., 11.5, GOLD, "WALKMAN CONNECT", false);
             y += 18.;
-            if self.choice(b, y + 18., "Offline Walkman Connect", self.shell.connect_enabled) {
+            if self.choice(b, y + 18., "Walkman Connect", self.shell.connect_enabled) {
                 self.shell.connect_enabled = !self.shell.connect_enabled;
                 self.shell.connect.set_enabled(self.shell.connect_enabled);
+                if !self.shell.connect_enabled {
+                    self.shell.connect_active_output = None;
+                }
                 self.save();
             }
             y += 42.;
@@ -1286,11 +1289,11 @@ impl App {
             let conn_hint = if !self.shell.connect_enabled {
                 "Off".to_owned()
             } else if let Some((_, ref name, _, _)) = self.shell.connect_active_output {
-                format!("On {name}")
+                name.clone()
             } else if peer_n > 0 {
                 format!("{peer_n} nearby")
             } else {
-                crate::connect::local_ipv4()
+                String::new()
             };
             let cf = b.feel(Id::new("set-open-connect"), 16., y, 328., 46., GOLD);
             b.surface_glow(16., y + 23., 328., 44., cf, false, GOLD);
@@ -1310,18 +1313,20 @@ impl App {
                 mix(WHITE, GOLD, cf.glow * 0.82),
                 GOLD,
                 cf.glow,
-                "Open Walkman Connect",
+                "Connect",
                 false,
             );
-            b.label(
-                212.,
-                y + 23.,
-                102.,
-                11.8,
-                mix(DIM, GOLD, cf.glow * 0.7),
-                &conn_hint,
-                false,
-            );
+            if !conn_hint.is_empty() {
+                b.label(
+                    212.,
+                    y + 23.,
+                    102.,
+                    11.8,
+                    mix(DIM, GOLD, cf.glow * 0.7),
+                    &conn_hint,
+                    false,
+                );
+            }
             b.glow_text(
                 326. + cf.hover * 1.5,
                 y + 23.,
@@ -1334,39 +1339,37 @@ impl App {
             if cf.clicked {
                 self.goto(Connect);
             }
-            y += 48.;
+            y += 46.;
 
             let trusted_list = self.shell.connect_trusted.clone();
             if !trusted_list.is_empty() {
-                b.label(22., y + 8., 316., 11., DIM, "Trusted devices", false);
-                y += 20.;
                 let mut remove_id: Option<String> = None;
                 for (ti, tp) in trusted_list.iter().enumerate() {
-                    b.fill(16., y, 328., 40., 12., rgba(12));
+                    b.hairline_h(22., y, 316., 18);
                     b.weight("SST Medium")
-                        .label(28., y + 14., 210., 13., WHITE, &tp.name, false);
-                    b.label(
-                        28.,
-                        y + 29.,
-                        210.,
-                        10.5,
-                        DIM,
-                        &format!("{} · {}", tp.os, tp.last_ip),
-                        false,
+                        .label(24., y + 20., 224., 13.5, rgba(218), &tp.name, false);
+                    let rf = b.feel(Id::new(("set-trust-rm", ti)), 260., y + 4., 76., 32., GOLD);
+                    b.weight("SST Medium").glow_label(
+                        260.,
+                        y + 20.,
+                        74.,
+                        12.,
+                        mix(DIM, GOLD, rf.glow),
+                        GOLD,
+                        rf.glow,
+                        "Remove",
+                        true,
                     );
-                    let rf = b.feel(Id::new(("set-trust-rm", ti)), 256., y + 7., 76., 26., GOLD);
-                    b.fill(256., y + 7., 76., 26., 13., mix(rgba(26), rgba(44), rf.hover));
-                    b.weight("SST Medium").text(294., y + 20., 11., rgba(235), "Remove");
                     if rf.clicked {
                         remove_id = Some(tp.device_id.clone());
                     }
-                    y += 44.;
+                    y += 40.;
                 }
                 if let Some(did) = remove_id {
                     self.shell.connect_trusted.retain(|p| p.device_id != did);
                     self.shell.connect.remove_trusted_peer(&did);
                     self.save();
-                    self.notice("Removed trusted device");
+                    self.notice("Removed device");
                 }
             }
         }

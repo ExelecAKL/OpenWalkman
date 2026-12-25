@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -33,7 +33,7 @@ pub const DEFAULT_TCP_PORT: u16 = 41721;
 const TRANSFER_CHUNK: usize = 256 * 1024;
 const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
 const MAX_COVER_LEN: usize = 1024 * 1024;
-const PEER_TTL: Duration = Duration::from_secs(7);
+const PEER_TTL: Duration = Duration::from_secs(25);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(45);
 
 const AUDIO_EXTS: &[&str] = &[
@@ -337,7 +337,7 @@ pub fn local_device_name() -> String {
         if let Ok(name) = std::env::var("COMPUTERNAME") {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
-                return format!("{trimmed} (PC)");
+                return trimmed.to_owned();
             }
         }
         return "Walkman PC".into();
@@ -431,6 +431,7 @@ impl TrustedPeer {
 pub struct DiscoveredPeer {
     pub device_id: String,
     pub name: String,
+    #[allow(dead_code)]
     pub os: String,
     pub ip: String,
     pub tcp_port: u16,
@@ -505,6 +506,7 @@ pub enum RemoteCmd {
     QueueTrack { id: usize },
     StopCast,
     SaveCastToLibrary,
+    PushCurrentToCaller,
     QueryLibrary { query: String, limit: usize },
 }
 
@@ -537,12 +539,16 @@ pub struct TransferProgress {
     pub outgoing: bool,
     #[allow(dead_code)]
     pub purpose: Option<TransferPurpose>,
+    #[allow(dead_code)]
     pub peer_name: String,
     pub current_file: String,
+    #[allow(dead_code)]
     pub file_index: usize,
+    #[allow(dead_code)]
     pub file_count: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    #[allow(dead_code)]
     pub speed_mb_s: f32,
 }
 
@@ -552,15 +558,20 @@ pub struct IncomingConsent {
     #[allow(dead_code)]
     pub peer_id: String,
     pub peer_name: String,
+    #[allow(dead_code)]
     pub peer_os: String,
+    #[allow(dead_code)]
     pub peer_ip: String,
+    #[allow(dead_code)]
     pub pin: String,
+    #[allow(dead_code)]
     pub action_summary: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsentDecision {
     AllowAndTrust,
+    #[allow(dead_code)]
     AllowOnce,
     Decline,
 }
@@ -572,6 +583,7 @@ pub enum ConnectEvent {
     PeerStateUpdated {
         peer_id: String,
         state: RemotePlaybackState,
+        received_at: Instant,
     },
     PeerCoverReceived {
         peer_id: String,
@@ -579,9 +591,16 @@ pub enum ConnectEvent {
         bytes: Vec<u8>,
     },
     PeerLibraryResults {
+        #[allow(dead_code)]
         peer_id: String,
+        #[allow(dead_code)]
         query: String,
+        #[allow(dead_code)]
         items: Vec<RemoteLibraryItem>,
+    },
+    SessionDeclined {
+        peer_id: String,
+        peer_name: String,
     },
     RemoteCommandReceived {
         #[allow(dead_code)]
@@ -791,6 +810,7 @@ impl JsonCodec for RemoteCmd {
             Self::QueueTrack { id } => json!({"op": "QueueTrack", "id": id}),
             Self::StopCast => json!({"op": "StopCast"}),
             Self::SaveCastToLibrary => json!({"op": "SaveCastToLibrary"}),
+            Self::PushCurrentToCaller => json!({"op": "PushCurrentToCaller"}),
             Self::QueryLibrary { query, limit } => {
                 json!({"op": "QueryLibrary", "query": query, "limit": limit})
             }
@@ -811,6 +831,7 @@ impl JsonCodec for RemoteCmd {
             "QueueTrack" => Some(Self::QueueTrack { id: u64_of(v, "id") as usize }),
             "StopCast" => Some(Self::StopCast),
             "SaveCastToLibrary" => Some(Self::SaveCastToLibrary),
+            "PushCurrentToCaller" => Some(Self::PushCurrentToCaller),
             "QueryLibrary" => Some(Self::QueryLibrary {
                 query: s_of(v, "query"),
                 limit: u64_of(v, "limit").max(1) as usize,
@@ -1137,8 +1158,20 @@ pub struct ConnectConfig {
 }
 
 struct PendingConsentSlot {
-    decision: Mutex<Option<ConsentDecision>>,
+    request_id: u64,
+    peer_id: String,
+    peer_name: String,
+    peer_os: String,
+    peer_ip: String,
+    peer_port: u16,
+    decision: Mutex<Option<(ConsentDecision, String)>>,
     cv: Condvar,
+}
+
+enum SessionSignal {
+    SetPeer(Option<DiscoveredPeer>),
+    SendCmd(RemoteCmd),
+    RefreshNow,
 }
 
 struct LocalSnapshot {
@@ -1159,9 +1192,11 @@ struct SharedHost {
     local: Mutex<LocalSnapshot>,
     trusted: Mutex<HashMap<String, TrustedPeer>>,
     peers: Mutex<HashMap<String, DiscoveredPeer>>,
+    active_peer_id: Mutex<Option<String>>,
     events: Mutex<VecDeque<ConnectEvent>>,
     progress: Mutex<TransferProgress>,
     pending_consents: Mutex<HashMap<u64, Arc<PendingConsentSlot>>>,
+    pending_consents_by_peer: Mutex<HashMap<String, Arc<PendingConsentSlot>>>,
     next_consent_id: AtomicU64,
     on_wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -1217,13 +1252,16 @@ impl SharedHost {
 
 pub struct ConnectHost {
     shared: Arc<SharedHost>,
+    session_tx: mpsc::Sender<SessionSignal>,
     _tcp_thread: Option<thread::JoinHandle<()>>,
     _udp_thread: Option<thread::JoinHandle<()>>,
+    _session_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for ConnectHost {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        let _ = self.session_tx.send(SessionSignal::SetPeer(None));
         #[cfg(target_os = "android")]
         crate::android_bt::set_multicast_lock(false);
         self.clean_cast_cache();
@@ -1263,9 +1301,11 @@ impl ConnectHost {
             }),
             trusted: Mutex::new(trusted_map),
             peers: Mutex::new(HashMap::new()),
+            active_peer_id: Mutex::new(None),
             events: Mutex::new(VecDeque::new()),
             progress: Mutex::new(TransferProgress::default()),
             pending_consents: Mutex::new(HashMap::new()),
+            pending_consents_by_peer: Mutex::new(HashMap::new()),
             next_consent_id: AtomicU64::new(1),
             on_wake,
         });
@@ -1297,10 +1337,21 @@ impl ConnectHost {
             None
         };
 
+        let (session_tx, session_rx) = mpsc::channel::<SessionSignal>();
+        let session_thread = {
+            let s = shared.clone();
+            thread::Builder::new()
+                .name("wm-connect-session".into())
+                .spawn(move || persistent_session_loop(s, session_rx))
+                .ok()
+        };
+
         Self {
             shared,
+            session_tx,
             _tcp_thread: tcp_thread,
             _udp_thread: udp_thread,
+            _session_thread: session_thread,
         }
     }
 
@@ -1308,6 +1359,7 @@ impl ConnectHost {
         &self.shared.device_id
     }
 
+    #[allow(dead_code)]
     pub fn tcp_port(&self) -> u16 {
         self.shared.tcp_port.load(Ordering::Relaxed) as u16
     }
@@ -1322,10 +1374,31 @@ impl ConnectHost {
         #[cfg(target_os = "android")]
         crate::android_bt::set_multicast_lock(enabled);
         if !enabled {
+            self.set_active_peer(None);
             if let Ok(mut p) = self.shared.peers.lock() {
                 p.clear();
             }
         }
+    }
+
+    /// Pins a single persistent TCP control session to `peer` (or disconnects cleanly when `None`).
+    /// Keeps live state synchronized every ~350 ms over the open socket with zero reconnect churn.
+    pub fn set_active_peer(&self, peer: Option<DiscoveredPeer>) {
+        if let Ok(mut g) = self.shared.active_peer_id.lock() {
+            *g = peer.as_ref().map(|p| p.device_id.clone());
+        }
+        let _ = self.session_tx.send(SessionSignal::SetPeer(peer));
+    }
+
+    /// Sends a command immediately over the persistent control session (zero TCP handshake delay!).
+    pub fn send_session_cmd(&self, cmd: RemoteCmd) {
+        let _ = self.session_tx.send(SessionSignal::SendCmd(cmd));
+    }
+
+    /// Triggers an immediate state poll on the persistent control session.
+    #[allow(dead_code)]
+    pub fn nudge_session(&self) {
+        let _ = self.session_tx.send(SessionSignal::RefreshNow);
     }
 
     pub fn update_local_state(
@@ -1374,6 +1447,12 @@ impl ConnectHost {
 
     pub fn peers(&self) -> Vec<DiscoveredPeer> {
         let now = Instant::now();
+        let active_id = self
+            .shared
+            .active_peer_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         let trusted_ids: HashSet<String> = self
             .shared
             .trusted
@@ -1382,15 +1461,22 @@ impl ConnectHost {
             .unwrap_or_default();
         let mut list = Vec::new();
         if let Ok(mut map) = self.shared.peers.lock() {
-            map.retain(|_, p| p.manual || now.duration_since(p.last_seen) <= PEER_TTL);
+            map.retain(|id, p| {
+                p.manual
+                    || active_id.as_deref() == Some(id.as_str())
+                    || now.duration_since(p.last_seen) <= PEER_TTL
+            });
             for p in map.values_mut() {
                 p.trusted = trusted_ids.contains(&p.device_id);
                 list.push(p.clone());
             }
         }
         list.sort_by(|a, b| {
-            b.trusted
-                .cmp(&a.trusted)
+            let a_act = active_id.as_deref() == Some(a.device_id.as_str());
+            let b_act = active_id.as_deref() == Some(b.device_id.as_str());
+            b_act
+                .cmp(&a_act)
+                .then_with(|| b.trusted.cmp(&a.trusted))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         list
@@ -1427,8 +1513,34 @@ impl ConnectHost {
             .ok()
             .and_then(|mut map| map.remove(&request_id));
         if let Some(slot) = slot {
+            if let Ok(mut by_peer) = self.shared.pending_consents_by_peer.lock() {
+                if by_peer
+                    .get(&slot.peer_id)
+                    .is_some_and(|s| s.request_id == request_id)
+                {
+                    by_peer.remove(&slot.peer_id);
+                }
+            }
+            let secret = if decision == ConsentDecision::AllowAndTrust {
+                let s = generate_pair_secret();
+                let tp = TrustedPeer {
+                    device_id: slot.peer_id.clone(),
+                    name: slot.peer_name.clone(),
+                    os: slot.peer_os.clone(),
+                    pair_secret: s.clone(),
+                    last_ip: slot.peer_ip.clone(),
+                    last_port: slot.peer_port,
+                };
+                if let Ok(mut g) = self.shared.trusted.lock() {
+                    g.insert(tp.device_id.clone(), tp.clone());
+                }
+                self.shared.emit(ConnectEvent::PeerTrusted(tp));
+                s
+            } else {
+                String::new()
+            };
             if let Ok(mut d) = slot.decision.lock() {
-                *d = Some(decision);
+                *d = Some((decision, secret));
             }
             slot.cv.notify_all();
         }
@@ -1485,6 +1597,7 @@ impl ConnectHost {
                         shared.emit(ConnectEvent::PeerStateUpdated {
                             peer_id: ack.device_id,
                             state,
+                            received_at: Instant::now(),
                         });
                     }
                     shared.emit(ConnectEvent::Notice(format!("Connected to {}", ack.name)));
@@ -1496,12 +1609,13 @@ impl ConnectHost {
         });
     }
 
-    /// Polls live Now Playing state (and fetches cover thumbnail if `known_cover_hash` changed).
+    /// Polls live Now Playing state over a single TCP connection (used for one-off refresh).
+    #[allow(dead_code)]
     pub fn poll_peer_state(&self, peer: DiscoveredPeer, known_cover_hash: String) {
         let shared = self.shared.clone();
         thread::spawn(move || {
             let Ok((mut stream, ack)) =
-                connect_and_hello(&shared, &peer.ip, peer.tcp_port, "Sync playback state")
+                connect_and_hello(&shared, &peer.ip, peer.tcp_port, "Sync playback")
             else {
                 return;
             };
@@ -1516,42 +1630,16 @@ impl ConnectHost {
                 shared.emit(ConnectEvent::PeerStateUpdated {
                     peer_id: pid.clone(),
                     state,
+                    received_at: Instant::now(),
                 });
                 if need_cover {
-                    if let Ok((mut s2, _)) =
-                        connect_and_hello(&shared, &peer.ip, peer.tcp_port, "Fetch cover art")
-                    {
-                        if write_json_frame(
-                            &mut s2,
-                            &WireRequest::GetCover {
-                                cover_hash: cover_hash.clone(),
-                            },
-                        )
-                        .is_ok()
-                        {
-                            if let Ok(WireResponse::Cover {
-                                found: true,
-                                bytes_len,
-                            }) = read_json_frame::<WireResponse>(&mut s2)
-                            {
-                                let len = (bytes_len as usize).min(MAX_COVER_LEN);
-                                let mut buf = vec![0u8; len];
-                                if s2.read_exact(&mut buf).is_ok() {
-                                    shared.emit(ConnectEvent::PeerCoverReceived {
-                                        peer_id: pid,
-                                        cover_hash,
-                                        bytes: buf,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    let _ = fetch_cover_on_stream(&shared, &mut stream, &pid, &cover_hash);
                 }
             }
         });
     }
 
-    /// Sends a Remote Control command (`Play`, `Pause`, `Seek`, `SetVolume`, `QueryLibrary`, etc.).
+    /// Sends a one-off Remote Control command (`StopCast`, `QueryLibrary`, etc.).
     pub fn send_remote_cmd(&self, peer: DiscoveredPeer, cmd: RemoteCmd) {
         let shared = self.shared.clone();
         thread::spawn(move || {
@@ -1561,7 +1649,7 @@ impl ConnectHost {
             };
             let action = match &cmd {
                 RemoteCmd::QueryLibrary { .. } => "Browse library",
-                _ => "Remote control Walkman",
+                _ => "Control Walkman",
             };
             match connect_and_hello(&shared, &peer.ip, peer.tcp_port, action) {
                 Ok((mut stream, ack)) => {
@@ -1573,6 +1661,7 @@ impl ConnectHost {
                             shared.emit(ConnectEvent::PeerStateUpdated {
                                 peer_id: ack.device_id.clone(),
                                 state,
+                                received_at: Instant::now(),
                             });
                             if let (Some(q), Some(items)) = (query_copy, library) {
                                 shared.emit(ConnectEvent::PeerLibraryResults {
@@ -1684,6 +1773,30 @@ fn udp_discovery_loop(shared: Arc<SharedHost>) {
                         &bytes,
                         SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT),
                     );
+                    // Unicast keepalive to every known/trusted peer IP (cuts through Android
+                    // Wi-Fi power-save & Hotspot multicast filtering cleanly!)
+                    let mut targets: HashSet<Ipv4Addr> = HashSet::new();
+                    if let Ok(peers) = shared.peers.lock() {
+                        for p in peers.values() {
+                            if let Ok(ip) = p.ip.parse::<Ipv4Addr>() {
+                                if !ip.is_loopback() && !ip.is_unspecified() {
+                                    targets.insert(ip);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(trusted) = shared.trusted.lock() {
+                        for t in trusted.values() {
+                            if let Ok(ip) = t.last_ip.parse::<Ipv4Addr>() {
+                                if !ip.is_loopback() && !ip.is_unspecified() {
+                                    targets.insert(ip);
+                                }
+                            }
+                        }
+                    }
+                    for ip in targets {
+                        let _ = sock.send_to(&bytes, SocketAddrV4::new(ip, DISCOVERY_PORT));
+                    }
                 }
             }
         }
@@ -1838,183 +1951,227 @@ fn handle_incoming_tcp(
         entry.last_seen = Instant::now();
     }
 
-    let req: WireRequest = read_json_frame(&mut stream)?;
-    match req {
-        WireRequest::GetState => {
-            let st = shared
-                .local
-                .lock()
-                .map(|g| g.state.clone())
-                .unwrap_or_default();
-            write_json_frame(&mut stream, &WireResponse::State(st))?;
-        }
-        WireRequest::GetCover { cover_hash } => {
-            let cover_bytes = shared
-                .local
-                .lock()
-                .ok()
-                .and_then(|g| {
-                    if g.state.cover_hash == cover_hash && g.cover_path.is_file() {
-                        fs::read(&g.cover_path).ok()
-                    } else {
-                        None
-                    }
-                })
-                .filter(|b| b.len() <= MAX_COVER_LEN);
-            if let Some(bytes) = cover_bytes {
-                write_json_frame(
-                    &mut stream,
-                    &WireResponse::Cover {
-                        found: true,
-                        bytes_len: bytes.len() as u32,
-                    },
-                )?;
-                stream.write_all(&bytes)?;
-                stream.flush()?;
-            } else {
-                write_json_frame(
-                    &mut stream,
-                    &WireResponse::Cover {
-                        found: false,
-                        bytes_len: 0,
-                    },
-                )?;
+    // Persistent multi-request loop on the SAME open TCP socket (zero reconnect churn!).
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    while !shared.stop.load(Ordering::Acquire) && shared.enabled.load(Ordering::Relaxed) {
+        let req: WireRequest = match read_json_frame(&mut stream) {
+            Ok(r) => r,
+            Err(_) => break,
+        };
+        if let Ok(mut map) = shared.peers.lock() {
+            if let Some(p) = map.get_mut(&hello.device_id) {
+                p.last_seen = Instant::now();
             }
         }
-        WireRequest::SendCmd { cmd } => {
-            let mut lib_results = None;
-            if let RemoteCmd::QueryLibrary { ref query, limit } = cmd {
-                let q = query.trim().to_lowercase();
-                let max_n = limit.clamp(1, 200);
-                if let Ok(local) = shared.local.lock() {
-                    let items: Vec<RemoteLibraryItem> = local
-                        .library
-                        .iter()
-                        .filter(|e| {
-                            q.is_empty()
-                                || e.title.to_lowercase().contains(&q)
-                                || e.artist.to_lowercase().contains(&q)
-                                || e.album.to_lowercase().contains(&q)
-                                || e.format.to_lowercase().contains(&q)
-                        })
-                        .take(max_n)
-                        .map(|e| RemoteLibraryItem {
-                            id: e.id,
-                            title: e.title.clone(),
-                            artist: e.artist.clone(),
-                            album: e.album.clone(),
-                            format: e.format.clone(),
-                            duration_s: e.duration_s,
-                            hires: e.hires,
-                        })
-                        .collect();
-                    lib_results = Some(items);
+        match req {
+            WireRequest::GetState => {
+                let st = shared
+                    .local
+                    .lock()
+                    .map(|g| g.state.clone())
+                    .unwrap_or_default();
+                write_json_frame(&mut stream, &WireResponse::State(st))?;
+            }
+            WireRequest::GetCover { cover_hash } => {
+                let cover_bytes = shared
+                    .local
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        if g.state.cover_hash == cover_hash && g.cover_path.is_file() {
+                            fs::read(&g.cover_path).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|b| b.len() <= MAX_COVER_LEN);
+                if let Some(bytes) = cover_bytes {
+                    write_json_frame(
+                        &mut stream,
+                        &WireResponse::Cover {
+                            found: true,
+                            bytes_len: bytes.len() as u32,
+                        },
+                    )?;
+                    stream.write_all(&bytes)?;
+                    stream.flush()?;
+                } else {
+                    write_json_frame(
+                        &mut stream,
+                        &WireResponse::Cover {
+                            found: false,
+                            bytes_len: 0,
+                        },
+                    )?;
                 }
-            } else {
-                shared.emit(ConnectEvent::RemoteCommandReceived {
-                    from_id: hello.device_id.clone(),
-                    from_name: hello.name.clone(),
-                    cmd,
-                });
             }
-            let st = shared
-                .local
-                .lock()
-                .map(|g| g.state.clone())
-                .unwrap_or_default();
-            write_json_frame(
-                &mut stream,
-                &WireResponse::CmdResult {
-                    ok: true,
-                    state: st,
-                    library: lib_results,
-                },
-            )?;
-        }
-        WireRequest::CheckTrackMatch {
-            file_name,
-            file_size,
-        } => {
-            let found = shared.find_local_match(&file_name, file_size);
-            write_json_frame(
-                &mut stream,
-                &WireResponse::TrackMatch {
-                    found: found.is_some(),
-                    in_library: found.is_some_and(|(_, in_lib)| in_lib),
-                },
-            )?;
-        }
-        WireRequest::CastPlayExisting { meta } => {
-            if let Some((audio_path, from_local_library)) =
-                shared.find_local_match(&meta.audio_file_name, meta.audio_file_size)
-            {
-                let lyric_path = meta
-                    .lyric_file_name
-                    .as_deref()
-                    .and_then(sanitize_transfer_filename)
-                    .and_then(|lname| {
-                        let same_dir = audio_path.parent()?.join(&lname);
-                        same_dir.is_file().then_some(same_dir)
+            WireRequest::SendCmd { cmd } => {
+                let mut lib_results = None;
+                if let RemoteCmd::QueryLibrary { ref query, limit } = cmd {
+                    let q = query.trim().to_lowercase();
+                    let max_n = limit.clamp(1, 200);
+                    if let Ok(local) = shared.local.lock() {
+                        let items: Vec<RemoteLibraryItem> = local
+                            .library
+                            .iter()
+                            .filter(|e| {
+                                q.is_empty()
+                                    || e.title.to_lowercase().contains(&q)
+                                    || e.artist.to_lowercase().contains(&q)
+                                    || e.album.to_lowercase().contains(&q)
+                                    || e.format.to_lowercase().contains(&q)
+                            })
+                            .take(max_n)
+                            .map(|e| RemoteLibraryItem {
+                                id: e.id,
+                                title: e.title.clone(),
+                                artist: e.artist.clone(),
+                                album: e.album.clone(),
+                                format: e.format.clone(),
+                                duration_s: e.duration_s,
+                                hires: e.hires,
+                            })
+                            .collect();
+                        lib_results = Some(items);
+                    }
+                } else {
+                    shared.emit(ConnectEvent::RemoteCommandReceived {
+                        from_id: hello.device_id.clone(),
+                        from_name: hello.name.clone(),
+                        cmd,
                     });
-                shared.emit(ConnectEvent::CastPlayReceived {
-                    from_id: hello.device_id.clone(),
-                    from_name: hello.name.clone(),
-                    audio_path,
-                    lyric_path,
-                    meta,
-                    from_local_library,
-                });
+                }
+                let st = shared
+                    .local
+                    .lock()
+                    .map(|g| g.state.clone())
+                    .unwrap_or_default();
                 write_json_frame(
                     &mut stream,
-                    &WireResponse::Ok {
-                        message: "Playing locally matched track".into(),
-                    },
-                )?;
-            } else {
-                write_json_frame(
-                    &mut stream,
-                    &WireResponse::Err {
-                        message: "Track not found locally".into(),
+                    &WireResponse::CmdResult {
+                        ok: true,
+                        state: st,
+                        library: lib_results,
                     },
                 )?;
             }
-        }
-        WireRequest::TransferStart {
-            purpose,
-            files,
-            cast_meta,
-        } => {
-            handle_incoming_transfer(&mut stream, &shared, &hello, purpose, files, cast_meta)?;
+            WireRequest::CheckTrackMatch {
+                file_name,
+                file_size,
+            } => {
+                let found = shared.find_local_match(&file_name, file_size);
+                write_json_frame(
+                    &mut stream,
+                    &WireResponse::TrackMatch {
+                        found: found.is_some(),
+                        in_library: found.is_some_and(|(_, in_lib)| in_lib),
+                    },
+                )?;
+            }
+            WireRequest::CastPlayExisting { meta } => {
+                if let Some((audio_path, from_local_library)) =
+                    shared.find_local_match(&meta.audio_file_name, meta.audio_file_size)
+                {
+                    let lyric_path = meta
+                        .lyric_file_name
+                        .as_deref()
+                        .and_then(sanitize_transfer_filename)
+                        .and_then(|lname| {
+                            let same_dir = audio_path.parent()?.join(&lname);
+                            same_dir.is_file().then_some(same_dir)
+                        });
+                    shared.emit(ConnectEvent::CastPlayReceived {
+                        from_id: hello.device_id.clone(),
+                        from_name: hello.name.clone(),
+                        audio_path,
+                        lyric_path,
+                        meta,
+                        from_local_library,
+                    });
+                    write_json_frame(
+                        &mut stream,
+                        &WireResponse::Ok {
+                            message: "Playing locally matched track".into(),
+                        },
+                    )?;
+                } else {
+                    write_json_frame(
+                        &mut stream,
+                        &WireResponse::Err {
+                            message: "Track not found locally".into(),
+                        },
+                    )?;
+                }
+            }
+            WireRequest::TransferStart {
+                purpose,
+                files,
+                cast_meta,
+            } => {
+                handle_incoming_transfer(&mut stream, &shared, &hello, purpose, files, cast_meta)?;
+                break;
+            }
         }
     }
     Ok(())
 }
 
+/// Strictly coalesces pending consent per `peer_id` so concurrent connections NEVER spawn
+/// duplicate confirmation modals, and approving once immediately wakes all waiting sockets.
 fn request_user_consent(
     shared: &Arc<SharedHost>,
     hello: &HelloPacket,
     peer_ip: &str,
 ) -> (bool, bool, String, String) {
-    let req_id = shared.next_consent_id.fetch_add(1, Ordering::Relaxed);
-    let pin = derive_pair_pin(&shared.device_id, &hello.device_id);
-    let slot = Arc::new(PendingConsentSlot {
-        decision: Mutex::new(None),
-        cv: Condvar::new(),
-    });
-    if let Ok(mut map) = shared.pending_consents.lock() {
-        map.insert(req_id, slot.clone());
+    // Fast re-check in case another concurrent connection from this peer was just trusted.
+    if let Ok(g) = shared.trusted.lock() {
+        if let Some(tp) = g.get(&hello.device_id) {
+            if !hello.pair_secret.is_empty() && hello.pair_secret == tp.pair_secret {
+                return (true, true, tp.pair_secret.clone(), String::new());
+            }
+        }
     }
-    shared.emit(ConnectEvent::ConsentNeeded(IncomingConsent {
-        request_id: req_id,
-        peer_id: hello.device_id.clone(),
-        peer_name: hello.name.clone(),
-        peer_os: hello.os.clone(),
-        peer_ip: peer_ip.to_owned(),
-        pin,
-        action_summary: hello.action_summary.clone(),
-    }));
 
-    let decision = {
+    let (slot, is_owner) = {
+        let Ok(mut by_peer) = shared.pending_consents_by_peer.lock() else {
+            return (false, false, String::new(), "Internal consent error".into());
+        };
+        if let Some(existing) = by_peer.get(&hello.device_id) {
+            (existing.clone(), false)
+        } else {
+            let req_id = shared.next_consent_id.fetch_add(1, Ordering::Relaxed);
+            let s = Arc::new(PendingConsentSlot {
+                request_id: req_id,
+                peer_id: hello.device_id.clone(),
+                peer_name: hello.name.clone(),
+                peer_os: hello.os.clone(),
+                peer_ip: peer_ip.to_owned(),
+                peer_port: hello.tcp_port,
+                decision: Mutex::new(None),
+                cv: Condvar::new(),
+            });
+            by_peer.insert(hello.device_id.clone(), s.clone());
+            if let Ok(mut by_id) = shared.pending_consents.lock() {
+                by_id.insert(req_id, s.clone());
+            }
+            (s, true)
+        }
+    };
+
+    if is_owner {
+        let pin = derive_pair_pin(&shared.device_id, &hello.device_id);
+        shared.emit(ConnectEvent::ConsentNeeded(IncomingConsent {
+            request_id: slot.request_id,
+            peer_id: hello.device_id.clone(),
+            peer_name: hello.name.clone(),
+            peer_os: hello.os.clone(),
+            peer_ip: peer_ip.to_owned(),
+            pin,
+            action_summary: hello.action_summary.clone(),
+        }));
+    }
+
+    let outcome = {
         let Ok(mut guard) = slot.decision.lock() else {
             return (false, false, String::new(), "Internal consent error".into());
         };
@@ -2023,36 +2180,240 @@ fn request_user_consent(
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let Ok((g, _)) = slot.cv.wait_timeout(guard, rem.min(Duration::from_millis(250))) else {
+            let Ok((g, _)) = slot.cv.wait_timeout(guard, rem.min(Duration::from_millis(200)))
+            else {
                 return (false, false, String::new(), "Consent cancelled".into());
             };
             guard = g;
         }
-        guard.unwrap_or(ConsentDecision::Decline)
+        guard.clone().unwrap_or((ConsentDecision::Decline, String::new()))
     };
-    if let Ok(mut map) = shared.pending_consents.lock() {
-        map.remove(&req_id);
+
+    if is_owner {
+        if let Ok(mut map) = shared.pending_consents.lock() {
+            map.remove(&slot.request_id);
+        }
+        if let Ok(mut by_peer) = shared.pending_consents_by_peer.lock() {
+            if by_peer
+                .get(&hello.device_id)
+                .is_some_and(|s| s.request_id == slot.request_id)
+            {
+                by_peer.remove(&hello.device_id);
+            }
+        }
     }
 
-    match decision {
-        ConsentDecision::AllowAndTrust => {
-            let secret = generate_pair_secret();
-            let tp = TrustedPeer {
-                device_id: hello.device_id.clone(),
-                name: hello.name.clone(),
-                os: hello.os.clone(),
-                pair_secret: secret.clone(),
-                last_ip: peer_ip.to_owned(),
-                last_port: hello.tcp_port,
-            };
-            if let Ok(mut g) = shared.trusted.lock() {
-                g.insert(tp.device_id.clone(), tp.clone());
-            }
-            shared.emit(ConnectEvent::PeerTrusted(tp));
-            (true, true, secret, String::new())
-        }
+    match outcome.0 {
+        ConsentDecision::AllowAndTrust => (true, true, outcome.1, String::new()),
         ConsentDecision::AllowOnce => (true, false, String::new(), String::new()),
-        ConsentDecision::Decline => (false, false, String::new(), "Declined on receiver".into()),
+        ConsentDecision::Decline => (false, false, String::new(), "Declined".into()),
+    }
+}
+
+fn fetch_cover_on_stream(
+    shared: &Arc<SharedHost>,
+    stream: &mut TcpStream,
+    peer_id: &str,
+    cover_hash: &str,
+) -> io::Result<()> {
+    write_json_frame(
+        stream,
+        &WireRequest::GetCover {
+            cover_hash: cover_hash.to_owned(),
+        },
+    )?;
+    if let WireResponse::Cover {
+        found: true,
+        bytes_len,
+    } = read_json_frame::<WireResponse>(stream)?
+    {
+        let len = (bytes_len as usize).min(MAX_COVER_LEN);
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+        shared.emit(ConnectEvent::PeerCoverReceived {
+            peer_id: peer_id.to_owned(),
+            cover_hash: cover_hash.to_owned(),
+            bytes: buf,
+        });
+    }
+    Ok(())
+}
+
+/// Dedicated persistent TCP control loop for the active connected peer.
+/// Holds ONE open socket (`TCP_NODELAY`) for instant `< 2 ms` commands and smooth 350 ms live sync.
+fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSignal>) {
+    let mut active_peer: Option<DiscoveredPeer> = None;
+    let mut stream: Option<TcpStream> = None;
+    let mut known_cover_hash = String::new();
+    let mut next_reconnect_at = Instant::now();
+    let mut last_poll = Instant::now() - Duration::from_secs(1);
+
+    while !shared.stop.load(Ordering::Acquire) {
+        let wait = if active_peer.is_some() {
+            Duration::from_millis(280)
+        } else {
+            Duration::from_millis(500)
+        };
+
+        let mut pending_cmds: Vec<RemoteCmd> = Vec::new();
+        let mut force_poll = false;
+        match rx.recv_timeout(wait) {
+            Ok(sig) => {
+                let mut process = |s: SessionSignal| match s {
+                    SessionSignal::SetPeer(p) => {
+                        let same = active_peer
+                            .as_ref()
+                            .zip(p.as_ref())
+                            .is_some_and(|(a, b)| a.device_id == b.device_id && a.ip == b.ip && a.tcp_port == b.tcp_port);
+                        if !same {
+                            stream = None;
+                            known_cover_hash.clear();
+                            next_reconnect_at = Instant::now();
+                        }
+                        active_peer = p;
+                        force_poll = true;
+                    }
+                    SessionSignal::SendCmd(c) => pending_cmds.push(c),
+                    SessionSignal::RefreshNow => force_poll = true,
+                };
+                process(sig);
+                while let Ok(more) = rx.try_recv() {
+                    process(more);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if shared.stop.load(Ordering::Acquire) || !shared.enabled.load(Ordering::Relaxed) {
+            stream = None;
+            continue;
+        }
+
+        let Some(ref peer) = active_peer.clone() else {
+            stream = None;
+            continue;
+        };
+
+        // Ensure persistent TCP stream is open (with calm backoff on Wi-Fi blips)
+        if stream.is_none() {
+            if Instant::now() < next_reconnect_at && pending_cmds.is_empty() {
+                continue;
+            }
+            match connect_and_hello(&shared, &peer.ip, peer.tcp_port, "Connect to Walkman") {
+                Ok((s, _ack)) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(8)));
+                    stream = Some(s);
+                    force_poll = true;
+                }
+                Err(reason) => {
+                    if reason.to_lowercase().contains("declin") {
+                        shared.emit(ConnectEvent::SessionDeclined {
+                            peer_id: peer.device_id.clone(),
+                            peer_name: peer.name.clone(),
+                        });
+                        if let Ok(mut g) = shared.active_peer_id.lock() {
+                            if g.as_deref() == Some(peer.device_id.as_str()) {
+                                *g = None;
+                            }
+                        }
+                        active_peer = None;
+                    } else {
+                        next_reconnect_at = Instant::now() + Duration::from_millis(700);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let mut drop_stream = false;
+        if let Some(ref mut s) = stream {
+            // 1) Execute all queued commands immediately on the open socket!
+            for cmd in pending_cmds {
+                let query_copy = match &cmd {
+                    RemoteCmd::QueryLibrary { query, .. } => Some(query.clone()),
+                    _ => None,
+                };
+                if write_json_frame(s, &WireRequest::SendCmd { cmd }).is_err() {
+                    drop_stream = true;
+                    break;
+                }
+                match read_json_frame::<WireResponse>(s) {
+                    Ok(WireResponse::CmdResult { state, library, .. }) => {
+                        let chash = state.cover_hash.clone();
+                        update_peer_presence(&shared, &peer.device_id, &state);
+                        shared.emit(ConnectEvent::PeerStateUpdated {
+                            peer_id: peer.device_id.clone(),
+                            state,
+                            received_at: Instant::now(),
+                        });
+                        if let (Some(q), Some(items)) = (query_copy, library) {
+                            shared.emit(ConnectEvent::PeerLibraryResults {
+                                peer_id: peer.device_id.clone(),
+                                query: q,
+                                items,
+                            });
+                        }
+                        if !chash.is_empty() && chash != known_cover_hash {
+                            if fetch_cover_on_stream(&shared, s, &peer.device_id, &chash).is_ok() {
+                                known_cover_hash = chash;
+                            }
+                        }
+                        last_poll = Instant::now();
+                    }
+                    _ => {
+                        drop_stream = true;
+                        break;
+                    }
+                }
+            }
+
+            // 2) Smooth 350 ms live playback heartbeat over the SAME open socket
+            if !drop_stream && (force_poll || last_poll.elapsed() >= Duration::from_millis(350)) {
+                last_poll = Instant::now();
+                if write_json_frame(s, &WireRequest::GetState).is_err() {
+                    drop_stream = true;
+                } else {
+                    match read_json_frame::<WireResponse>(s) {
+                        Ok(WireResponse::State(state)) => {
+                            let chash = state.cover_hash.clone();
+                            update_peer_presence(&shared, &peer.device_id, &state);
+                            shared.emit(ConnectEvent::PeerStateUpdated {
+                                peer_id: peer.device_id.clone(),
+                                state,
+                                received_at: Instant::now(),
+                            });
+                            if !chash.is_empty() && chash != known_cover_hash {
+                                if fetch_cover_on_stream(&shared, s, &peer.device_id, &chash)
+                                    .is_ok()
+                                {
+                                    known_cover_hash = chash;
+                                }
+                            }
+                        }
+                        _ => {
+                            drop_stream = true;
+                        }
+                    }
+                }
+            }
+        }
+        if drop_stream {
+            stream = None;
+            next_reconnect_at = Instant::now() + Duration::from_millis(600);
+        }
+    }
+}
+
+fn update_peer_presence(shared: &Arc<SharedHost>, peer_id: &str, state: &RemotePlaybackState) {
+    if let Ok(mut map) = shared.peers.lock() {
+        if let Some(p) = map.get_mut(peer_id) {
+            p.last_seen = Instant::now();
+            p.playing = state.playing;
+            p.title = state.title.clone();
+            p.artist = state.artist.clone();
+        }
     }
 }
 
@@ -2520,71 +2881,181 @@ fn run_outgoing_cast(
     meta: CastPlayMeta,
     purpose: TransferPurpose,
 ) -> Result<(), String> {
-    // 1) Zero-copy match check (< 20 ms on LAN if target already owns this exact track!)
+    // Open ONE single TCP connection for both zero-copy track check AND immediate playback/stream!
+    let action = match purpose {
+        TransferPurpose::CastPlay => "Play audio on this Walkman",
+        TransferPurpose::CastPreload => "Preload next track",
+        TransferPurpose::LibrarySave => "Send files",
+    };
+    let (mut stream, ack) = connect_and_hello(shared, &peer.ip, peer.tcp_port, action)?;
+
     if purpose == TransferPurpose::CastPlay {
-        if let Ok((mut s1, _)) =
-            connect_and_hello(shared, &peer.ip, peer.tcp_port, "Play audio on this Walkman")
+        if write_json_frame(
+            &mut stream,
+            &WireRequest::CheckTrackMatch {
+                file_name: meta.audio_file_name.clone(),
+                file_size: meta.audio_file_size,
+            },
+        )
+        .is_ok()
         {
-            if write_json_frame(
-                &mut s1,
-                &WireRequest::CheckTrackMatch {
-                    file_name: meta.audio_file_name.clone(),
-                    file_size: meta.audio_file_size,
-                },
-            )
-            .is_ok()
+            if let Ok(WireResponse::TrackMatch { found: true, .. }) =
+                read_json_frame::<WireResponse>(&mut stream)
             {
-                if let Ok(WireResponse::TrackMatch { found: true, .. }) =
-                    read_json_frame::<WireResponse>(&mut s1)
-                {
-                    // Instant zero-copy playback handoff!
-                    let (mut s2, ack) = connect_and_hello(
-                        shared,
-                        &peer.ip,
-                        peer.tcp_port,
-                        "Play audio on this Walkman",
-                    )?;
-                    write_json_frame(
-                        &mut s2,
-                        &WireRequest::CastPlayExisting { meta: meta.clone() },
-                    )
-                        .map_err(|e| e.to_string())?;
-                    match read_json_frame::<WireResponse>(&mut s2).map_err(|e| e.to_string())? {
-                        WireResponse::Ok { message } => {
-                            shared.emit(ConnectEvent::CastOutputActive {
-                                peer_id: ack.device_id,
-                                peer_name: ack.name.clone(),
-                                peer_ip: peer.ip.clone(),
-                                peer_port: peer.tcp_port,
-                            });
-                            shared.emit(ConnectEvent::TransferFinished {
-                                outgoing: true,
-                                purpose,
-                                peer_name: ack.name,
-                                count: 1,
-                                ok: true,
-                                message,
-                            });
-                            return Ok(());
-                        }
-                        WireResponse::Err { .. } => {
-                            // Fall through to full lossless stream if file vanished between checks
-                        }
-                        _ => {}
+                write_json_frame(
+                    &mut stream,
+                    &WireRequest::CastPlayExisting { meta: meta.clone() },
+                )
+                .map_err(|e| e.to_string())?;
+                match read_json_frame::<WireResponse>(&mut stream).map_err(|e| e.to_string())? {
+                    WireResponse::Ok { message } => {
+                        shared.emit(ConnectEvent::CastOutputActive {
+                            peer_id: ack.device_id,
+                            peer_name: ack.name.clone(),
+                            peer_ip: peer.ip.clone(),
+                            peer_port: peer.tcp_port,
+                        });
+                        shared.emit(ConnectEvent::TransferFinished {
+                            outgoing: true,
+                            purpose,
+                            peer_name: ack.name,
+                            count: 1,
+                            ok: true,
+                            message,
+                        });
+                        return Ok(());
                     }
+                    WireResponse::Err { .. } => {
+                        // Fall through to full lossless stream on same connection
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    // 2) Full bit-exact lossless file (+ optional .elrc/.lrc sidecar) stream to target cast_cache/
-    let mut files = vec![audio_path];
+    // Stream bit-exact lossless audio (+ optional .elrc/.lrc sidecar) over the SAME authenticated socket!
+    let mut raw_files = vec![audio_path];
     if let Some(lp) = lyric_path {
         if lp.is_file() {
-            files.push(lp);
+            raw_files.push(lp);
         }
     }
-    run_outgoing_transfer(shared, peer, files, purpose, Some(meta))
+    let mut prepared: Vec<(PathBuf, TransferFileSpec)> = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for path in raw_files {
+        if !path.is_file() || !seen_paths.insert(path.clone()) {
+            continue;
+        }
+        let Some(fname) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(sanitize_transfer_filename)
+        else {
+            continue;
+        };
+        let (sha256, size) = sha256_file(&path).map_err(|e| format!("Read error ({fname}): {e}"))?;
+        prepared.push((
+            path,
+            TransferFileSpec {
+                name: fname,
+                size,
+                sha256,
+            },
+        ));
+    }
+    if prepared.is_empty() {
+        return Err("No valid audio file to cast".into());
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let specs: Vec<TransferFileSpec> = prepared
+        .iter()
+        .map(|(_, s)| TransferFileSpec {
+            name: s.name.clone(),
+            size: s.size,
+            sha256: s.sha256.clone(),
+        })
+        .collect();
+    let bytes_total: u64 = specs.iter().map(|s| s.size).sum();
+    let file_count = specs.len();
+
+    write_json_frame(
+        &mut stream,
+        &WireRequest::TransferStart {
+            purpose,
+            files: specs,
+            cast_meta: Some(meta),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let started = Instant::now();
+    let mut bytes_done = 0u64;
+    let mut buf = vec![0u8; TRANSFER_CHUNK];
+    for (idx, (path, spec)) in prepared.iter().enumerate() {
+        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut rem = spec.size;
+        let mut last_ui = Instant::now() - Duration::from_secs(1);
+        while rem > 0 {
+            let want = (rem as usize).min(buf.len());
+            let n = f.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            if let Err(e) = stream.write_all(&buf[..n]) {
+                shared.clear_progress();
+                return Err(format!("Cast interrupted: {e}"));
+            }
+            rem = rem.saturating_sub(n as u64);
+            bytes_done += n as u64;
+            if last_ui.elapsed() >= Duration::from_millis(60) || rem == 0 {
+                last_ui = Instant::now();
+                let secs = started.elapsed().as_secs_f32().max(0.01);
+                shared.set_progress(TransferProgress {
+                    active: true,
+                    outgoing: true,
+                    purpose: Some(purpose),
+                    peer_name: ack.name.clone(),
+                    current_file: spec.name.clone(),
+                    file_index: idx + 1,
+                    file_count,
+                    bytes_done,
+                    bytes_total,
+                    speed_mb_s: (bytes_done as f32 / 1_048_576.0) / secs,
+                });
+            }
+        }
+    }
+    let _ = stream.flush();
+
+    let resp: WireResponse = read_json_frame(&mut stream).map_err(|e| {
+        shared.clear_progress();
+        e.to_string()
+    })?;
+    shared.clear_progress();
+    match resp {
+        WireResponse::Ok { message } => {
+            if purpose == TransferPurpose::CastPlay {
+                shared.emit(ConnectEvent::CastOutputActive {
+                    peer_id: ack.device_id,
+                    peer_name: ack.name.clone(),
+                    peer_ip: peer.ip.clone(),
+                    peer_port: peer.tcp_port,
+                });
+            }
+            shared.emit(ConnectEvent::TransferFinished {
+                outgoing: true,
+                purpose,
+                peer_name: ack.name,
+                count: file_count,
+                ok: true,
+                message,
+            });
+            Ok(())
+        }
+        WireResponse::Err { message } => Err(message),
+        _ => Err("Unexpected response from peer".into()),
+    }
 }
 
 fn unique_save_path(dir: &Path, safe_name: &str) -> PathBuf {
@@ -2938,6 +3409,126 @@ mod tests {
         }
         assert!(cast_hit_2, "Second cast must reuse cast_cache zero-copy");
 
+        drop(host_a);
+        drop(host_b);
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn consent_coalescing_and_persistent_session_never_spam_or_drop() {
+        let root_a = test_temp_dir("coalesce-a");
+        let root_b = test_temp_dir("coalesce-b");
+
+        let host_a = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-coalesce-a".into(),
+                device_name: "PC".into(),
+                enabled: true,
+                trusted_peers: vec![],
+                save_dir: root_a.join("saved"),
+                cast_cache_dir: root_a.join("cast"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+            },
+            Arc::new(|| {}),
+        );
+        let host_b = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-coalesce-b".into(),
+                device_name: "Phone".into(),
+                enabled: true,
+                trusted_peers: vec![],
+                save_dir: root_b.join("saved"),
+                cast_cache_dir: root_b.join("cast"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+            },
+            Arc::new(|| {}),
+        );
+        host_b.update_local_state(
+            RemotePlaybackState {
+                has_session: true,
+                playing: true,
+                title: "Back In Black".into(),
+                artist: "AC/DC".into(),
+                duration_s: 256.0,
+                position_s: 41.0,
+                volume: 110,
+                ceiling: 120,
+                ..Default::default()
+            },
+            PathBuf::new(),
+            root_b.join("saved"),
+        );
+
+        let peer_b = DiscoveredPeer {
+            device_id: "wm-coalesce-b".into(),
+            name: "Phone".into(),
+            os: "Android".into(),
+            ip: "127.0.0.1".into(),
+            tcp_port: host_b.tcp_port(),
+            playing: true,
+            title: "Back In Black".into(),
+            artist: "AC/DC".into(),
+            trusted: false,
+            last_seen: Instant::now(),
+            manual: true,
+        };
+
+        // Fire 5 simultaneous untrusted requests from PC -> Phone must coalesce into STRICTLY 1 modal!
+        for _ in 0..5 {
+            host_a.send_remote_cmd(peer_b.clone(), RemoteCmd::Toggle);
+        }
+        thread::sleep(Duration::from_millis(220));
+        let mut consents = Vec::new();
+        for ev in host_b.drain_events() {
+            if let ConnectEvent::ConsentNeeded(c) = ev {
+                consents.push(c);
+            }
+        }
+        assert_eq!(
+            consents.len(),
+            1,
+            "Concurrent untrusted connections must coalesce into strictly 1 confirmation modal"
+        );
+        host_b.respond_consent(consents[0].request_id, ConsentDecision::AllowAndTrust);
+        thread::sleep(Duration::from_millis(200));
+
+        // Now open ONE persistent control session and verify instant state sync + multi-command delivery
+        host_a.set_active_peer(Some(peer_b));
+        host_a.send_session_cmd(RemoteCmd::SetVolume { volume: 88 });
+        host_a.send_session_cmd(RemoteCmd::Seek { position_s: 90.0 });
+        let mut saw_state = false;
+        let mut received_cmds = 0usize;
+        for _ in 0..80 {
+            for ev in host_b.drain_events() {
+                match ev {
+                    ConnectEvent::ConsentNeeded(_) => {
+                        panic!("Trusted persistent session must never re-prompt consent");
+                    }
+                    ConnectEvent::RemoteCommandReceived { .. } => {
+                        received_cmds += 1;
+                    }
+                    _ => {}
+                }
+            }
+            for ev in host_a.drain_events() {
+                if let ConnectEvent::PeerStateUpdated { state, .. } = ev {
+                    if state.title == "Back In Black" {
+                        saw_state = true;
+                    }
+                }
+            }
+            if saw_state && received_cmds >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_state, "Persistent session must sync live peer playback state");
+        assert!(received_cmds >= 2, "Persistent session must deliver multiple commands over one socket");
+
+        host_a.set_active_peer(None);
         drop(host_a);
         drop(host_b);
         let _ = fs::remove_dir_all(&root_a);

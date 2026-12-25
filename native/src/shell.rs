@@ -877,12 +877,9 @@ struct Shell {
     connect_device_name: String,
     connect_trusted: Vec<crate::connect::TrustedPeer>,
     connect_selected_peer: Option<String>,
-    connect_sub_tab: usize,
-    connect_peer_states: HashMap<String, crate::connect::RemotePlaybackState>,
+    connect_send_target: Option<String>,
+    connect_peer_states: HashMap<String, (crate::connect::RemotePlaybackState, std::time::Instant)>,
     connect_peer_covers: HashMap<String, (String, TextureHandle)>,
-    connect_peer_lib: Vec<crate::connect::RemoteLibraryItem>,
-    connect_peer_lib_query: String,
-    connect_peer_lib_loaded_for: Option<(String, String)>,
     connect_manual_ip: String,
     connect_manual_open: bool,
     connect_consent_queue: std::collections::VecDeque<crate::connect::IncomingConsent>,
@@ -891,7 +888,6 @@ struct Shell {
     connect_send_picker: Option<(Vec<usize>, String)>,
     connect_quick_share_filter: String,
     connect_quick_share_mode: usize,
-    connect_last_poll: f64,
     connect_last_state_push: f64,
     connect_last_lib_rev: u64,
     connect_precast_sent: Option<(usize, usize)>,
@@ -1323,12 +1319,9 @@ impl Shell {
             connect_device_name,
             connect_trusted,
             connect_selected_peer: None,
-            connect_sub_tab: 0,
+            connect_send_target: None,
             connect_peer_states: HashMap::new(),
             connect_peer_covers: HashMap::new(),
-            connect_peer_lib: Vec::new(),
-            connect_peer_lib_query: String::new(),
-            connect_peer_lib_loaded_for: None,
             connect_manual_ip: String::new(),
             connect_manual_open: false,
             connect_consent_queue: Default::default(),
@@ -1337,7 +1330,6 @@ impl Shell {
             connect_send_picker: None,
             connect_quick_share_filter: String::new(),
             connect_quick_share_mode: 0,
-            connect_last_poll: -10.0,
             connect_last_state_push: -10.0,
             connect_last_lib_rev: 0,
             connect_precast_sent: None,
@@ -1349,7 +1341,7 @@ impl App {
     fn volume(&self) -> u8 {
         self.opts.volume.as_ref().unwrap().load(Ordering::Relaxed)
     }
-    fn set_volume(&mut self, n: u8) {
+    fn set_volume_local(&mut self, n: u8) {
         if self.opts.exclusive {
             self.notice("Use the amplifier volume in exclusive mode");
             return;
@@ -1359,6 +1351,17 @@ impl App {
             .as_ref()
             .unwrap()
             .store(n.min(self.shell.ceiling), Ordering::Relaxed);
+    }
+    fn set_volume(&mut self, n: u8) {
+        if self.shell.connect_active_output.is_some() {
+            let clamped = n.min(120);
+            self.optimistic_remote_update(|s| s.volume = clamped);
+            self.shell
+                .connect
+                .send_session_cmd(crate::connect::RemoteCmd::SetVolume { volume: clamped });
+            return;
+        }
+        self.set_volume_local(n);
     }
     fn can_exclusive(&self) -> bool {
         self.volume() == 120
@@ -2387,6 +2390,11 @@ impl App {
     }
     fn clear_all_modals(&mut self) {
         self.reset_modal_flags();
+        while let Some(req) = self.shell.connect_consent_queue.pop_front() {
+            self.shell
+                .connect
+                .respond_consent(req.request_id, crate::connect::ConsentDecision::Decline);
+        }
         self.shell.scroll_dev.reset();
         self.shell.modal_closing = false;
         self.shell.modal_t = 0.0;
@@ -2890,12 +2898,23 @@ impl App {
             }
         }
         if player {
-            let idle = self.idle_session();
-            let hr = !idle && self.song().info["hires"] == true;
+            let remote = self.active_remote_state();
+            let idle = remote.is_none() && self.idle_session();
+            let hr = if let Some((_, _, ref rst, _)) = remote {
+                rst.format.contains("24 bit") || rst.format.contains("DSD") || rst.format.contains("96") || rst.format.contains("192")
+            } else {
+                !idle && self.song().info["hires"] == true
+            };
             let w = if hr { 142. } else { 171. };
             let info_feel = c.feel(Id::new(("head-info", c.start.x as i32)), 52., 10., 167., 39., GOLD);
             let label_col = mix(rgba(229), GOLD, info_feel.glow * 0.65);
-            let spec_label = if idle {
+            let spec_label = if let Some((_, ref pname, ref rst, _)) = remote {
+                if rst.format.is_empty() {
+                    pname.clone()
+                } else {
+                    rst.format.clone()
+                }
+            } else if idle {
                 "Walkman  ·  Ready".to_owned()
             } else {
                 self.song().label().to_owned()
@@ -2911,7 +2930,12 @@ impl App {
                 &spec_label,
                 false,
             );
-            if !idle && self.song().bits() == 1 {
+            let is_dsd = if let Some((_, _, ref rst, _)) = remote {
+                rst.format.starts_with("DSD")
+            } else {
+                !idle && self.song().bits() == 1
+            };
+            if is_dsd {
                 self.glow_icon(
                     c,
                     "ic_se_setting_dsd_remastering",
@@ -2936,7 +2960,7 @@ impl App {
                     info_feel.glow,
                 )
             }
-            if !idle && info_feel.clicked {
+            if !idle && remote.is_none() && info_feel.clicked {
                 self.goto(Info)
             }
             let lyr_feel = c.glass(243., 29., 17., false);
@@ -2969,9 +2993,10 @@ impl App {
             if lyr_feel.clicked || c.hit(224., 8., 39., 42.) {
                 self.toggle_lyrics()
             }
+            let disp_vol = self.effective_volume();
             let vol_feel = c.glass(286., 29., 17., false);
-            self.ticks(c, 286., 29., 15., 24, self.volume() as f32 / 120.);
-            let number = self.volume().to_string();
+            self.ticks(c, 286., 29., 15., 24, disp_vol as f32 / 120.);
+            let number = disp_vol.to_string();
             c.weight("SST Bold").glow_text(
                 286.,
                 29.,
@@ -2979,7 +3004,7 @@ impl App {
                 mix(WHITE, GOLD, vol_feel.glow * 0.72),
                 GOLD,
                 vol_feel.glow,
-                if self.opts.exclusive { "EX" } else { &number },
+                if remote.is_none() && self.opts.exclusive { "EX" } else { &number },
             );
             if vol_feel.clicked || c.hit(265., 7., 42., 44.) {
                 self.goto(Volume)
@@ -2995,7 +3020,7 @@ impl App {
                 Headphones | Effects | Sound => "Sound",
                 Info => "Song information",
                 Output => "Choose output",
-                Connect => "Walkman Connect",
+                Connect => "Connect",
                 Menu => {
                     if self.shell.menu == Lyrics {
                         "Lyrics options"
@@ -3183,27 +3208,41 @@ impl App {
                 self.shell.gamepad.trigger_haptic_tick(34);
             }
             if (pressed & btn::L3) != 0 && !self.lib.songs.is_empty() {
-                self.q = self.queue.update(&json!({"op": "shuffle"}));
-                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
-                self.sync_bg_deck();
-                self.sync_os_media(true);
-                self.notice(if self.q["shuffled"] == true {
-                    "Shuffle: On"
+                if self.shell.connect_active_output.is_some() {
+                    self.optimistic_remote_update(|s| s.shuffled = !s.shuffled);
+                    self.shell
+                        .connect
+                        .send_session_cmd(crate::connect::RemoteCmd::ToggleShuffle);
                 } else {
-                    "Shuffle: Off"
-                });
+                    self.q = self.queue.update(&json!({"op": "shuffle"}));
+                    self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                    self.sync_bg_deck();
+                    self.sync_os_media(true);
+                    self.notice(if self.q["shuffled"] == true {
+                        "Shuffle: On"
+                    } else {
+                        "Shuffle: Off"
+                    });
+                }
                 self.shell.gamepad.trigger_haptic_tick(34);
             }
             if (pressed & btn::R3) != 0 && !self.lib.songs.is_empty() {
-                self.q = self.queue.update(&json!({"op": "repeat"}));
-                self.sync_bg_deck();
-                self.sync_os_media(true);
-                let mode = match self.q["repeat"].as_u64().unwrap_or(0) {
-                    1 => "Repeat: All",
-                    2 => "Repeat: One",
-                    _ => "Repeat: Off",
-                };
-                self.notice(mode);
+                if self.shell.connect_active_output.is_some() {
+                    self.optimistic_remote_update(|s| s.repeat = (s.repeat + 1) % 3);
+                    self.shell
+                        .connect
+                        .send_session_cmd(crate::connect::RemoteCmd::CycleRepeat);
+                } else {
+                    self.q = self.queue.update(&json!({"op": "repeat"}));
+                    self.sync_bg_deck();
+                    self.sync_os_media(true);
+                    let mode = match self.q["repeat"].as_u64().unwrap_or(0) {
+                        1 => "Repeat: All",
+                        2 => "Repeat: One",
+                        _ => "Repeat: Off",
+                    };
+                    self.notice(mode);
+                }
                 self.shell.gamepad.trigger_haptic_tick(34);
             }
 
@@ -3214,9 +3253,14 @@ impl App {
                 let steps = self.shell.gamepad_vol_accum.trunc() as i32;
                 if steps != 0 {
                     self.shell.gamepad_vol_accum -= steps as f32;
-                    let cur = self.volume() as i32;
-                    let next = (cur + steps).clamp(0, self.shell.ceiling as i32) as u8;
-                    if next != self.volume() {
+                    let cur = self.effective_volume() as i32;
+                    let cap = if self.shell.connect_active_output.is_some() {
+                        120
+                    } else {
+                        self.shell.ceiling as i32
+                    };
+                    let next = (cur + steps).clamp(0, cap) as u8;
+                    if next != self.effective_volume() {
                         self.set_volume(next);
                     }
                 }

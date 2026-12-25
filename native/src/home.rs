@@ -186,7 +186,8 @@ impl App {
                     0.16 * vol_feel.glow,
                 );
             }
-            self.ticks(top_c, w - 71., 29., 16., 24, self.volume() as f32 / 120.);
+            let hvol = self.effective_volume();
+            self.ticks(top_c, w - 71., 29., 16., 24, hvol as f32 / 120.);
             top_c.weight("SST Bold").glow_text(
                 w - 71.,
                 29.,
@@ -194,7 +195,7 @@ impl App {
                 mix(WHITE, GOLD, vol_feel.glow * 0.72),
                 GOLD,
                 vol_feel.glow,
-                &self.volume().to_string(),
+                &hvol.to_string(),
             );
             if vol_feel.clicked {
                 self.goto(Volume)

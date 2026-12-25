@@ -1551,6 +1551,17 @@ impl App {
         self.sync_os_media(true);
     }
     fn toggle(&mut self) {
+        if self.shell.connect_active_output.is_some() {
+            self.pulse = self.time;
+            self.optimistic_remote_update(|s| s.playing = !s.playing);
+            self.shell
+                .connect
+                .send_session_cmd(crate::connect::RemoteCmd::Toggle);
+            return;
+        }
+        self.toggle_local();
+    }
+    fn toggle_local(&mut self) {
         self.shell.tail = None;
         self.pulse = self.time;
         if self.lib.songs.is_empty() {
@@ -1595,6 +1606,19 @@ impl App {
         }
     }
     fn jump(&mut self, seconds: f64) {
+        if let Some((_, _, rst, _)) = self.active_remote_state() {
+            let clamped = seconds.clamp(0.0, rst.duration_s.max(0.0));
+            self.optimistic_remote_update(|s| s.position_s = clamped);
+            self.shell
+                .connect
+                .send_session_cmd(crate::connect::RemoteCmd::Seek {
+                    position_s: clamped,
+                });
+            return;
+        }
+        self.jump_local(seconds);
+    }
+    fn jump_local(&mut self, seconds: f64) {
         if self.lib.songs.is_empty() {
             return;
         }
@@ -1641,12 +1665,92 @@ impl App {
         }
     }
     fn step(&mut self, op: &str) {
+        if let Some((peer_id, peer_name, ip, port)) = self.shell.connect_active_output.clone() {
+            let casting_ours = self
+                .shell
+                .connect_peer_states
+                .get(&peer_id)
+                .is_some_and(|(st, _)| {
+                    st.cast_from_device_id.as_deref() == Some(self.shell.connect.device_id())
+                });
+            if casting_ours && !self.lib.songs.is_empty() {
+                let cur_pos = self
+                    .active_remote_state()
+                    .map(|(_, _, _, p)| p)
+                    .unwrap_or(0.0);
+                self.command(json!({"op": op, "seconds": cur_pos}), false);
+                let target_id = self.id;
+                let peer = self
+                    .shell
+                    .connect
+                    .peers()
+                    .into_iter()
+                    .find(|p| p.device_id == peer_id)
+                    .unwrap_or_else(|| crate::connect::DiscoveredPeer {
+                        device_id: peer_id,
+                        name: peer_name,
+                        os: String::new(),
+                        ip,
+                        tcp_port: port,
+                        playing: true,
+                        title: String::new(),
+                        artist: String::new(),
+                        trusted: true,
+                        last_seen: std::time::Instant::now(),
+                        manual: true,
+                    });
+                self.cast_song_to_peer(peer, target_id, 0.0, crate::connect::TransferPurpose::CastPlay);
+            } else {
+                let cmd = if op == "prev" {
+                    crate::connect::RemoteCmd::Prev
+                } else {
+                    crate::connect::RemoteCmd::Next
+                };
+                self.shell.connect.send_session_cmd(cmd);
+            }
+            return;
+        }
+        self.step_local(op);
+    }
+    fn step_local(&mut self, op: &str) {
         self.command(
             json!({"op":op,"seconds":self.position}),
             self.is_playing() || op == "end",
         );
     }
     fn select(&mut self, id: usize, page: Page, items: &[usize]) {
+        if let Some((peer_id, peer_name, ip, port)) = self.shell.connect_active_output.clone() {
+            if page == Queue {
+                self.command(json!({"op":"select","id":id}), false);
+            } else {
+                self.command(json!({"op":"load","id":id,"items":items}), false);
+            }
+            let peer = self
+                .shell
+                .connect
+                .peers()
+                .into_iter()
+                .find(|p| p.device_id == peer_id)
+                .unwrap_or_else(|| crate::connect::DiscoveredPeer {
+                    device_id: peer_id,
+                    name: peer_name,
+                    os: String::new(),
+                    ip,
+                    tcp_port: port,
+                    playing: true,
+                    title: String::new(),
+                    artist: String::new(),
+                    trusted: true,
+                    last_seen: std::time::Instant::now(),
+                    manual: true,
+                });
+            self.cast_song_to_peer(peer, id, 0.0, crate::connect::TransferPurpose::CastPlay);
+            self.goto(Now);
+            return;
+        }
+        self.select_local(id, page, items);
+    }
+    fn select_local(&mut self, id: usize, page: Page, items: &[usize]) {
         if page == Queue {
             self.command(json!({"op":"select","id":id}), true);
         } else {
@@ -1924,7 +2028,7 @@ impl App {
         }
     }
     fn showing_playback(&self) -> bool {
-        self.is_playing() || (self.motion_preview && (0.5..4.6).contains(&self.time))
+        self.effective_playing() || (self.motion_preview && (0.5..4.6).contains(&self.time))
     }
     fn cover_layout(h: f32) -> (f32, f32) {
         let cover = (h - 291.).clamp(217., 322.);
@@ -1961,18 +2065,36 @@ impl App {
         (id < self.lib.songs.len()).then_some(id)
     }
     fn now(&mut self, c: &Canvas) {
-        let idle = self.idle_session();
+        let remote = self.active_remote_state();
+        let remote_local_id = remote
+            .as_ref()
+            .and_then(|(_, _, st, _)| self.match_remote_local_song(st));
+        let idle = remote.is_none() && self.idle_session();
         let (cover, base) = Self::cover_layout(c.h);
         let top = base + ((c.h - cover - 86.) * 0.5 - base) * ease(self.shell.idle);
         let meta = top + cover;
         let t = ((self.time - self.change) / 0.56).clamp(0., 1.) as f32;
         let slide = 1. - ease(t);
-        let cover_path = if idle {
-            PathBuf::new()
+        let (tex, colors) = if let Some((ref pid, _, ref rst, _)) = remote {
+            if let Some(lid) = remote_local_id {
+                let cp = self.lib.songs[lid].cover.clone();
+                self.lib.cover(c.p.ctx(), &cp)
+            } else if let Some((_, rtex)) = self.shell.connect_peer_covers.get(pid) {
+                (rtex.clone(), [GOLD, Color32::from_rgb(76, 68, 52)])
+            } else if rst.has_session && !self.lib.songs.is_empty() && !self.idle_session() {
+                let cp = self.song().cover.clone();
+                self.lib.cover(c.p.ctx(), &cp)
+            } else {
+                self.lib.cover(c.p.ctx(), &PathBuf::new())
+            }
         } else {
-            self.song().cover.clone()
+            let cover_path = if idle {
+                PathBuf::new()
+            } else {
+                self.song().cover.clone()
+            };
+            self.lib.cover(c.p.ctx(), &cover_path)
         };
-        let (tex, colors) = self.lib.cover(c.p.ctx(), &cover_path);
         let stride = cover * 0.96 + 18.;
 
         // Interactive horizontal swipe directly on the album cover with buttery continuous spring handoff.
@@ -2165,8 +2287,41 @@ impl App {
             );
             return;
         }
-        let song = self.song();
-        let star = song.favorite;
+        let (disp_title, disp_artist, disp_album, star) =
+            if let Some((_, ref pname, ref rst, _)) = remote {
+                let sid = remote_local_id.unwrap_or(self.id);
+                let is_fav = remote_local_id
+                    .and_then(|i| self.lib.songs.get(i))
+                    .map(|s| s.favorite)
+                    .unwrap_or(false);
+                if rst.title.is_empty() {
+                    if let Some(s) = self.lib.songs.get(sid).filter(|_| !self.idle_session()) {
+                        (
+                            s.text("title").to_owned(),
+                            s.text("artist").to_owned(),
+                            s.text("album").to_owned(),
+                            s.favorite,
+                        )
+                    } else {
+                        ("Nothing playing".to_owned(), pname.clone(), String::new(), false)
+                    }
+                } else {
+                    (
+                        rst.title.clone(),
+                        rst.artist.clone(),
+                        rst.album.clone(),
+                        is_fav,
+                    )
+                }
+            } else {
+                let s = self.song();
+                (
+                    s.text("title").to_owned(),
+                    s.text("artist").to_owned(),
+                    s.text("album").to_owned(),
+                    s.favorite,
+                )
+            };
         let ticks = self.time - self.change - 2.;
         // Symmetric [53..307] around canvas center x=180 (matching the 53 pt right star gutter)
         // so short titles dead-center directly above Artist and Album.
@@ -2181,11 +2336,11 @@ impl App {
             mix(WHITE, GOLD, title_feel.glow * 0.55),
             GOLD,
             title_feel.glow,
-            song.text("title"),
+            &disp_title,
             ticks,
         );
         a.face = FontFamily::Name("SST Medium".into());
-        let artist_raw = song.text("artist").to_owned();
+        let artist_raw = disp_artist;
         let artist_parts: Vec<String> = credits(&artist_raw)
             .into_iter()
             .map(str::to_owned)
@@ -2294,10 +2449,10 @@ impl App {
             mix(rgba(165), GOLD, album_feel.glow * 0.8),
             GOLD,
             album_feel.glow,
-            song.text("album"),
+            &disp_album,
             ticks - 1.,
         );
-        if title_feel.clicked {
+        if title_feel.clicked && remote.is_none() {
             self.goto(Info)
         }
         if let Some(chosen_artist) = artist_clicked {
@@ -2305,8 +2460,8 @@ impl App {
         } else if artist_pick_all {
             self.open_artist_picker(artist_parts);
         }
-        if album_feel.clicked {
-            self.collection("album", self.song().text("album").to_owned());
+        if album_feel.clicked && !disp_album.is_empty() {
+            self.collection("album", disp_album);
         }
         let fav_feel = c.feel(Id::new(("now-fav", c.start.x as i32)), 307., meta + 3., 48., 48., GOLD);
         let pop =
@@ -2351,11 +2506,24 @@ impl App {
         }
     }
     fn transport(&mut self, c: &Canvas, playing: bool) {
-        let idle = self.idle_session();
+        let remote = self.active_remote_state();
+        let idle = remote.is_none() && self.idle_session();
         let h = c.h;
         let y = h - 49.;
         let bar = h - 108.;
-        let duration = if idle { 0.0 } else { self.song().duration() };
+        let duration = if let Some((_, _, ref rst, _)) = remote {
+            if rst.duration_s > 0.0 {
+                rst.duration_s
+            } else if !self.idle_session() {
+                self.song().duration()
+            } else {
+                0.0
+            }
+        } else if idle {
+            0.0
+        } else {
+            self.song().duration()
+        };
         let seek_feel = c.feel(Id::new(("seek-bar", c.start.x as i32)), 10., bar - 11., 340., 24., GOLD);
         if !idle && c.held && (self.seek.is_some() || c.inside(10., bar - 11., 340., 24.)) {
             self.seek = Some(((c.pointer.x - 21.) / 318.).clamp(0., 1.) as f64 * duration);
@@ -2364,7 +2532,13 @@ impl App {
                 self.jump(t);
             }
         }
-        let current = if idle { 0.0 } else { self.seek.unwrap_or(self.position) };
+        let current = if let Some((_, _, _, rpos)) = remote {
+            self.seek.unwrap_or(rpos)
+        } else if idle {
+            0.0
+        } else {
+            self.seek.unwrap_or(self.position)
+        };
         let amount = if idle {
             0.0
         } else {
@@ -2422,8 +2596,16 @@ impl App {
             c.lens(thumb, bar, 18. + stretch * 21., 9. + stretch * 3., true);
         }
         c.circle(thumb, bar, 5.5 + 1.0 * seek_feel.hover - 1.8 * stretch, mix(gold, WHITE, seek_feel.glow * 0.35));
-        let shuffled = self.q["shuffled"] == true;
-        let repeat = self.q["repeat"].as_u64().unwrap_or(0);
+        let shuffled = if let Some((_, _, ref rst, _)) = remote {
+            rst.shuffled
+        } else {
+            self.q["shuffled"] == true
+        };
+        let repeat = if let Some((_, _, ref rst, _)) = remote {
+            rst.repeat as u64
+        } else {
+            self.q["repeat"].as_u64().unwrap_or(0)
+        };
         let shuf_feel = c.feel(Id::new(("shuffle", c.start.x as i32)), 12., y - 24., 48., 48., GOLD);
         let rep_feel = c.feel(Id::new(("repeat", c.start.x as i32)), 300., y - 24., 48., 48., GOLD);
         let shuf_sz = 48. + shuf_feel.hover * 2.5 - shuf_feel.press * 3. + shuf_feel.bounce * 3.5;
@@ -2516,48 +2698,82 @@ impl App {
             self.step("next");
         }
         if shuf_feel.clicked {
-            self.q = self.queue.update(&json!({"op":"shuffle"}));
-            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
-            self.sync_bg_deck();
-            self.sync_os_media(true);
+            if self.shell.connect_active_output.is_some() {
+                self.optimistic_remote_update(|s| s.shuffled = !s.shuffled);
+                self.shell
+                    .connect
+                    .send_session_cmd(crate::connect::RemoteCmd::ToggleShuffle);
+            } else {
+                self.q = self.queue.update(&json!({"op":"shuffle"}));
+                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+            }
         }
         if rep_feel.clicked {
-            self.q = self.queue.update(&json!({"op":"repeat"}));
-            self.sync_bg_deck();
-            self.sync_os_media(true);
+            if self.shell.connect_active_output.is_some() {
+                self.optimistic_remote_update(|s| s.repeat = (s.repeat + 1) % 3);
+                self.shell
+                    .connect
+                    .send_session_cmd(crate::connect::RemoteCmd::CycleRepeat);
+            } else {
+                self.q = self.queue.update(&json!({"op":"repeat"}));
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+            }
         }
     }
     fn mini(&mut self, c: &Canvas) {
         if self.shell.wide {
             return;
         }
-        let idle = self.idle_session();
+        let remote = self.active_remote_state();
+        let remote_local_id = remote
+            .as_ref()
+            .and_then(|(_, _, st, _)| self.match_remote_local_song(st));
+        let idle = remote.is_none() && self.idle_session();
         let y = c.h - 34.;
-        if self.page != Connect && self.shell.connect_active_output.is_some() {
-            self.render_cast_banner(c, y - 66.);
-        }
         let c = &self.entrance(c, 180., y);
         let bar_feel = c.lens(180., y - 1., 344., 29., false);
-        let cover_path = if idle {
-            PathBuf::new()
-        } else {
-            self.song().cover.clone()
-        };
-        let tex = self.lib.cover(c.p.ctx(), &cover_path).0;
-        c.art(&tex, 40., y - 1., 42., 6.);
-        let title_str = if idle {
-            "Nothing playing"
-        } else {
-            self.song().text("title")
-        };
-        let sub_str = if idle {
-            if self.lib.songs.is_empty() {
-                "Choose a music folder"
+        let tex = if let Some((ref pid, _, _, _)) = remote {
+            if let Some(lid) = remote_local_id {
+                let cp = self.lib.songs[lid].cover.clone();
+                self.lib.cover(c.p.ctx(), &cp).0
+            } else if let Some((_, rtex)) = self.shell.connect_peer_covers.get(pid) {
+                rtex.clone()
             } else {
-                "Choose a song to start"
+                self.lib.cover(c.p.ctx(), &PathBuf::new()).0
             }
         } else {
-            self.song().text("artist")
+            let cover_path = if idle {
+                PathBuf::new()
+            } else {
+                self.song().cover.clone()
+            };
+            self.lib.cover(c.p.ctx(), &cover_path).0
+        };
+        c.art(&tex, 40., y - 1., 42., 6.);
+        let (title_str, sub_str) = if let Some((_, ref pname, ref rst, _)) = remote {
+            let t = if rst.title.is_empty() {
+                "Nothing playing".to_owned()
+            } else {
+                rst.title.clone()
+            };
+            (t, format!("Playing on {pname}"))
+        } else if idle {
+            (
+                "Nothing playing".to_owned(),
+                if self.lib.songs.is_empty() {
+                    "Choose a music folder".to_owned()
+                } else {
+                    "Choose a song to start".to_owned()
+                },
+            )
+        } else {
+            (
+                self.song().text("title").to_owned(),
+                self.song().text("artist").to_owned(),
+            )
         };
         c.weight("SST Bold").glow_label(
             73.,
@@ -2567,7 +2783,7 @@ impl App {
             mix(WHITE, GOLD, bar_feel.glow * 0.55),
             GOLD,
             bar_feel.glow,
-            title_str,
+            &title_str,
             false,
         );
         c.weight("SST Medium").glow_label(
@@ -2575,10 +2791,14 @@ impl App {
             y + 9.,
             205.,
             13.,
-            mix(DIM, mix(WHITE, GOLD, 0.4), bar_feel.glow * 0.55),
+            if remote.is_some() {
+                GOLD
+            } else {
+                mix(DIM, mix(WHITE, GOLD, 0.4), bar_feel.glow * 0.55)
+            },
             GOLD,
             bar_feel.glow * 0.55,
-            sub_str,
+            &sub_str,
             false,
         );
         let play_feel = c.glass(318., y, 21., true);
@@ -2587,13 +2807,15 @@ impl App {
             318.,
             y,
             c.p.ctx()
-                .animate_bool_with_time(Id::new("play"), self.is_playing(), 0.34),
+                .animate_bool_with_time(Id::new("play"), self.effective_playing(), 0.34),
             0.66 + play_feel.bounce * 0.04,
         );
         if play_feel.clicked || c.hit(290., y - 28., 56., 56.) {
             self.toggle();
         } else if c.hit(8., y - 30., 274., 60.) {
-            if self.lib.songs.is_empty() {
+            if remote.is_some() {
+                self.goto(Now);
+            } else if self.lib.songs.is_empty() {
                 self.choose_folder();
             } else if idle {
                 self.goto(Library);

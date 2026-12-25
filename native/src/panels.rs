@@ -195,7 +195,7 @@ impl App {
             self.shell.drag = false;
             self.save()
         }
-        let n = self.volume();
+        let n = self.effective_volume();
         let v =
             c.p.ctx()
                 .animate_value_with_time(Id::new("volume-value"), n as f32, 0.14);
@@ -393,19 +393,16 @@ impl App {
         entries.retain(|e| e.4 != 0 || e.3 != origin);
         if matches!(origin, Home | Library | Now) {
             let conn_hint = if let Some((_, ref name, _, _)) = self.shell.connect_active_output {
-                format!("On {name}")
+                name.clone()
             } else {
                 let n = self.shell.connect.peers().len();
                 if n > 0 {
                     format!("{n} nearby")
                 } else {
-                    "Offline LAN".into()
+                    String::new()
                 }
             };
-            entries.insert(
-                0,
-                ("__connect__", "Walkman Connect", conn_hint, Connect, 0),
-            );
+            entries.insert(0, ("__connect__", "Connect", conn_hint, Connect, 0));
         }
         if PC && matches!(origin, Home | Library | Now) {
             entries.push(("btn_music_library_filter_albums_normal", "Discman (Audio CD)", String::new(), Disc, 0));
