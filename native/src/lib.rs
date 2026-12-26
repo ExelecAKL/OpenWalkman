@@ -31,8 +31,16 @@ mod library;
 mod lyrics;
 mod peripheral;
 mod playback;
+mod sfx;
 mod tape_sfx;
 mod updater;
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn wm_pause_ui_sounds() {
+    sfx::foreground(false);
+    ambience::stop_burst();
+    ambience::interrupt_fast();
+}
 #[cfg(any(windows, target_os = "android"))]
 mod xm;
 

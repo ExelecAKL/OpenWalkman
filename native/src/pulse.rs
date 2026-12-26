@@ -984,6 +984,14 @@ impl App {
             return;
         }
         self.add_wave(pos);
+        if self.shell.sfx.pulse && self.shell.deck_action_at != Some(self.time) {
+            let screen = ctx.screen_rect();
+            let x = 2. * (pos.x - screen.left()) / screen.width().max(1.) - 1.;
+            let playing = self.effective_playing() || self.is_playing();
+            let event = crate::sfx::Event::pulse(x, self.shell.pulse_serial, playing);
+            self.shell.pulse_serial = self.shell.pulse_serial.wrapping_add(1);
+            self.shell.ambience.try_mix_sfx(&self.opts, event, false);
+        }
         #[cfg(target_os = "android")]
         crate::android_bt::haptic();
         #[cfg(target_os = "ios")]

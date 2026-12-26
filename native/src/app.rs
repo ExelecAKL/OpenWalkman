@@ -899,6 +899,7 @@ impl App {
         self.lib.settings["lists"] = json!(self.shell.lists);
         self.lib.settings["crossfade"] = self.shell.fade_secs.into();
         self.lib.settings["ambience"] = self.shell.ambience.enabled.into();
+        self.shell.sfx.save(&mut self.lib.settings);
         self.lib.settings["setup"] = self.shell.ready.into();
         self.lib.settings["catalog"] = json!(self.shell.catalog);
         self.lib.settings["folders"] = json!(self.shell.folders);

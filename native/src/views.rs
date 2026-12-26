@@ -1569,15 +1569,23 @@ impl eframe::App for App {
         let bench_t0 = std::env::var_os("WM_BENCH").map(|_| std::time::Instant::now());
         self.time = ctx.input(|i| i.time);
         // Do this before either the intro or minimized fast path can return.
+        // Desktop stays persistent across Alt-Tab and minimize; mobile stops immediately when withdrawn.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let visible = std::env::var_os("WM_PREVIEW").is_none()
+            && !self.shell.quit_ready
+            && self.shell.quit_outro.is_none();
+        #[cfg(target_os = "android")]
+        let visible = crate::android_bt::is_activity_foreground()
+            && ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+            && std::env::var_os("WM_PREVIEW").is_none();
+        #[cfg(target_os = "ios")]
         let visible = ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
             && std::env::var_os("WM_PREVIEW").is_none();
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let visible = visible && !self.shell.quit_ready && self.shell.quit_outro.is_none();
-        let busy = self.is_playing()
+        crate::sfx::foreground(visible && !self.motion_preview);
+        let busy = self.effective_playing()
+            || self.is_playing()
             || self.shell.tail.is_some()
-            || self.shell.tape_scrub_dir != 0
-            || self.shell.connect_active_output.is_some()
-            || self.shell.connect_incoming_stream.is_some();
+            || self.shell.tape_scrub_dir != 0;
         let intro = self.shell.intro.is_some_and(|i| i.reveal_elapsed.is_none());
         self.shell.ambience.update(ctx, self.time, visible, busy, intro, &self.opts);
         // PC-only close interception: prompt "Quit Walkman?" on OS X / Alt+F4 instead of abrupt exit.

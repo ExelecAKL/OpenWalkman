@@ -8,6 +8,187 @@
 
 use std::f32::consts::{PI, TAU};
 
+/// Short mechanical samples are rendered once on the control thread. Long winds
+/// use the speed and phase of TapeTransportDsp instead of looping a recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum DeckSfx {
+    PlayLatch,
+    Stop,
+    DoorOpen,
+    DoorClose,
+    Shell,
+    MetalShell,
+    Key,
+    HotlineOn,
+    HotlineOff,
+    Press,
+    TapeEnd,
+    Release,
+}
+
+impl DeckSfx {
+    pub(crate) const ALL: [Self; 12] = [
+        Self::PlayLatch,
+        Self::Stop,
+        Self::DoorOpen,
+        Self::DoorClose,
+        Self::Shell,
+        Self::MetalShell,
+        Self::Key,
+        Self::HotlineOn,
+        Self::HotlineOff,
+        Self::Press,
+        Self::TapeEnd,
+        Self::Release,
+    ];
+
+    pub(crate) fn render(self) -> Vec<f32> {
+        use DeckSfx::*;
+        let mut pcm = Vec::new();
+        if let Some(kind) = match self {
+            Press => Some(ClackKind::Press),
+            TapeEnd => Some(ClackKind::TapeEnd),
+            Release => Some(ClackKind::Release),
+            _ => None,
+        } {
+            TapeTransportDsp::default().emit_clack(48_000, kind, &mut pcm);
+            return pcm;
+        }
+        // Each contact excites two dissimilar housing modes and a filtered
+        // friction transient. Time, decay (ms), resonance (Hz), force, grit, pan.
+        type Contact = (f32, f32, f32, f32, f32, f32);
+        let (ms, peak, contacts): (usize, f32, &[Contact]) = match self {
+            PlayLatch => (
+                92,
+                0.295,
+                &[
+                    (0., 3., 1870., 0.52, 0.65, 0.13),
+                    (5., 6., 628., 0.35, 0.42, 0.07),
+                    (13., 12., 168., 1., 0.18, -0.06),
+                    (20., 5., 854., 0.34, 0.5, 0.03),
+                    (31., 9., 284., 0.27, 0.17, -0.12),
+                ],
+            ),
+            Stop => (
+                72,
+                0.28,
+                &[
+                    (0., 6., 870., 0.72, 0.6, 0.12),
+                    (7., 9., 235., 0.82, 0.26, 0.05),
+                    (16., 6., 1630., 0.54, 0.5, -0.1),
+                    (24., 10., 410., 0.48, 0.34, -0.05),
+                    (35., 4., 994., 0.18, 0.38, 0.04),
+                ],
+            ),
+            DoorOpen => (
+                110,
+                0.278,
+                &[
+                    (0., 4., 1360., 0.66, 0.63, 0.1),
+                    (6., 9., 373., 0.54, 0.39, 0.03),
+                    (78., 10., 157., 0.74, 0.21, -0.12),
+                    (82., 6., 448., 0.24, 0.23, -0.09),
+                ],
+            ),
+            DoorClose => (
+                98,
+                0.3,
+                &[
+                    (0., 7., 418., 0.25, 0.55, -0.1),
+                    (37., 7., 613., 0.52, 0.46, -0.04),
+                    (46., 4., 1850., 0.56, 0.64, 0.07),
+                    (48., 12., 180., 1., 0.22, 0.03),
+                    (60., 5., 726., 0.19, 0.4, 0.05),
+                ],
+            ),
+            Shell => (
+                36,
+                0.135,
+                &[
+                    (0., 4., 714., 0.85, 0.31, -0.04),
+                    (6., 6., 358., 0.48, 0.26, 0.04),
+                ],
+            ),
+            MetalShell => (
+                39,
+                0.145,
+                &[
+                    (0., 5., 1280., 0.91, 0.44, 0.05),
+                    (4., 7., 482., 0.52, 0.22, -0.04),
+                ],
+            ),
+            Key => (
+                25,
+                0.22,
+                &[
+                    (0., 3., 1200., 0.7, 0.61, 0.1),
+                    (3., 5., 361., 0.8, 0.2, 0.05),
+                    (12., 3., 1530., 0.51, 0.53, 0.08),
+                ],
+            ),
+            HotlineOn => (
+                24,
+                0.19,
+                &[
+                    (0., 3., 1960., 0.63, 0.44, -0.15),
+                    (4., 4., 681., 0.85, 0.26, -0.11),
+                ],
+            ),
+            HotlineOff => (
+                24,
+                0.18,
+                &[
+                    (0., 4., 521., 0.86, 0.35, -0.13),
+                    (7., 3., 1150., 0.5, 0.43, -0.1),
+                ],
+            ),
+            _ => unreachable!(),
+        };
+        let mut noise = TapeTransportDsp::default();
+        let mut grit = 0.;
+        let mut friction = 0.;
+        pcm.reserve(ms * 96);
+        for i in 0..ms * 48 {
+            let t = i as f32 / 48.;
+            grit += 0.43 * (noise.next_noise() - grit);
+            friction += 0.09 * (grit - friction);
+            let mut pair = [0.; 2];
+            for &(at, decay, hz, force, texture, pan) in contacts {
+                let dt = t - at;
+                if dt < 0. {
+                    continue;
+                }
+                let phase = TAU * hz * dt * 0.001;
+                let env = (dt / 0.16).min(1.) * (-dt / decay).exp();
+                let body = phase.sin() + 0.31 * (phase * 1.78).sin();
+                let hit = force * env * ((1. - texture) * body + texture * (grit - friction) * 2.);
+                pair[0] += hit * (1. - pan);
+                pair[1] += hit * (1. + pan);
+            }
+            let rub = match self {
+                PlayLatch if t > 14. => {
+                    let u = (t - 14.) / 78.;
+                    (PI * u).sin() * (0.039 * (TAU * (9. + 5. * u) * u).sin() + 0.17 * friction)
+                }
+                DoorOpen if (7.0..78.).contains(&t) => {
+                    let u = (t - 7.) / 71.;
+                    (PI * u).sin() * (0.64 * friction + 0.037 * (TAU * u * (35. - 10. * u)).sin())
+                }
+                DoorClose if t < 38. => (PI * t / 38.).sin() * (0.77 * friction + 0.12 * grit),
+                _ => 0.,
+            };
+            let fade = ((ms * 48 - 1 - i) as f32 / 144.).min(1.);
+            pcm.extend(pair.map(|s| (s + rub) * fade));
+        }
+        let scale = peak / pcm.iter().copied().map(f32::abs).fold(0.001, f32::max);
+        for s in &mut pcm {
+            *s *= scale;
+        }
+        pcm
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClackKind {
     Press,
@@ -17,6 +198,7 @@ pub enum ClackKind {
 
 /// Stateful analog cassette motor + magnetic head playback model for live Cue/Review scrubbing.
 pub struct TapeTransportDsp {
+    pub(crate) mechanical: bool,
     motor_phase: f32,
     flutter_phase: f32,
     rng: u32,
@@ -31,6 +213,7 @@ pub struct TapeTransportDsp {
 impl Default for TapeTransportDsp {
     fn default() -> Self {
         Self {
+            mechanical: true,
             motor_phase: 0.0,
             flutter_phase: 0.0,
             rng: 0x5EED_CAFE,
@@ -62,6 +245,9 @@ impl TapeTransportDsp {
 
     /// Appends a crisp, short (7–14 ms) synthesized mechanical TPS-L2 switch clack into `out` (stereo).
     pub fn emit_clack(&mut self, sample_rate: u32, kind: ClackKind, out: &mut Vec<f32>) {
+        if !self.mechanical {
+            return;
+        }
         let sr = sample_rate.max(8_000) as f32;
         let (dur_ms, f_body, f_click, gain) = match kind {
             ClackKind::Press => (10.0f32, 230.0f32, 2350.0f32, 0.24f32),
@@ -75,7 +261,8 @@ impl TapeTransportDsp {
             let t = i as f32 / sr;
             let env_body = (-t * 260.0).exp();
             let env_click = (-t * 780.0).exp();
-            let env_edge = (i as f32 / 8.0).min(1.0) * (1.0 - (i as f32 / frames as f32)).clamp(0.0, 1.0);
+            let env_edge =
+                (i as f32 / 8.0).min(1.0) * ((frames - 1 - i) as f32 / (frames - 1) as f32);
             let n = self.next_noise();
             lp += (n - lp) * 0.35;
             let body = (TAU * f_body * t).sin() * env_body * 0.55;
@@ -109,6 +296,11 @@ impl TapeTransportDsp {
         cue_active: bool,
         out: &mut [f32],
     ) {
+        // Keep the paused buffer's duration and any decoded Cue/Review
+        // samples intact. Neither seek speed nor the playhead depends on SFX.
+        if !self.mechanical {
+            return;
+        }
         let sr = sample_rate.max(8_000) as f32;
         let speed = speed_x.clamp(2.0, 22.0);
         let norm = ((speed - 2.0) / 16.0).clamp(0.0, 1.0);
@@ -181,8 +373,7 @@ impl TapeTransportDsp {
         let lp_fc = 4_200.0 + 1_100.0 * norm;
         let lp_a = (TAU * lp_fc / sr).clamp(0.02, 0.85);
 
-        let fade_frames = ((sr * 0.006).round() as usize)
-            .clamp(16, (target_frames / 3).max(16));
+        let fade_frames = ((sr * 0.006).round() as usize).clamp(16, (target_frames / 3).max(16));
         let reverse = dir < 0;
 
         out.reserve(target_frames * 2);
@@ -246,6 +437,22 @@ impl TapeTransportDsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muted_mechanics_keep_wind_timing_and_the_decoded_track() {
+        let mut dsp = TapeTransportDsp::default();
+        dsp.mechanical = false;
+        let mut out = Vec::new();
+        dsp.emit_clack(48_000, ClackKind::Press, &mut out);
+        assert!(out.is_empty());
+        dsp.emit_motor_wind(48_000, 8., 1024, &mut out);
+        assert_eq!(out, vec![0.; 2048]);
+        let src: Vec<_> = (0..4800).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        dsp.build_cue_chunk(&src, 1, 48_000, 48_000, 1, 8., 1024, &mut out);
+        assert_eq!(out.len(), 2048);
+        assert!(out.iter().any(|v| v.abs() > 0.01));
+        assert!(out.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+    }
 
     #[test]
     fn clacks_and_motor_wind_stay_finite_and_bounded() {

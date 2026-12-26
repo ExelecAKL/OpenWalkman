@@ -884,7 +884,9 @@ pub extern "system" fn Java_app_wm_nativeplayer_WmActivity_nativeStopAmbience(
     _env: jni::JNIEnv,
     _class: jni::objects::JClass,
 ) {
-    crate::ambience::interrupt();
+    crate::sfx::foreground(false);
+    crate::ambience::stop_burst();
+    crate::ambience::interrupt_fast();
 }
 
 pub fn can_start_ambience() -> bool {

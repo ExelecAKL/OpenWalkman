@@ -893,6 +893,9 @@ struct Shell {
     sound_tab_dir: f32,
     intro: Option<Intro>,
     ambience: crate::ambience::Ambience,
+    sfx: crate::sfx::Settings,
+    pulse_serial: u8,
+    deck_action_at: Option<f64>,
     fx: TextureHandle,
     dial_tex: Option<TextureHandle>,
     row_cache: RowCache,
@@ -1064,6 +1067,7 @@ struct Shell {
     tape_scrub_held_secs: f32,
     tape_scrub_haptic_accum: f32,
     tape_scrub_streaming: bool,
+    tape_wind_end: bool,
     tape_vol_dragging: bool,
     #[cfg(windows)]
     gamepad: crate::win_gamepad::GamepadHost,
@@ -1124,6 +1128,8 @@ struct Shell {
 impl Shell {
     fn new(ctx: &Context, lib: &Library, opts: &mut Options) -> Self {
         let saved = &lib.settings;
+        let sfx = crate::sfx::Settings::load(saved);
+        sfx.apply();
         let ceiling = saved["ceiling"].as_u64().unwrap_or(120).min(120) as u8;
         opts.volume = Some(Arc::new(AtomicU8::new(
             saved["volume"].as_u64().unwrap_or(120).min(ceiling as u64) as u8,
@@ -1341,6 +1347,9 @@ impl Shell {
             sound_tab_at: -2.,
             sound_tab_dir: 1.,
             ambience: crate::ambience::Ambience::new(saved["ambience"] != false),
+            sfx,
+            pulse_serial: 0,
+            deck_action_at: None,
             intro: if std::env::var_os("WM_PREVIEW").is_none() {
                 Some(Intro {
                     black_wait: 0.,
@@ -1556,6 +1565,7 @@ impl Shell {
             tape_scrub_held_secs: 0.0,
             tape_scrub_haptic_accum: 0.0,
             tape_scrub_streaming: false,
+            tape_wind_end: false,
             tape_vol_dragging: false,
             #[cfg(windows)]
             gamepad,

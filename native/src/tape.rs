@@ -2,6 +2,8 @@
 // Stretch-free aspect-locked rendering, 60-120 FPS mechanical physics, dynamic Song Title & Artist
 // printed on each cassette's index strip, and Tape-mode hardware Volume +/- transport.
 
+use crate::tape_sfx::DeckSfx;
+
 const TPS_W: f32 = 760.0;
 const TPS_H: f32 = 1160.0;
 const TAPE_W: f32 = 720.0;
@@ -505,7 +507,20 @@ impl App {
             || (self.shell.tape_carousel_x - self.shell.tape_carousel_target).abs() > 0.002
     }
 
+    fn deck_sound(&mut self, cue: DeckSfx) {
+        // A selector dot also queues a visual ripple. Claim just this action,
+        // even if deck sounds are disabled, leaving other Tape UI taps alone.
+        self.shell.deck_action_at = Some(self.time);
+        if !self.shell.sfx.deck || self.page != Tape { return; }
+        let independent = matches!(cue, DeckSfx::PlayLatch | DeckSfx::Press |
+            DeckSfx::Release | DeckSfx::TapeEnd);
+        if cue == DeckSfx::PlayLatch && self.song().bits() == 1 { return; }
+        self.shell.ambience.try_mix_sfx(&self.opts, crate::sfx::Event::deck(cue), independent);
+    }
+
     pub(super) fn tape_set_door(&mut self, open: bool) {
+        if self.shell.tape_door_open == open { return; }
+        self.deck_sound(if open { DeckSfx::DoorOpen } else { DeckSfx::DoorClose });
         self.shell.tape_door_open = open;
         if open {
             let active = self.resolved_tape_skin();
@@ -517,7 +532,15 @@ impl App {
     }
 
     fn tape_select_skin(&mut self, skin: TapeSkin) {
+        let before = self.resolved_tape_skin();
         self.shell.tape_skin = skin;
+        let after = self.resolved_tape_skin();
+        if after != before {
+            self.deck_sound(match after {
+                TapeSkin::Metal | TapeSkin::MetalMaster => DeckSfx::MetalShell,
+                _ => DeckSfx::Shell,
+            });
+        }
         if let Some(idx) = skin.model_index() {
             self.shell.tape_carousel_target = idx as f32;
         } else {
@@ -537,8 +560,10 @@ impl App {
         }
         self.shell.tape_stop_t = 0.0;
         if !self.is_playing() {
+            self.deck_sound(DeckSfx::PlayLatch);
             self.toggle();
         } else {
+            self.deck_sound(DeckSfx::Key);
             // Subtle tactile re-press pulse if already playing
             self.pulse = self.time;
         }
@@ -549,6 +574,7 @@ impl App {
     pub(super) fn tape_press_stop_eject(&mut self) {
         self.shell.tape_stop_t = 1.0;
         if self.is_playing() {
+            self.deck_sound(DeckSfx::Stop);
             self.toggle();
         } else {
             let next = !self.shell.tape_door_open;
@@ -562,6 +588,7 @@ impl App {
     /// Falls back to gentle talk-through volume ducking for non-Sony audio outputs.
     pub(super) fn tape_toggle_hotline(&mut self, ctx: &Context) {
         let next = !self.shell.tape_hotline_active;
+        self.deck_sound(if next { DeckSfx::HotlineOn } else { DeckSfx::HotlineOff });
         self.shell.tape_hotline_active = next;
 
         #[cfg(any(windows, target_os = "android"))]
@@ -620,6 +647,17 @@ impl App {
         self.tape_select_skin(TapeSkin::from_model_index(next));
     }
 
+    fn tape_skip(&mut self, forward: bool) {
+        self.deck_sound(DeckSfx::Key);
+        if forward {
+            self.shell.tape_ff_kick = 1.0;
+            self.step("next");
+        } else {
+            self.shell.tape_rew_kick = 1.0;
+            self.step("prev");
+        }
+    }
+
     fn tape_apply_rocker_action(&mut self, ctx: &Context, action: TapeRockerAction) {
         #[cfg(target_os = "android")]
         if action != TapeRockerAction::ScrubEnd {
@@ -632,16 +670,14 @@ impl App {
                 if self.shell.tape_door_open {
                     self.tape_step_cassette(1);
                 } else {
-                    self.shell.tape_ff_kick = 1.0;
-                    self.step("next");
+                    self.tape_skip(true);
                 }
             }
             TapeRockerAction::Prev => {
                 if self.shell.tape_door_open {
                     self.tape_step_cassette(-1);
                 } else {
-                    self.shell.tape_rew_kick = 1.0;
-                    self.step("prev");
+                    self.tape_skip(false);
                 }
             }
             TapeRockerAction::ScrubStart(dir) => {
@@ -705,6 +741,10 @@ impl App {
                 })
                 .unwrap_or(false);
             self.shell.tape_scrub_streaming = engaged;
+            self.shell.tape_wind_end = false;
+            if !engaged {
+                self.deck_sound(DeckSfx::Press);
+            }
         }
     }
 
@@ -730,6 +770,10 @@ impl App {
             self.save();
             self.sync_os_media(true);
         } else if was_scrub {
+            crate::ambience::wind(&self.opts, 0.);
+            if self.page == Tape && !self.has_modal() {
+                self.deck_sound(DeckSfx::Release);
+            }
             #[cfg(target_os = "android")]
             crate::android_bt::tape_haptic_click();
             let target = self.position;
@@ -808,6 +852,8 @@ impl App {
             if self.shell.tape_scrub_dir != 0 || self.shell.tape_scrub_streaming {
                 self.tape_end_scrub();
             }
+            self.shell.tape_ff_held_since = None;
+            self.shell.tape_rew_held_since = None;
             return;
         }
         let (k_plus_p, k_plus_r, k_minus_p, k_minus_r, k_eject, k_left, k_right, k_enter) =
@@ -907,28 +953,32 @@ impl App {
         if self.shell.tape_scrub_dir != 0 {
             let dir = self.shell.tape_scrub_dir;
             let mut hit_boundary = false;
-            if self.shell.tape_scrub_streaming {
-                let mut still_streaming = false;
-                if let Ok(g) = self.player.lock() {
-                    if let Some(p) = g.as_ref() {
-                        p.set_tape_scrub(dir, live_scrub_speed, dur);
-                        still_streaming = true;
-                        if p.take_tape_boundary() != 0 {
-                            hit_boundary = true;
-                        }
+            // A player can appear or retire mid-hold (for example a headset
+            // starts playback). Never leave both motors running.
+            if let Ok(g) = self.player.lock() {
+                if let Some(p) = g.as_ref() {
+                    if !self.shell.tape_scrub_streaming {
+                        crate::ambience::wind(&self.opts, 0.);
                     }
-                }
-                if !still_streaming {
+                    self.shell.tape_scrub_streaming = true;
+                    p.set_tape_scrub(dir, live_scrub_speed, dur);
+                    hit_boundary = p.take_tape_boundary() != 0;
+                } else {
                     self.shell.tape_scrub_streaming = false;
                 }
             }
             if !self.shell.tape_scrub_streaming {
                 let delta = (dir as f64) * (live_scrub_speed as f64) * (dt as f64);
                 let next_pos = (self.position + delta).clamp(0.0, dur);
-                if (dir < 0 && next_pos <= 0.001 && self.position > 0.001)
-                    || (dir > 0 && next_pos >= dur - 0.01 && self.position < dur - 0.01)
-                {
+                let at_end = self.song().duration() > 0. &&
+                    ((dir < 0 && next_pos <= 0.001) || (dir > 0 && next_pos >= dur - 0.01));
+                if at_end && !self.shell.tape_wind_end {
+                    self.shell.tape_wind_end = true;
+                    crate::ambience::wind(&self.opts, 0.);
+                    self.deck_sound(DeckSfx::TapeEnd);
                     hit_boundary = true;
+                } else if !self.shell.tape_wind_end {
+                    crate::ambience::wind(&self.opts, live_scrub_speed);
                 }
                 self.position = next_pos;
             }
@@ -1484,8 +1534,7 @@ impl App {
                 if self.time - t0 < 0.22 && self.shell.tape_scrub_dir == 0 {
                     #[cfg(target_os = "android")]
                     crate::android_bt::tape_haptic_click();
-                    self.shell.tape_ff_kick = 1.0;
-                    self.step("next");
+                    self.tape_skip(true);
                 } else {
                     self.tape_end_scrub();
                 }
@@ -1494,8 +1543,7 @@ impl App {
                 if self.time - t0 < 0.22 && self.shell.tape_scrub_dir == 0 {
                     #[cfg(target_os = "android")]
                     crate::android_bt::tape_haptic_click();
-                    self.shell.tape_rew_kick = 1.0;
-                    self.step("prev");
+                    self.tape_skip(false);
                 } else {
                     self.tape_end_scrub();
                 }
@@ -1604,12 +1652,16 @@ impl App {
                     }
                 } else if self.shell.tape_carousel_dragging && !p_down {
                     self.shell.tape_carousel_dragging = false;
-                    let max_i = (TapeSkin::MODELS.len() - 1) as f32;
-                    let projected = (self.shell.tape_carousel_x + self.shell.tape_carousel_vel * 0.15)
-                        .round()
-                        .clamp(0.0, max_i) as usize;
+                    // A click commits on the hit card below. Only a drag
+                    // selects by projected position, never both in one frame.
+                    if !p_clicked || self.shell.dragged {
+                        let max_i = (TapeSkin::MODELS.len() - 1) as f32;
+                        let projected = (self.shell.tape_carousel_x + self.shell.tape_carousel_vel * 0.15)
+                            .round()
+                            .clamp(0.0, max_i) as usize;
+                        self.tape_select_skin(TapeSkin::from_model_index(projected));
+                    }
                     self.shell.tape_carousel_vel = 0.0;
-                    self.tape_select_skin(TapeSkin::from_model_index(projected));
                 }
             }
 

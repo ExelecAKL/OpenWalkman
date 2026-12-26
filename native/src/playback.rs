@@ -206,6 +206,7 @@ pub struct Player {
     stop: Arc<AtomicBool>,
     is_tail: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    exclusive_mode: bool,
     tape_scrub: Arc<TapeScrubControl>,
     pub meter: Arc<Mutex<Meter>>,
     mix: Arc<std::sync::atomic::AtomicU32>,
@@ -238,7 +239,7 @@ impl Player {
     /// Instant (< 5 ms), click-free in-place pause/resume without tearing down the audio pipeline.
     pub fn set_paused(&self, paused: bool) {
         if !paused {
-            crate::ambience::playback_starting();
+            crate::ambience::playback_starting(self.exclusive_mode);
         }
         self.paused_flag.store(paused, Ordering::Release);
         if let Ok(mut m) = self.meter.lock() {
@@ -287,7 +288,8 @@ impl Player {
         Self::play_source(AudioSource::File(path), at, bits, opts)
     }
     pub fn play_source(source: AudioSource, at: f64, bits: u16, mut opts: Options) -> Self {
-        let retiring = crate::ambience::playback_starting();
+        let exclusive_mode = opts.exclusive || opts.device.starts_with("ASIO · ");
+        let retiring = crate::ambience::playback_starting(exclusive_mode);
         let mix = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
         opts.mix = Some(mix.clone());
         let dsp = Arc::new(LiveDsp::new(crate::dsp::LiveConfig {
@@ -316,8 +318,10 @@ impl Player {
         let job = thread::Builder::new()
             .name("wm-audio-decode".into())
             .spawn(move || {
-                if let Some(output) = retiring {
-                    output.wait_for_release();
+                if exclusive_mode {
+                    if let Some(output) = retiring {
+                        output.wait_for_release();
+                    }
                 }
                 #[cfg(windows)]
                 crate::win_rt::promote_decoder_thread();
@@ -332,6 +336,7 @@ impl Player {
             stop,
             is_tail,
             paused_flag,
+            exclusive_mode,
             tape_scrub,
             meter,
             job: Some(job),
@@ -1955,6 +1960,8 @@ fn run_native_dsd_remaster(
 
 /// Fast probe indicating whether a DSD-capable DAC can take Native DSD Remastering directly.
 pub fn has_native_dsd_dac(opts: &Options) -> bool {
+    // A capability probe actually opens the DAC.
+    let _isolation = crate::sfx::ProtectedRoute::enter();
     NativeDsdOut::try_open_remaster(opts).is_some()
 }
 
@@ -1975,6 +1982,10 @@ fn run_single(
 ) -> Result<Option<(NextTrack, f64)>, String> {
     let (mut reader, mut byte_len) = live_track.source.open()?;
     let dsd_header = dsd::Header::parse(&mut reader);
+    // Own the exclusion for the lifetime of the output, even when paused
+    // or retrying. A DSD source can open DoP with the Exclusive switch off.
+    let _isolation = (opts.exclusive || opts.device.starts_with("ASIO · ") || dsd_header.is_some())
+        .then(crate::sfx::ProtectedRoute::enter);
 
     // Automatic Tier 1 & Tier 2: True Native 1-bit DSD (ASIO Native DSD / WASAPI Exclusive DoP / Android 14+ Bit-Perfect USB DoP)
     if let Some(h) = dsd_header {
@@ -2007,6 +2018,7 @@ fn run_single(
     // Automatic PCM -> Native 1-bit DSD Remastering when DSD Remastering is enabled and a DSD DAC is attached!
     let live_snap = live_dsp.snapshot();
     if dsd_header.is_none() && !live_snap.direct && live_snap.fx.dsd_remastering {
+        let _remaster = crate::sfx::ProtectedRoute::enter();
         if let Some((native_out, target_dsd)) = NativeDsdOut::try_open_remaster(opts) {
             let _ = reader.seek(SeekFrom::Start(0));
             let media = SeekableMedia::new(reader, (byte_len > 0).then_some(byte_len));
@@ -2309,6 +2321,7 @@ fn run_single(
             0
         };
         if want_scrub != 0 {
+            tape_dsp.mechanical = crate::sfx::deck_enabled();
             if !tape_scrub_active {
                 tape_scrub_active = true;
                 tape_scrub_was_paused = bg_paused;
@@ -2420,6 +2433,7 @@ fn run_single(
             }
             continue;
         } else if tape_scrub_active {
+            tape_dsp.mechanical = crate::sfx::deck_enabled();
             // Released FF/REW: crisp mechanical release clack, seek seamlessly in-place, restore state!
             tape_scrub_active = false;
             output.flush();
@@ -2460,11 +2474,16 @@ fn run_single(
             }
         }
         if bg_paused {
-            // Keep Shared audio stream warm for 15s for <5ms zero-delay instant resume;
-            // sleep hardware stream cleanly after 15s idle to save battery & release OS focus.
+            // On Desktop keep the Shared audio stream warm for 15s for <5ms instant resume;
+            // on Android release AudioTrack after 250ms so AudioManager.isMusicActive() clears
+            // cleanly for persistent ambient music resume while still respecting external apps.
+            #[cfg(target_os = "android")]
+            let idle_pause_grace = Duration::from_millis(250);
+            #[cfg(not(target_os = "android"))]
+            let idle_pause_grace = Duration::from_secs(15);
             if !hw_paused
                 && !is_exclusive_out
-                && pause_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+                && pause_started.is_some_and(|t| t.elapsed() >= idle_pause_grace)
             {
                 output.pause();
                 hw_paused = true;

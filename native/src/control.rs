@@ -1001,13 +1001,23 @@ impl App {
             self.inear();
         }
         y += 44.;
-        if self.choice(b, y, "Intro & idle music", self.shell.ambience.enabled) {
+        if self.choice(b, y, "Ambient background music", self.shell.ambience.enabled) {
             self.shell.ambience.toggle();
             self.save();
         }
-        y += 38.;
-        b.label(22., y, 316., 12., DIM, "Returns after a minute on pause.", false);
-        y += 24.;
+        y += 44.;
+        if self.choice(b, y, "Sound Pulse click sounds", self.shell.sfx.pulse) {
+            self.shell.sfx.pulse = !self.shell.sfx.pulse;
+            self.shell.sfx.apply();
+            self.save();
+        }
+        y += 44.;
+        if self.choice(b, y, "Cassette deck sounds", self.shell.sfx.deck) {
+            self.shell.sfx.deck = !self.shell.sfx.deck;
+            self.shell.sfx.apply();
+            self.save();
+        }
+        y += 44.;
 
         // Section 2: Library & Storage
         b.hairline_h(20., y, 320., 26);
