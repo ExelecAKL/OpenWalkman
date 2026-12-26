@@ -156,6 +156,7 @@ impl App {
         if intro.reveal_elapsed.is_some() {
             return false;
         }
+        let previous = intro.elapsed;
         let preview = std::env::var_os("WM_PREVIEW").is_some();
         if !preview {
             let raw_dt = ctx.input(|i| i.stable_dt);
@@ -211,6 +212,11 @@ impl App {
             });
         // After logo ease-in (2.25s) + Pulse 1 (1.48s), Pulse 2 hands directly into the unified reveal!
         if t >= LOGO_EASE + PULSE_1_DUR || skip {
+            if skip {
+                self.shell.ambience.skip();
+            } else {
+                self.shell.ambience.reveal();
+            }
             intro.reveal_elapsed = Some(0.);
             self.shell.intro = Some(intro);
             self.navigated = self.time;
@@ -220,6 +226,9 @@ impl App {
         let logo_a = ease(t / LOGO_EASE);
         let pulse_t = (t - LOGO_EASE).max(0.);
         let pulsing = t >= LOGO_EASE;
+        if previous < LOGO_EASE && pulsing {
+            self.shell.ambience.pulse();
+        }
         self.shell.intro = Some(intro);
         self.draw_intro_stage(ctx, rect, logo_a, pulse_t, pulsing, 1.);
         ctx.request_repaint();
@@ -237,6 +246,7 @@ impl App {
             ready: false,
             settled: 0,
         });
+        let previous = intro.elapsed;
         let preview = std::env::var_os("WM_PREVIEW").is_some();
         if self.motion_preview {
             intro.ready = true;
@@ -281,6 +291,13 @@ impl App {
         let logo_a = if intro.ready { ease(t / LOGO_EASE) } else { 0. };
         let pulse_t = (t - LOGO_EASE).max(0.);
         let pulsing = intro.ready && t >= LOGO_EASE;
+        if previous < LOGO_EASE && pulsing {
+            self.shell.ambience.pulse();
+        }
+        // Welcome keeps animating until folder selection. Only sound its first wave.
+        if pulsing {
+            self.shell.ambience.idle();
+        }
         self.draw_intro_stage(ctx, rect, logo_a, pulse_t, pulsing, 1.);
 
         let a = if pulsing {

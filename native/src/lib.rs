@@ -1,3 +1,4 @@
+mod ambience;
 mod analysis;
 #[cfg(target_os = "android")]
 mod android_audio;

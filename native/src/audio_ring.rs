@@ -220,7 +220,7 @@ fn smooth_fade_in(elapsed: u64, total: u64) -> f32 {
 }
 
 #[inline]
-fn volume_level(n: u8) -> f32 {
+pub(crate) fn volume_level(n: u8) -> f32 {
     if n == 0 {
         0.
     } else {

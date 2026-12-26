@@ -771,6 +771,7 @@ impl App {
                         && order.iter().all(|&i| i < app.lib.songs.len())
                         && original.iter().all(|&i| i < app.lib.songs.len())
                     {
+                        app.shell.ambience.defer(app.time);
                         app.id = cur_id;
                         app.has_session = true;
                         app.lines = app.lib.songs[cur_id].lyrics();
@@ -897,6 +898,7 @@ impl App {
         );
         self.lib.settings["lists"] = json!(self.shell.lists);
         self.lib.settings["crossfade"] = self.shell.fade_secs.into();
+        self.lib.settings["ambience"] = self.shell.ambience.enabled.into();
         self.lib.settings["setup"] = self.shell.ready.into();
         self.lib.settings["catalog"] = json!(self.shell.catalog);
         self.lib.settings["folders"] = json!(self.shell.folders);

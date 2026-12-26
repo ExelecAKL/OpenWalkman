@@ -879,6 +879,25 @@ pub fn set_native_ready(ready: bool) {
     });
 }
 
+#[no_mangle]
+pub extern "system" fn Java_app_wm_nativeplayer_WmActivity_nativeStopAmbience(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    crate::ambience::interrupt();
+}
+
+pub fn can_start_ambience() -> bool {
+    java_process(|e, context, cls| {
+        e.call_static_method(
+            cls,
+            "canStartAmbience",
+            "(Landroid/content/Context;)Z",
+            &[JValue::Object(context)],
+        )?.z()
+    }).unwrap_or(false)
+}
+
 pub fn is_activity_foreground() -> bool {
     java_process(|e, _, cls| {
         Ok(e

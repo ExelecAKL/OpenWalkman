@@ -1568,6 +1568,18 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let bench_t0 = std::env::var_os("WM_BENCH").map(|_| std::time::Instant::now());
         self.time = ctx.input(|i| i.time);
+        // Do this before either the intro or minimized fast path can return.
+        let visible = ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+            && std::env::var_os("WM_PREVIEW").is_none();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let visible = visible && !self.shell.quit_ready && self.shell.quit_outro.is_none();
+        let busy = self.is_playing()
+            || self.shell.tail.is_some()
+            || self.shell.tape_scrub_dir != 0
+            || self.shell.connect_active_output.is_some()
+            || self.shell.connect_incoming_stream.is_some();
+        let intro = self.shell.intro.is_some_and(|i| i.reveal_elapsed.is_none());
+        self.shell.ambience.update(ctx, self.time, visible, busy, intro, &self.opts);
         // PC-only close interception: prompt "Quit Walkman?" on OS X / Alt+F4 instead of abrupt exit.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if std::env::var_os("WM_PREVIEW").is_none()
@@ -1872,6 +1884,7 @@ impl eframe::App for App {
     }
     #[cfg(not(target_os = "ios"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shell.ambience.sleep();
         #[cfg(any(windows, target_os = "android"))]
         {
             self.shell.headset_session = None;
@@ -1884,6 +1897,7 @@ impl eframe::App for App {
     }
     #[cfg(target_os = "ios")]
     fn on_exit(&mut self) {
+        self.shell.ambience.sleep();
         self.save();
     }
 }

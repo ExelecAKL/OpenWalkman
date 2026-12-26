@@ -237,6 +237,9 @@ impl Player {
     }
     /// Instant (< 5 ms), click-free in-place pause/resume without tearing down the audio pipeline.
     pub fn set_paused(&self, paused: bool) {
+        if !paused {
+            crate::ambience::playback_starting();
+        }
         self.paused_flag.store(paused, Ordering::Release);
         if let Ok(mut m) = self.meter.lock() {
             m.paused = paused;
@@ -284,6 +287,7 @@ impl Player {
         Self::play_source(AudioSource::File(path), at, bits, opts)
     }
     pub fn play_source(source: AudioSource, at: f64, bits: u16, mut opts: Options) -> Self {
+        let retiring = crate::ambience::playback_starting();
         let mix = Arc::new(std::sync::atomic::AtomicU32::new(1f32.to_bits()));
         opts.mix = Some(mix.clone());
         let dsp = Arc::new(LiveDsp::new(crate::dsp::LiveConfig {
@@ -312,6 +316,9 @@ impl Player {
         let job = thread::Builder::new()
             .name("wm-audio-decode".into())
             .spawn(move || {
+                if let Some(output) = retiring {
+                    output.wait_for_release();
+                }
                 #[cfg(windows)]
                 crate::win_rt::promote_decoder_thread();
                 #[cfg(target_os = "android")]

@@ -51,6 +51,13 @@ public class WmActivity extends NativeActivity {
     private static final Object MULTICAST_GUARD = new Object();
 
     private static native void nativeWakeMediaController();
+    private static native void nativeStopAmbience();
+
+    public static boolean canStartAmbience(android.content.Context context) {
+        android.media.AudioManager audio = context.getSystemService(android.media.AudioManager.class);
+        return FOREGROUND && audio != null && audio.getMode() == android.media.AudioManager.MODE_NORMAL
+                && !audio.isMusicActive();
+    }
 
     public static boolean isRunning() {
         return RUNNING;
@@ -200,6 +207,7 @@ public class WmActivity extends NativeActivity {
     @Override
     protected void onPause() {
         FOREGROUND = false;
+        if (NATIVE_READY) nativeStopAmbience();
         // Preserve TAPE_VOLUME_TRANSPORT across background/lock so returning to Tape mode
         // immediately re-enables cassette volume rocker controls (FOREGROUND == false already
         // restores normal Android system volume outside Walkman!).

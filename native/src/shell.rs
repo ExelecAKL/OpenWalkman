@@ -892,6 +892,7 @@ struct Shell {
     sound_tab_at: f64,
     sound_tab_dir: f32,
     intro: Option<Intro>,
+    ambience: crate::ambience::Ambience,
     fx: TextureHandle,
     dial_tex: Option<TextureHandle>,
     row_cache: RowCache,
@@ -1339,6 +1340,7 @@ impl Shell {
             sound_tab: 0,
             sound_tab_at: -2.,
             sound_tab_dir: 1.,
+            ambience: crate::ambience::Ambience::new(saved["ambience"] != false),
             intro: if std::env::var_os("WM_PREVIEW").is_none() {
                 Some(Intro {
                     black_wait: 0.,
@@ -1754,6 +1756,7 @@ impl App {
         }
     }
     fn finish_setup(&mut self) {
+        self.shell.ambience.reveal();
         self.shell.intro = Some(Intro {
             black_wait: 1.20,
             elapsed: 3.73,
@@ -1868,6 +1871,7 @@ impl App {
         }
         if let Some(until) = self.shell.timer {
             if until <= self.time {
+                self.shell.ambience.sleep();
                 self.stop_player();
                 self.shell.timer = None;
                 self.sync_os_media(true);
