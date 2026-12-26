@@ -20,6 +20,8 @@ struct IncomingLiveStream {
     bits: u16,
     file_name: String,
     cover_tex: Option<(TextureHandle, [Color32; 2])>,
+    cover_bytes: Option<Vec<u8>>,
+    cover_hash: String,
     lyrics: Vec<Line>,
     ended: bool,
     cancel: crate::connect::RemoteStreamCancel,
@@ -46,7 +48,31 @@ impl App {
         if let Some(stream) = self.shell.connect_incoming_stream.take() {
             stream.cancel.cancel();
         }
+        if let Ok(mut d) = self.shell.bg_deck.lock() {
+            d.live_stream = None;
+        }
+        self.shell.connect.update_local_cover_bytes(None);
         self.stop_player();
+    }
+
+    fn notify_connect_closing(&self) {
+        let peer = self.active_handover_partner().map(|(id, name, ip, port)| {
+            crate::connect::DiscoveredPeer {
+                device_id: id,
+                name,
+                os: String::new(),
+                app_version: self.shell.connect.app_version().to_owned(),
+                ip,
+                tcp_port: port,
+                playing: false,
+                title: String::new(),
+                artist: String::new(),
+                trusted: true,
+                last_seen: std::time::Instant::now(),
+                manual: true,
+            }
+        });
+        self.shell.connect.notify_closing(peer);
     }
 
     /// Returns the active session's partner device (controlling, streaming, or linked across swaps).
@@ -351,6 +377,401 @@ impl App {
         })
     }
 
+    /// Builds the deduplicated, audiophile quality-first A–Z merged queue (`local ∪ partner`)
+    /// so equal-quality tracks stay local while strictly higher-resolution partner masters win!
+    fn build_merged_a_to_z_queue_items(&self) -> Vec<crate::connect::RemoteQueueItem> {
+        let mut best_by_key: HashMap<(String, String), (u64, crate::connect::RemoteQueueItem)> =
+            HashMap::new();
+        for sid in 0..self.lib.songs.len() {
+            let Some(item) = self.remote_queue_item_from_local(sid, 0, false) else {
+                continue;
+            };
+            let q = crate::connect::audio_quality_score(
+                &item.format,
+                item.bits,
+                item.rate,
+                item.hires,
+            );
+            let key = (
+                crate::connect::normalize_track_key(&item.title),
+                crate::connect::normalize_track_key(&item.artist),
+            );
+            best_by_key
+                .entry(key)
+                .and_modify(|cur| {
+                    if q > cur.0 {
+                        *cur = (q, item.clone());
+                    }
+                })
+                .or_insert((q, item));
+        }
+        for ridx in 0..self.shell.connect_peer_library.3.len() {
+            let Some(item) = self.remote_queue_item_from_peer(ridx, 0, false) else {
+                continue;
+            };
+            let q = crate::connect::audio_quality_score(
+                &item.format,
+                item.bits,
+                item.rate,
+                item.hires,
+            );
+            let key = (
+                crate::connect::normalize_track_key(&item.title),
+                crate::connect::normalize_track_key(&item.artist),
+            );
+            match best_by_key.get_mut(&key) {
+                Some(cur) => {
+                    // Partner replaces local ONLY if partner holds strictly higher resolution!
+                    if q > cur.0 {
+                        *cur = (q, item);
+                    }
+                }
+                None => {
+                    best_by_key.insert(key, (q, item));
+                }
+            }
+        }
+        let mut list: Vec<crate::connect::RemoteQueueItem> =
+            best_by_key.into_values().map(|(_, it)| it).collect();
+        list.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.artist.to_lowercase().cmp(&b.artist.to_lowercase()))
+        });
+        for (qi, it) in list.iter_mut().enumerate() {
+            it.queue_index = qi;
+        }
+        list
+    }
+
+    /// Automatically constructs or refreshes the unified A–Z quality-first `SharedPlayQueue` on
+    /// the active output device as soon as a partner library is synced, pinning the currently
+    /// playing track (local OR streaming!) without interrupting playback.
+    fn ensure_auto_shared_queue(&mut self) {
+        if self.shell.connect_active_output.is_some()
+            || self.linked_partner_peer().is_none()
+            || self.shell.connect_peer_library.3.is_empty()
+        {
+            return;
+        }
+        let full = self.build_merged_a_to_z_queue_items();
+        if full.is_empty() {
+            return;
+        }
+        // Identify currently active track (incoming live stream takes priority over stale local id!)
+        let active_key: Option<(String, String)> = if let Some(ref ls) =
+            self.shell.connect_incoming_stream
+        {
+            Some((
+                crate::connect::normalize_track_key(&ls.title),
+                crate::connect::normalize_track_key(&ls.artist),
+            ))
+        } else if !self.idle_session() && !self.lib.songs.is_empty() {
+            let s = self.song();
+            Some((
+                crate::connect::normalize_track_key(s.text("title")),
+                crate::connect::normalize_track_key(s.text("artist")),
+            ))
+        } else {
+            None
+        };
+
+        let found_pos = active_key
+            .as_ref()
+            .and_then(|(tk, ak)| {
+                full.iter()
+                    .position(|it| {
+                        crate::connect::normalize_track_key(&it.title) == *tk
+                            && crate::connect::normalize_track_key(&it.artist) == *ak
+                    })
+                    .or_else(|| {
+                        full.iter()
+                            .position(|it| crate::connect::normalize_track_key(&it.title) == *tk)
+                    })
+            })
+            .unwrap_or(0);
+
+        // Window to 400 items around active track for huge libraries while keeping <= 400 intact
+        let max_q = 400usize;
+        let (slice_start, slice_end) = if full.len() <= max_q {
+            (0, full.len())
+        } else {
+            let half = max_q / 2;
+            let s = found_pos.saturating_sub(half).min(full.len() - max_q);
+            (s, s + max_q)
+        };
+        let mut items: Vec<crate::connect::RemoteQueueItem> =
+            full[slice_start..slice_end].to_vec();
+        let cur_idx = found_pos.saturating_sub(slice_start).min(items.len() - 1);
+        for (qi, it) in items.iter_mut().enumerate() {
+            it.queue_index = qi;
+            it.is_current = qi == cur_idx;
+        }
+
+        // Preserve existing SharedPlayQueue order if track set already matches; just pin active index!
+        let needs_rebuild = match self.shell.connect_shared_queue.as_ref() {
+            None => true,
+            Some(existing) => existing.items.len() != items.len(),
+        };
+        if needs_rebuild {
+            let shuffled = self
+                .shell
+                .connect_shared_queue
+                .as_ref()
+                .map(|sq| sq.shuffled)
+                .unwrap_or_else(|| self.q["shuffled"] == true);
+            let repeat = self
+                .shell
+                .connect_shared_queue
+                .as_ref()
+                .map(|sq| sq.repeat)
+                .unwrap_or_else(|| self.q["repeat"].as_u64().unwrap_or(0).min(2) as u8);
+            let mut sq = SharedPlayQueue::from_items(items, cur_idx, shuffled, repeat);
+            if shuffled {
+                sq.shuffle_order();
+            }
+            self.shell.connect_shared_queue = Some(sq);
+        } else if let Some(ref mut sq) = self.shell.connect_shared_queue {
+            if let Some((tk, ak)) = active_key {
+                if let Some(pos) = sq.order.iter().position(|&slot| {
+                    sq.items.get(slot).is_some_and(|it| {
+                        crate::connect::normalize_track_key(&it.title) == tk
+                            && crate::connect::normalize_track_key(&it.artist) == ak
+                    })
+                }) {
+                    sq.index = pos;
+                    sq.rev = sq.rev.wrapping_add(1);
+                }
+            }
+        }
+        self.sync_connect_queue_snapshot();
+        self.sync_bg_deck();
+        let st = self.build_local_connect_state();
+        let cover = if self.shell.connect_incoming_stream.is_some()
+            || self.idle_session()
+            || self.lib.songs.is_empty()
+        {
+            PathBuf::new()
+        } else {
+            self.song().cover.clone()
+        };
+        self.shell
+            .connect
+            .update_local_state(st, cover, self.connect_save_dir());
+    }
+
+    /// Automatic fallback when a partner suddenly disconnects while THIS device is playing
+    /// an `IncomingLiveStream` (e.g., PC closed/dropped Wi-Fi while Phone streamed `Gold`).
+    /// Resumes local copy at exact timestamp if owned, otherwise seamlessly advances to the next
+    /// local track in A–Z order so playback continues uninterrupted!
+    fn handle_live_stream_disconnect_autoswitch(&mut self) {
+        let Some(ls) = self.shell.connect_incoming_stream.clone() else {
+            return;
+        };
+        let resume_pos = self.position;
+        let peer_name = ls.from_name.clone();
+        let probe = crate::connect::RemotePlaybackState {
+            title: ls.title.clone(),
+            artist: ls.artist.clone(),
+            album: ls.album.clone(),
+            track_file_name: ls.file_name.clone(),
+            ..Default::default()
+        };
+
+        self.bump_swap_gen();
+        self.cancel_incoming_stream();
+        self.shell.connect_linked_peer = None;
+        self.shell.connect_shared_queue = None;
+        self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
+        if !self.shell.connect_peer_library.3.is_empty() {
+            self.shell.connect_peer_library = (String::new(), String::new(), 0, Vec::new());
+            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+            self.shell.counts = None;
+        }
+        self.shell.connect.set_linked_flag(false);
+
+        if self.lib.songs.is_empty() {
+            self.sync_bg_deck();
+            self.sync_os_media(true);
+            self.notice(format!("{peer_name} disconnected"));
+            return;
+        }
+
+        // Build clean local A–Z order so auto-switch respects user's A–Z default
+        let mut local_az: Vec<usize> = (0..self.lib.songs.len()).collect();
+        local_az.sort_by(|&a, &b| {
+            self.lib.songs[a]
+                .text("title")
+                .to_lowercase()
+                .cmp(&self.lib.songs[b].text("title").to_lowercase())
+        });
+
+        if let Some(sid) = self.match_remote_local_song(&probe) {
+            self.has_session = true;
+            self.prev = self.id;
+            self.id = sid;
+            self.lines = self.song().lyrics();
+            self.q = self
+                .queue
+                .update(&json!({"op": "load", "id": sid, "items": local_az}));
+            self.position = resume_pos.clamp(0.0, self.song().duration().max(0.0));
+            self.change = self.time;
+            self.start();
+            self.notice(format!("{peer_name} disconnected — continued locally"));
+        } else {
+            // Partner-only song: continue seamlessly with the next local track alphabetically!
+            let key = ls.title.to_lowercase();
+            let next_sid = local_az
+                .iter()
+                .copied()
+                .find(|&i| self.lib.songs[i].text("title").to_lowercase() > key)
+                .unwrap_or(local_az[0]);
+            self.has_session = true;
+            self.prev = self.id;
+            self.id = next_sid;
+            self.lines = self.song().lyrics();
+            self.q = self
+                .queue
+                .update(&json!({"op": "load", "id": next_sid, "items": local_az}));
+            self.position = 0.0;
+            self.change = self.time;
+            self.start();
+            self.notice(format!("{peer_name} disconnected — switched to local playback"));
+        }
+    }
+
+    /// Automatic fallback when a remote Walkman suddenly disconnects while THIS device was in
+    /// Controller Mode (e.g., PC closed/dropped Wi-Fi while playing Phone's song, or vice versa!).
+    /// Automatically switches playback right onto THIS device at the exact timestamp if owned!
+    fn handle_session_lost_autoswitch(
+        &mut self,
+        peer_id: &str,
+        peer_name: &str,
+        last_state: crate::connect::RemotePlaybackState,
+    ) {
+        let was_controlling = self
+            .shell
+            .connect_active_output
+            .as_ref()
+            .is_some_and(|(id, _, _, _)| id == peer_id);
+        let was_linked = self
+            .shell
+            .connect_linked_peer
+            .as_ref()
+            .is_some_and(|(id, _, _, _)| id == peer_id);
+        if !was_controlling && !was_linked {
+            return;
+        }
+        let cached = self.shell.connect_peer_states.get(peer_id).cloned();
+        let (st, elapsed) = if !last_state.title.is_empty() {
+            let el = cached
+                .as_ref()
+                .map(|(_, at)| {
+                    if last_state.playing {
+                        at.elapsed().as_secs_f64().clamp(0.0, 2.5)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            (last_state, el)
+        } else if let Some((cst, at)) = cached {
+            let el = if cst.playing {
+                at.elapsed().as_secs_f64().clamp(0.0, 2.5)
+            } else {
+                0.0
+            };
+            (cst, el)
+        } else {
+            (crate::connect::RemotePlaybackState::default(), 0.0)
+        };
+
+        self.bump_swap_gen();
+        self.shell.connect_active_output = None;
+        self.shell.connect_linked_peer = None;
+        self.shell.connect_swap_grace = None;
+        self.shell.connect_remote_queue = (String::new(), Vec::new(), 0);
+        self.shell.connect_shared_queue = None;
+        if !self.shell.connect_peer_library.3.is_empty() {
+            self.shell.connect_peer_library = (String::new(), String::new(), 0, Vec::new());
+            self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+            self.shell.counts = None;
+        }
+        self.shell.connect.set_linked_flag(false);
+        self.shell.connect.set_active_peer(None);
+
+        if !was_controlling || self.lib.songs.is_empty() || !st.has_session {
+            self.sync_bg_deck();
+            self.sync_os_media(true);
+            self.notice(format!("{peer_name} disconnected"));
+            return;
+        }
+
+        let resume_pos = (st.position_s + elapsed).clamp(0.0, st.duration_s.max(0.0));
+        let mut local_az: Vec<usize> = (0..self.lib.songs.len()).collect();
+        local_az.sort_by(|&a, &b| {
+            self.lib.songs[a]
+                .text("title")
+                .to_lowercase()
+                .cmp(&self.lib.songs[b].text("title").to_lowercase())
+        });
+
+        if let Some(sid) = self.match_remote_local_song(&st) {
+            // THIS device owns the song (e.g. PC was playing Phone's song and PC suddenly dropped!)
+            self.has_session = true;
+            self.prev = self.id;
+            self.id = sid;
+            self.lines = self.song().lyrics();
+            self.q = self.queue.update(&json!({
+                "op": "load",
+                "id": sid,
+                "items": local_az,
+            }));
+            if st.shuffled && self.q["shuffled"] != true {
+                self.q = self.queue.update(&json!({"op": "shuffle"}));
+            }
+            while self.q["repeat"].as_u64().unwrap_or(0) != st.repeat as u64 {
+                self.q = self.queue.update(&json!({"op": "repeat"}));
+            }
+            self.position = resume_pos.clamp(0.0, self.song().duration().max(0.0));
+            self.change = self.time;
+            if st.playing {
+                self.start();
+            } else {
+                self.stop_player();
+                self.sync_bg_deck();
+                self.sync_os_media(true);
+            }
+            self.notice(format!("{peer_name} disconnected — switched to this device"));
+        } else if st.playing {
+            // Partner-only song while playing -> continue smoothly with next local track!
+            let key = st.title.to_lowercase();
+            let next_sid = local_az
+                .iter()
+                .copied()
+                .find(|&i| self.lib.songs[i].text("title").to_lowercase() > key)
+                .unwrap_or(local_az[0]);
+            self.has_session = true;
+            self.prev = self.id;
+            self.id = next_sid;
+            self.lines = self.song().lyrics();
+            self.q = self.queue.update(&json!({
+                "op": "load",
+                "id": next_sid,
+                "items": local_az,
+            }));
+            self.position = 0.0;
+            self.change = self.time;
+            self.start();
+            self.notice(format!("{peer_name} disconnected — resumed locally"));
+        } else {
+            self.sync_bg_deck();
+            self.sync_os_media(true);
+            self.notice(format!("{peer_name} disconnected"));
+        }
+    }
+
     /// Plays one item from the unified `SharedPlayQueue` on THIS device with audiophile quality-first
     /// resolution: plays locally if we own an equal-or-higher resolution copy, otherwise requests a
     /// zero-storage bit-perfect LAN stream (`StreamTrackToCaller`) from the partner!
@@ -387,6 +808,7 @@ impl App {
             if let Some(old_stream) = self.shell.connect_incoming_stream.take() {
                 old_stream.cancel.cancel();
             }
+            self.shell.connect.update_local_cover_bytes(None);
             self.has_session = true;
             if sid != self.id && sid < self.lib.songs.len() {
                 self.prev = self.id;
@@ -598,7 +1020,7 @@ impl App {
                 ceiling: self.shell.ceiling,
                 shuffled: shuf,
                 repeat: rep,
-                cover_hash: String::new(),
+                cover_hash: stream.cover_hash.clone(),
                 track_file_name: stream.file_name.clone(),
                 track_file_size: stream.file_size,
                 cast_from_device_id: Some(stream.from_id.clone()),
@@ -715,6 +1137,7 @@ impl App {
             })
             .collect();
         self.shell.connect.update_local_library(entries);
+        self.ensure_auto_shared_queue();
         self.sync_connect_queue_snapshot();
         self.shell.connect_last_lib_rev = self.shell.list_rev;
     }
@@ -802,6 +1225,8 @@ impl App {
         );
         self.set_player(p);
         self.route.clear();
+        self.sync_bg_deck();
+        self.sync_os_media(true);
     }
 
     fn collect_song_with_lyrics(&self, song_id: usize) -> Vec<PathBuf> {
@@ -1357,6 +1782,7 @@ impl App {
         self.shell
             .connect
             .update_local_state(live_state.clone(), cover, self.connect_save_dir());
+        self.ensure_auto_shared_queue();
         self.sync_connect_queue_snapshot();
 
         self.shell.connect.send_session_cmd_and_detach(
@@ -1557,6 +1983,29 @@ impl App {
                     self.shell.connect_peer_library = (peer_id, peer_name, rev, items);
                     self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
                     self.shell.counts = None;
+                    self.ensure_auto_shared_queue();
+                    ctx.request_repaint();
+                }
+                ConnectEvent::PeerConnected { peer } => {
+                    if self.shell.connect_linked_peer.is_none() {
+                        self.shell.connect_linked_peer = Some((
+                            peer.device_id.clone(),
+                            peer.name.clone(),
+                            peer.ip.clone(),
+                            peer.tcp_port,
+                        ));
+                        self.shell.connect.set_linked_flag(true);
+                    }
+                    self.ensure_partner_library_fetched(&peer);
+                    self.ensure_auto_shared_queue();
+                    ctx.request_repaint();
+                }
+                ConnectEvent::SessionLost {
+                    peer_id,
+                    peer_name,
+                    last_state,
+                } => {
+                    self.handle_session_lost_autoswitch(&peer_id, &peer_name, last_state);
                     ctx.request_repaint();
                 }
                 ConnectEvent::VersionMismatch {
@@ -1740,6 +2189,30 @@ impl App {
                             self.cancel_incoming_stream();
                             self.sync_bg_deck();
                             self.sync_os_media(true);
+                        }
+                        RemoteCmd::PeerClosing => {
+                            if self
+                                .shell
+                                .connect_incoming_stream
+                                .as_ref()
+                                .is_some_and(|ls| ls.from_id == from_id)
+                            {
+                                self.handle_live_stream_disconnect_autoswitch();
+                            } else if self
+                                .shell
+                                .connect_linked_peer
+                                .as_ref()
+                                .is_some_and(|(id, _, _, _)| id == &from_id)
+                            {
+                                self.shell.connect_linked_peer = None;
+                                self.shell.connect_shared_queue = None;
+                                self.shell.connect_peer_library =
+                                    (String::new(), String::new(), 0, Vec::new());
+                                self.shell.list_rev = self.shell.list_rev.wrapping_add(1);
+                                self.shell.counts = None;
+                                self.shell.connect.set_linked_flag(false);
+                                self.notice(format!("{from_name} disconnected"));
+                            }
                         }
                         RemoteCmd::UnlinkSession => {
                             if self
@@ -2031,6 +2504,7 @@ impl App {
                         self.shell
                             .connect
                             .update_local_state(st, cover, self.connect_save_dir());
+                        self.ensure_auto_shared_queue();
                         self.sync_connect_queue_snapshot();
                     } else {
                         self.notice(format!("Could not play track from {from_name}"));
@@ -2047,8 +2521,13 @@ impl App {
                 } => {
                     // Bit-perfect zero-storage LAN stream (100% RAM, NEVER written to disk or library!)
                     self.bump_swap_gen();
-                    let cover_tex = cover_bytes.and_then(|bytes| {
-                        let raw = image::load_from_memory(&bytes).ok()?;
+                    let cover_hash = cover_bytes
+                        .as_ref()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| crate::connect::sha256_bytes(b)[..16].to_owned())
+                        .unwrap_or_default();
+                    let cover_tex = cover_bytes.as_ref().and_then(|bytes| {
+                        let raw = image::load_from_memory(bytes).ok()?;
                         let im = crate::library::crop_square_cover(raw);
                         let mut colors = [GOLD, Color32::from_rgb(76, 68, 52)];
                         let thumb = im.thumbnail_exact(10, 10).to_rgb8();
@@ -2108,6 +2587,7 @@ impl App {
                         last_seen: std::time::Instant::now(),
                         manual: true,
                     });
+                    self.shell.connect.update_local_cover_bytes(cover_bytes.clone());
                     self.shell.connect_incoming_stream = Some(IncomingLiveStream {
                         from_id,
                         from_name,
@@ -2125,6 +2605,8 @@ impl App {
                         bits: meta.bits,
                         file_name: meta.file_name,
                         cover_tex,
+                        cover_bytes,
+                        cover_hash,
                         lyrics,
                         ended: false,
                         cancel: crate::connect::RemoteStreamCancel::default(),
@@ -2136,11 +2618,15 @@ impl App {
                         self.stop_player();
                         self.has_session = true;
                         self.position = meta.start_position_s;
+                        self.sync_bg_deck();
+                        self.sync_os_media(true);
                     }
+                    self.ensure_auto_shared_queue();
                     let st = self.build_local_connect_state();
                     self.shell
                         .connect
                         .update_local_state(st, PathBuf::new(), self.connect_save_dir());
+                    self.sync_connect_queue_snapshot();
                     ctx.request_repaint();
                 }
                 ConnectEvent::CastPreloaded { .. } => {}

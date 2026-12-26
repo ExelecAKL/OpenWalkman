@@ -1876,6 +1876,7 @@ impl eframe::App for App {
         {
             self.shell.headset_session = None;
         }
+        self.notify_connect_closing();
         self.shell.connect.clean_cast_cache();
         self.save();
         #[cfg(target_os = "android")]

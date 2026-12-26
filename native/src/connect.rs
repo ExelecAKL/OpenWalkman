@@ -733,6 +733,7 @@ pub enum RemoteCmd {
         artist: String,
     },
     UnlinkSession,
+    PeerClosing,
     StreamStep { next: bool },
     SaveCastToLibrary,
     PushCurrentToCaller,
@@ -881,6 +882,14 @@ pub enum ConnectEvent {
     SessionDeclined {
         peer_id: String,
         peer_name: String,
+    },
+    SessionLost {
+        peer_id: String,
+        peer_name: String,
+        last_state: RemotePlaybackState,
+    },
+    PeerConnected {
+        peer: DiscoveredPeer,
     },
     RemoteCommandReceived {
         from_id: String,
@@ -1222,6 +1231,7 @@ impl JsonCodec for RemoteCmd {
                 "artist": artist,
             }),
             Self::UnlinkSession => json!({"op": "UnlinkSession"}),
+            Self::PeerClosing => json!({"op": "PeerClosing"}),
             Self::StreamStep { next } => json!({"op": "StreamStep", "next": next}),
             Self::SaveCastToLibrary => json!({"op": "SaveCastToLibrary"}),
             Self::PushCurrentToCaller => json!({"op": "PushCurrentToCaller"}),
@@ -1287,6 +1297,7 @@ impl JsonCodec for RemoteCmd {
                 artist: s_of(v, "artist"),
             }),
             "UnlinkSession" => Some(Self::UnlinkSession),
+            "PeerClosing" => Some(Self::PeerClosing),
             "StreamStep" => Some(Self::StreamStep { next: b_of(v, "next") }),
             "SaveCastToLibrary" => Some(Self::SaveCastToLibrary),
             "PushCurrentToCaller" => Some(Self::PushCurrentToCaller),
@@ -1849,10 +1860,12 @@ impl RemoteStreamCancel {
 struct LocalSnapshot {
     state: RemotePlaybackState,
     cover_path: PathBuf,
+    cover_bytes: Option<Vec<u8>>,
     library: Vec<LocalLibraryEntry>,
     library_rev: u64,
     queue: Vec<RemoteQueueItem>,
     queue_current_index: usize,
+    queue_rev: u64,
     save_dir: PathBuf,
     fallback_save_dir: PathBuf,
     cast_cache_dir: PathBuf,
@@ -2121,10 +2134,12 @@ impl ConnectHost {
             local: Mutex::new(LocalSnapshot {
                 state: RemotePlaybackState::default(),
                 cover_path: PathBuf::new(),
+                cover_bytes: None,
                 library: Vec::new(),
                 library_rev: 1,
                 queue: Vec::new(),
                 queue_current_index: 0,
+                queue_rev: 1,
                 save_dir: cfg.save_dir,
                 fallback_save_dir: cfg.fallback_save_dir,
                 cast_cache_dir: cfg.cast_cache_dir.clone(),
@@ -2296,6 +2311,83 @@ impl ConnectHost {
             .unwrap_or(1)
     }
 
+    pub fn local_queue_rev(&self) -> u64 {
+        self.shared
+            .local
+            .lock()
+            .map(|g| g.queue_rev)
+            .unwrap_or(1)
+    }
+
+    /// Stores in-RAM cover bytes for an active zero-storage LAN stream so remote peers can
+    /// fetch artwork via `WireRequest::GetCover` without touching disk!
+    pub fn update_local_cover_bytes(&self, bytes: Option<Vec<u8>>) {
+        if let Ok(mut g) = self.shared.local.lock() {
+            g.cover_bytes = bytes.filter(|b| !b.is_empty() && b.len() <= MAX_COVER_LEN);
+        }
+    }
+
+    /// Fast best-effort graceful shutdown signal (`<= 450 ms`) so a linked partner auto-switches
+    /// back to local playback in `< 100 ms` instead of waiting for TCP heartbeat timeout.
+    pub fn notify_closing(&self, linked_peer: Option<DiscoveredPeer>) {
+        let target = self
+            .shared
+            .remote_mirror
+            .lock()
+            .ok()
+            .and_then(|m| m.active_peer.clone())
+            .or(linked_peer);
+        let Some(peer) = target else {
+            return;
+        };
+        let addr: SocketAddr = match format!("{}:{}", peer.ip, peer.tcp_port).parse() {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
+            return;
+        };
+        let _ = s.set_read_timeout(Some(Duration::from_millis(350)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(350)));
+        let _ = s.set_nodelay(true);
+        let secret = self
+            .shared
+            .trusted
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&peer.device_id).map(|tp| tp.pair_secret.clone()))
+            .unwrap_or_default();
+        let local_name = self
+            .shared
+            .local
+            .lock()
+            .map(|g| g.device_name.clone())
+            .unwrap_or_else(|_| "Walkman".into());
+        let hello = HelloPacket {
+            magic: PROTOCOL_MAGIC.into(),
+            device_id: self.shared.device_id.clone(),
+            name: local_name,
+            os: self.shared.os_tag.clone(),
+            app_version: self.shared.app_version.clone(),
+            tcp_port: self.shared.tcp_port.load(Ordering::Relaxed) as u16,
+            pair_secret: secret,
+            action_summary: "Closing".into(),
+        };
+        if write_json_frame(&mut s, &hello).is_ok() {
+            if let Ok(ack) = read_json_frame::<HelloAck>(&mut s) {
+                if ack.accepted {
+                    let _ = write_json_frame(
+                        &mut s,
+                        &WireRequest::SendCmd {
+                            cmd: RemoteCmd::PeerClosing,
+                        },
+                    );
+                    let _ = read_json_frame::<WireResponse>(&mut s);
+                }
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub fn tcp_port(&self) -> u16 {
         self.shared.tcp_port.load(Ordering::Relaxed) as u16
@@ -2400,9 +2492,16 @@ impl ConnectHost {
             if state.library_rev == 0 {
                 state.library_rev = g.library_rev;
             }
+            if state.queue_rev == 0 {
+                state.queue_rev = g.queue_rev;
+            }
             g.state = state;
-            if !cover_path.as_os_str().is_empty() || !g.state.has_session {
+            if !cover_path.as_os_str().is_empty() {
                 g.cover_path = cover_path;
+                g.cover_bytes = None;
+            } else if !g.state.has_session {
+                g.cover_path = PathBuf::new();
+                g.cover_bytes = None;
             }
             if !save_dir.as_os_str().is_empty() {
                 g.save_dir = save_dir;
@@ -2423,6 +2522,8 @@ impl ConnectHost {
         if let Ok(mut g) = self.shared.local.lock() {
             g.queue = items;
             g.queue_current_index = current_index;
+            g.queue_rev = g.queue_rev.wrapping_add(1).max(1);
+            g.state.queue_rev = g.queue_rev;
         }
     }
 
@@ -3032,6 +3133,30 @@ fn handle_incoming_tcp(
         entry.last_seen = Instant::now();
     }
 
+    // Notify receiver UI when a partner opens a live session so it can immediately sync the
+    // partner's library and build the automatic unified A–Z Shared Queue!
+    if hello.action_summary != "Sync library"
+        && hello.action_summary != "Closing"
+        && hello.action_summary != "Stream bit-perfect audio"
+    {
+        shared.emit(ConnectEvent::PeerConnected {
+            peer: DiscoveredPeer {
+                device_id: hello.device_id.clone(),
+                name: hello.name.clone(),
+                os: hello.os.clone(),
+                app_version: hello.app_version.clone(),
+                ip: peer_ip.clone(),
+                tcp_port: hello.tcp_port,
+                playing: false,
+                title: String::new(),
+                artist: String::new(),
+                trusted,
+                last_seen: Instant::now(),
+                manual: true,
+            },
+        });
+    }
+
     // Persistent multi-request loop on the SAME open TCP socket (zero reconnect churn!).
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     while !shared.stop.load(Ordering::Acquire) && shared.enabled.load(Ordering::Relaxed) {
@@ -3103,8 +3228,14 @@ fn handle_incoming_tcp(
                     .lock()
                     .ok()
                     .and_then(|g| {
-                        if g.state.cover_hash == cover_hash && g.cover_path.is_file() {
-                            fs::read(&g.cover_path).ok()
+                        if g.state.cover_hash == cover_hash {
+                            if let Some(ref ram) = g.cover_bytes {
+                                Some(ram.clone())
+                            } else if g.cover_path.is_file() {
+                                fs::read(&g.cover_path).ok()
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -3237,6 +3368,43 @@ fn handle_incoming_tcp(
                                 entry.hires,
                                 is_dsd,
                             );
+                        });
+                    }
+                } else if matches!(cmd, RemoteCmd::PeerClosing) {
+                    // Partner closed Walkman cleanly -> trigger instant < 100 ms auto-switch!
+                    let mut was_controller_of_peer = false;
+                    let mut last_state = RemotePlaybackState::default();
+                    if let Ok(mut g) = shared.active_peer_id.lock() {
+                        if g.as_deref() == Some(hello.device_id.as_str()) {
+                            *g = None;
+                            was_controller_of_peer = true;
+                        }
+                    }
+                    if let Ok(mut m) = shared.remote_mirror.lock() {
+                        if m.active_peer
+                            .as_ref()
+                            .is_some_and(|p| p.device_id == hello.device_id)
+                        {
+                            last_state = m.state.clone();
+                            m.active_peer = None;
+                            m.linked = false;
+                            was_controller_of_peer = true;
+                        }
+                    }
+                    if was_controller_of_peer {
+                        shared.emit(ConnectEvent::SessionLost {
+                            peer_id: hello.device_id.clone(),
+                            peer_name: hello.name.clone(),
+                            last_state,
+                        });
+                        shared.wake_media();
+                    } else {
+                        shared.emit(ConnectEvent::RemoteCommandReceived {
+                            from_id: hello.device_id.clone(),
+                            from_name: hello.name.clone(),
+                            from_ip: peer_ip.clone(),
+                            from_port: hello.tcp_port,
+                            cmd: RemoteCmd::PeerClosing,
                         });
                     }
                 } else {
@@ -3715,6 +3883,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
     let mut known_queue_rev: Option<u64> = None;
     let mut known_library_rev: Option<u64> = None;
     let mut last_remote_playing = true;
+    let mut fail_streak: u32 = 0;
     let mut next_reconnect_at = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
 
@@ -3748,6 +3917,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                                 known_cover_hash.clear();
                                 known_queue_rev = None;
                                 known_library_rev = None;
+                                fail_streak = 0;
                                 next_reconnect_at = Instant::now();
                             }
                             active_peer = Some(new_p);
@@ -3758,6 +3928,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                             known_cover_hash.clear();
                             known_queue_rev = None;
                             known_library_rev = None;
+                            fail_streak = 0;
                             active_peer = None;
                             detach_after = false;
                         } else {
@@ -3959,8 +4130,27 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
             known_cover_hash.clear();
             known_queue_rev = None;
             known_library_rev = None;
+            fail_streak = 0;
             active_peer = None;
             continue;
+        }
+
+        // If `PeerClosing` already cleared `active_peer_id`, drop cleanly without reconnecting!
+        if let Some(ref cur) = active_peer {
+            let cleared = shared
+                .active_peer_id
+                .lock()
+                .ok()
+                .is_some_and(|g| g.as_deref() != Some(cur.device_id.as_str()));
+            if cleared {
+                stream = None;
+                known_cover_hash.clear();
+                known_queue_rev = None;
+                known_library_rev = None;
+                fail_streak = 0;
+                active_peer = None;
+                continue;
+            }
         }
 
         let Some(ref peer) = active_peer.clone() else {
@@ -3968,7 +4158,8 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
             continue;
         };
 
-        // Ensure persistent TCP stream is open (with calm backoff on Wi-Fi blips)
+        // Ensure persistent TCP stream is open (with calm backoff on brief Wi-Fi blips,
+        // and clean automatic `SessionLost` fallback after ~3.5 s continuous disconnect!)
         if stream.is_none() {
             if Instant::now() < next_reconnect_at {
                 continue;
@@ -3978,6 +4169,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                     let _ = s.set_read_timeout(Some(Duration::from_secs(6)));
                     let _ = s.set_write_timeout(Some(Duration::from_secs(6)));
                     stream = Some(s);
+                    fail_streak = 0;
                     force_poll = true;
                 }
                 Err(reason) => {
@@ -4005,9 +4197,43 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                             m.linked = false;
                         }
                         shared.wake_media();
+                        fail_streak = 0;
                         active_peer = None;
                     } else {
-                        next_reconnect_at = Instant::now() + Duration::from_millis(900);
+                        fail_streak = fail_streak.saturating_add(1);
+                        if fail_streak >= 4 {
+                            let last_state = shared
+                                .remote_mirror
+                                .lock()
+                                .ok()
+                                .map(|mut m| {
+                                    let st = m.state.clone();
+                                    if m.active_peer
+                                        .as_ref()
+                                        .is_some_and(|p| p.device_id == peer.device_id)
+                                    {
+                                        m.active_peer = None;
+                                        m.linked = false;
+                                    }
+                                    st
+                                })
+                                .unwrap_or_default();
+                            if let Ok(mut g) = shared.active_peer_id.lock() {
+                                if g.as_deref() == Some(peer.device_id.as_str()) {
+                                    *g = None;
+                                }
+                            }
+                            shared.emit(ConnectEvent::SessionLost {
+                                peer_id: peer.device_id.clone(),
+                                peer_name: peer.name.clone(),
+                                last_state,
+                            });
+                            shared.wake_media();
+                            fail_streak = 0;
+                            active_peer = None;
+                        } else {
+                            next_reconnect_at = Instant::now() + Duration::from_millis(800);
+                        }
                     }
                     continue;
                 }
@@ -4028,6 +4254,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
                 } else {
                     match read_json_frame::<WireResponse>(s) {
                         Ok(WireResponse::State(state)) => {
+                            fail_streak = 0;
                             let chash = state.cover_hash.clone();
                             let qrev = state.queue_rev;
                             let lrev = state.library_rev;
@@ -4069,6 +4296,7 @@ fn persistent_session_loop(shared: Arc<SharedHost>, rx: mpsc::Receiver<SessionSi
         }
         if drop_stream {
             stream = None;
+            fail_streak = fail_streak.saturating_add(1);
             next_reconnect_at = Instant::now() + Duration::from_millis(600);
         }
     }
@@ -6178,5 +6406,200 @@ mod tests {
         drop(host_ph);
         let _ = fs::remove_dir_all(&root_pc);
         let _ = fs::remove_dir_all(&root_ph);
+    }
+
+    #[test]
+    fn ram_cover_queue_rev_and_peer_closing_session_lost_work() {
+        let root_a = test_temp_dir("dc-a");
+        let root_b = test_temp_dir("dc-b");
+        let secret = "dc-secret-v164c".to_owned();
+
+        let host_b = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-dc-b".into(),
+                device_name: "PC".into(),
+                app_version: "1.6.4c".into(),
+                enabled: true,
+                trusted_peers: vec![TrustedPeer {
+                    device_id: "wm-dc-a".into(),
+                    name: "Phone".into(),
+                    os: "Android".into(),
+                    pair_secret: secret.clone(),
+                    last_ip: "127.0.0.1".into(),
+                    last_port: 0,
+                }],
+                save_dir: root_b.join("s"),
+                fallback_save_dir: root_b.join("f"),
+                cast_cache_dir: root_b.join("c"),
+                remote_cover_path: root_b.join("rc.img"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+                media_wake: None,
+            },
+            Arc::new(|| {}),
+        );
+        let host_a = ConnectHost::start(
+            ConnectConfig {
+                device_id: "wm-dc-a".into(),
+                device_name: "Phone".into(),
+                app_version: "1.6.4c".into(),
+                enabled: true,
+                trusted_peers: vec![TrustedPeer {
+                    device_id: "wm-dc-b".into(),
+                    name: "PC".into(),
+                    os: "Windows".into(),
+                    pair_secret: secret,
+                    last_ip: "127.0.0.1".into(),
+                    last_port: host_b.tcp_port(),
+                }],
+                save_dir: root_a.join("s"),
+                fallback_save_dir: root_a.join("f"),
+                cast_cache_dir: root_a.join("c"),
+                remote_cover_path: root_a.join("rc.img"),
+                tcp_port: 0,
+                enable_udp_discovery: false,
+                media_wake: None,
+            },
+            Arc::new(|| {}),
+        );
+
+        // 1) update_local_queue increments queue_rev and update_local_state(queue_rev: 0) preserves it!
+        let qrev_before = host_b.local_queue_rev();
+        host_b.update_local_queue(
+            vec![RemoteQueueItem {
+                queue_index: 0,
+                song_id: 7,
+                title: "Gold (2010 Remaster)".into(),
+                artist: "Spandau Ballet".into(),
+                album: "True".into(),
+                format: "FLAC  96 kHz / 24 bit".into(),
+                duration_s: 230.0,
+                is_current: true,
+                owner_device_id: "wm-dc-b".into(),
+                bits: 24,
+                rate: 96_000,
+                hires: true,
+            }],
+            0,
+        );
+        let qrev_after = host_b.local_queue_rev();
+        assert!(qrev_after > qrev_before);
+
+        // 2) RAM cover bytes serve cleanly over WireRequest::GetCover with zero disk file!
+        let ram_png = b"\x89PNG\r\n\x1a\nGOLD_RAM_COVER_BYTES".to_vec();
+        let chash = sha256_bytes(&ram_png)[..16].to_owned();
+        host_b.update_local_cover_bytes(Some(ram_png.clone()));
+        host_b.update_local_state(
+            RemotePlaybackState {
+                has_session: true,
+                playing: true,
+                title: "Gold (2010 Remaster)".into(),
+                artist: "Spandau Ballet".into(),
+                position_s: 42.0,
+                duration_s: 230.0,
+                cover_hash: chash.clone(),
+                queue_rev: 0, // Must preserve qrev_after!
+                ..Default::default()
+            },
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        assert_eq!(host_b.local_queue_rev(), qrev_after);
+
+        let peer_b = DiscoveredPeer {
+            device_id: "wm-dc-b".into(),
+            name: "PC".into(),
+            os: "Windows".into(),
+            app_version: "1.6.4c".into(),
+            ip: "127.0.0.1".into(),
+            tcp_port: host_b.tcp_port(),
+            playing: true,
+            title: String::new(),
+            artist: String::new(),
+            trusted: true,
+            last_seen: Instant::now(),
+            manual: true,
+        };
+        let peer_a = DiscoveredPeer {
+            device_id: "wm-dc-a".into(),
+            name: "Phone".into(),
+            os: "Android".into(),
+            app_version: "1.6.4c".into(),
+            ip: "127.0.0.1".into(),
+            tcp_port: host_a.tcp_port(),
+            playing: false,
+            title: String::new(),
+            artist: String::new(),
+            trusted: true,
+            last_seen: Instant::now(),
+            manual: true,
+        };
+
+        host_a.set_active_peer(Some(peer_b));
+        let mut got_ram_cover = false;
+        let mut got_gold_state = false;
+        let mut got_peer_connected = false;
+        for _ in 0..80 {
+            for ev in host_a.drain_events() {
+                match ev {
+                    ConnectEvent::PeerCoverReceived { bytes, cover_hash, .. }
+                        if cover_hash == chash && bytes == ram_png =>
+                    {
+                        got_ram_cover = true;
+                    }
+                    ConnectEvent::PeerStateUpdated { state, .. }
+                        if state.title == "Gold (2010 Remaster)" && state.queue_rev == qrev_after =>
+                    {
+                        got_gold_state = true;
+                    }
+                    _ => {}
+                }
+            }
+            for ev in host_b.drain_events() {
+                if let ConnectEvent::PeerConnected { peer } = ev {
+                    if peer.device_id == "wm-dc-a" {
+                        got_peer_connected = true;
+                    }
+                }
+            }
+            if got_ram_cover && got_gold_state && got_peer_connected {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_ram_cover, "RAM live-stream cover must be served to connected peer");
+        assert!(got_gold_state, "State must preserve queue_rev and Gold metadata");
+        assert!(got_peer_connected, "Server must emit PeerConnected for auto shared queue sync");
+
+        // 3) Graceful notify_closing triggers instant SessionLost with exact last_state!
+        host_b.notify_closing(Some(peer_a));
+        let mut got_session_lost = false;
+        for _ in 0..50 {
+            for ev in host_a.drain_events() {
+                if let ConnectEvent::SessionLost {
+                    peer_id,
+                    last_state,
+                    ..
+                } = ev
+                {
+                    if peer_id == "wm-dc-b" && last_state.title == "Gold (2010 Remaster)" {
+                        got_session_lost = true;
+                    }
+                }
+            }
+            if got_session_lost {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            got_session_lost,
+            "Graceful PeerClosing must trigger instant SessionLost auto-switch with last_state"
+        );
+
+        drop(host_a);
+        drop(host_b);
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
     }
 }

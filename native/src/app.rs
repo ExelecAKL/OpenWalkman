@@ -1140,16 +1140,31 @@ impl App {
     }
     fn sync_bg_deck(&self) {
         if let Ok(mut deck) = self.shell.bg_deck.lock() {
-            if self.idle_session() {
+            if self.shell.connect_incoming_stream.is_none() && self.idle_session() {
                 deck.order.clear();
                 deck.original.clear();
                 deck.tracks.clear();
+                deck.live_stream = None;
                 deck.saved_position = 0.0;
                 deck.live_id = None;
                 deck.live_index = None;
                 deck.queue_dirty = false;
                 return;
             }
+            deck.live_stream = self.shell.connect_incoming_stream.as_ref().map(|ls| BgLiveStream {
+                track_id: usize::MAX - 1,
+                title: ls.title.clone(),
+                artist: ls.artist.clone(),
+                album: ls.album.clone(),
+                format: ls.format.clone(),
+                duration: ls.duration_s,
+                cover_bytes: ls.cover_bytes.clone(),
+                cover_hash: ls.cover_hash.clone(),
+                file_name: ls.file_name.clone(),
+                file_size: ls.file_size,
+                from_id: ls.from_id.clone(),
+                from_name: ls.from_name.clone(),
+            });
             let order: Vec<usize> = self.q["order"]
                 .as_array()
                 .into_iter()
@@ -1164,8 +1179,13 @@ impl App {
                 .collect();
             deck.index = self.q["index"].as_u64().unwrap_or(0) as usize;
             deck.preload_index = deck.index;
-            deck.repeat = self.q["repeat"].as_u64().unwrap_or(0) as u8;
-            deck.shuffled = self.q["shuffled"] == true;
+            if let Some(ref sq) = self.shell.connect_shared_queue {
+                deck.repeat = sq.repeat;
+                deck.shuffled = sq.shuffled;
+            } else {
+                deck.repeat = self.q["repeat"].as_u64().unwrap_or(0) as u8;
+                deck.shuffled = self.q["shuffled"] == true;
+            }
             deck.saved_position = self.position;
             let mut opts = self.opts.clone();
             opts.iem_limited = self.shell.ceiling < 120;
@@ -1799,7 +1819,183 @@ impl App {
                         continue;
                     }
 
-                    // 3) Local playback path (foreground or backgrounded/locked)
+                    // 3) Local playback path — check active zero-storage LAN stream FIRST so
+                    //    notifications & background Connect sync NEVER revert to a stale local track!
+                    let live_stream_snap = deck.lock().ok().and_then(|d| d.live_stream.clone());
+                    if let Some(ls) = live_stream_snap {
+                        if !batch.is_empty() {
+                            if let Ok(slot) = player_slot.lock() {
+                                if let Some(p) = slot.as_ref() {
+                                    for cmd in &batch {
+                                        match *cmd {
+                                            BgCmd::Play => p.set_paused(false),
+                                            BgCmd::Pause => p.set_paused(true),
+                                            BgCmd::Toggle => p.set_paused(!p.is_paused()),
+                                            BgCmd::SeekMs(ms) => {
+                                                let s = (ms.max(0) as f64 / 1000.0)
+                                                    .clamp(0.0, ls.duration.max(0.0));
+                                                p.seek_in_place(s);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let (playing, pos, terminal, shuffled, repeat, vol_now) = {
+                            let Ok(slot) = player_slot.lock() else { break };
+                            let Ok(d) = deck.lock() else { break };
+                            let (playing, pos, terminal) = slot
+                                .as_ref()
+                                .and_then(|p| p.meter.lock().ok())
+                                .map(|m| {
+                                    let done = m.ended || m.error.is_some();
+                                    let sec = if m.track_id == Some(ls.track_id) {
+                                        m.seconds
+                                    } else {
+                                        d.saved_position
+                                    };
+                                    (!done && !m.paused, sec, done)
+                                })
+                                .unwrap_or((false, d.saved_position, false));
+                            let vol = d
+                                .saved_opts
+                                .volume
+                                .as_ref()
+                                .map(|v| v.load(Ordering::Relaxed))
+                                .unwrap_or(120);
+                            (playing, pos, terminal, d.shuffled, d.repeat, vol)
+                        };
+                        let pos = pos.clamp(0.0, ls.duration.max(0.0));
+                        let now = Instant::now();
+                        let keep_alive = mirror.linked || true;
+
+                        if ui_bg
+                            && (last_bg_connect_push.elapsed() >= Duration::from_millis(240)
+                                || !batch.is_empty())
+                        {
+                            last_bg_connect_push = now;
+                            let st = crate::connect::RemotePlaybackState {
+                                has_session: true,
+                                playing,
+                                title: ls.title.clone(),
+                                artist: ls.artist.clone(),
+                                album: ls.album.clone(),
+                                format: ls.format.clone(),
+                                position_s: pos,
+                                duration_s: ls.duration,
+                                volume: vol_now,
+                                ceiling: 120,
+                                shuffled,
+                                repeat,
+                                cover_hash: ls.cover_hash.clone(),
+                                track_file_name: ls.file_name.clone(),
+                                track_file_size: ls.file_size,
+                                cast_from_device_id: Some(ls.from_id.clone()),
+                                cast_from_name: Some(ls.from_name.clone()),
+                                cast_is_cached_only: true,
+                                queue_rev: connect.local_queue_rev(),
+                                library_rev: connect.local_library_rev(),
+                                ..Default::default()
+                            };
+                            connect.update_local_state(st, PathBuf::new(), PathBuf::new());
+                        }
+
+                        #[cfg(windows)]
+                        let win_art_path = {
+                            if let Some(ref bytes) = ls.cover_bytes {
+                                if !mirror.cover_cache_path.as_os_str().is_empty()
+                                    && last.as_ref().is_none_or(|(_, _, _, _, _, _, _, h, _)| *h != ls.cover_hash)
+                                {
+                                    if let Some(parent) = mirror.cover_cache_path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let _ = std::fs::write(&mirror.cover_cache_path, bytes);
+                                }
+                                mirror.cover_cache_path.clone()
+                            } else {
+                                PathBuf::new()
+                            }
+                        };
+                        #[cfg(not(windows))]
+                        let win_art_path = PathBuf::new();
+
+                        let stream_info = BgTrackInfo {
+                            id: ls.track_id,
+                            path: PathBuf::new(),
+                            bits: 24,
+                            title: ls.title.clone(),
+                            artist: ls.artist.clone(),
+                            album: ls.album.clone(),
+                            format: ls.format.clone(),
+                            duration: ls.duration,
+                            cover_path: win_art_path,
+                        };
+                        let new_cover = last.as_ref().is_none_or(|(old, _, _, _, _, was_rem, _, old_hash, _)| {
+                            *was_rem || old.id != stream_info.id || old.title != stream_info.title || *old_hash != ls.cover_hash
+                        });
+                        let changed = new_cover
+                            || last.as_ref().is_none_or(|(old, was, _, shuf, rep, was_rem, was_ka, _, _)| {
+                                *was_rem
+                                    || *was_ka != keep_alive
+                                    || *was != playing
+                                    || *shuf != shuffled
+                                    || *rep != repeat
+                                    || old.title != stream_info.title
+                                    || old.artist != stream_info.artist
+                                    || old.format != stream_info.format
+                                    || (old.duration - stream_info.duration).abs() > 0.5
+                            });
+                        let refresh = last.as_ref().is_some_and(|(_, _, sec, _, _, _, _, _, at)| {
+                            let age = now.duration_since(*at).as_secs_f64();
+                            if playing {
+                                age >= 5.0 || (pos - sec - age).abs() > 0.4
+                            } else {
+                                (pos - sec).abs() >= 0.001
+                            }
+                        });
+                        if signaled || !batch.is_empty() || changed || refresh {
+                            Self::push_os_media_info(
+                                &stream_info,
+                                playing,
+                                pos,
+                                shuffled,
+                                repeat,
+                                false,
+                                keep_alive,
+                                #[cfg(target_os = "android")]
+                                new_cover,
+                                #[cfg(target_os = "android")]
+                                ls.cover_bytes.as_deref(),
+                                #[cfg(windows)]
+                                win_tx.as_ref(),
+                            );
+                            last = Some((
+                                stream_info,
+                                playing,
+                                pos,
+                                shuffled,
+                                repeat,
+                                false,
+                                keep_alive,
+                                ls.cover_hash,
+                                now,
+                            ));
+                        }
+                        if !batch.is_empty() || changed || (terminal && refresh) {
+                            #[cfg(target_os = "android")]
+                            if let Ok(g) = ui_ctx.lock() {
+                                if let Some(c) = g.as_ref() {
+                                    c.request_repaint();
+                                }
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            ctx.request_repaint();
+                        }
+                        continue;
+                    }
+
+                    // 4) Local file playback path (foreground or backgrounded/locked)
                     if !batch.is_empty() {
                         let (retired, restart) = {
                             let Ok(mut slot) = player_slot.lock() else { break };
@@ -1918,6 +2114,7 @@ impl App {
                             cover_hash: chash,
                             track_file_name: fname,
                             track_file_size: std::fs::metadata(&info.path).map(|m| m.len()).unwrap_or(0),
+                            queue_rev: connect.local_queue_rev(),
                             library_rev: connect.local_library_rev(),
                             ..Default::default()
                         };
@@ -1971,13 +2168,27 @@ impl App {
     }
 
     fn sync_os_media(&mut self, force: bool) {
-        if std::env::var_os("WM_PREVIEW").is_some() || self.idle_session() {
+        if std::env::var_os("WM_PREVIEW").is_some()
+            || (self.shell.connect_incoming_stream.is_none() && self.idle_session())
+        {
             return;
         }
         let playing = self.is_playing();
-        let shuffled = self.q["shuffled"] == true;
-        let repeat = self.q["repeat"].as_u64().unwrap_or(0) as u8;
-        let key = (self.id, playing, self.lib.songs.len(), shuffled, repeat);
+        let (shuffled, repeat) = if let Some(ref sq) = self.shell.connect_shared_queue {
+            (sq.shuffled, sq.repeat)
+        } else {
+            (
+                self.q["shuffled"] == true,
+                self.q["repeat"].as_u64().unwrap_or(0) as u8,
+            )
+        };
+        let track_key = self
+            .shell
+            .connect_incoming_stream
+            .as_ref()
+            .map(|ls| usize::MAX.wrapping_sub(ls.stream_token as usize))
+            .unwrap_or(self.id);
+        let key = (track_key, playing, self.lib.songs.len(), shuffled, repeat);
         if !force && self.shell.media_sync_key == key {
             return;
         }
@@ -2519,13 +2730,17 @@ impl App {
             }
         }
         if let Some(err) = error {
-            self.stop_player();
-            self.sync_os_media(true);
-            if err.starts_with("Output format mismatch")
+            let is_output_mismatch = err.starts_with("Output format mismatch")
                 || err.starts_with("Exclusive output unavailable")
                 || err.starts_with("This source requires conversion")
-                || err.starts_with("Exclusive output requires")
-            {
+                || err.starts_with("Exclusive output requires");
+            if !is_output_mismatch && self.shell.connect_incoming_stream.is_some() {
+                self.handle_live_stream_disconnect_autoswitch();
+                return;
+            }
+            self.stop_player();
+            self.sync_os_media(true);
+            if is_output_mismatch {
                 self.goto(Output);
                 self.route = err;
             } else {
@@ -3852,5 +4067,47 @@ mod polish_tests {
         q.toggle_shuffle();
         assert!(!q.shuffled);
         assert_eq!(q.current().unwrap().song_id, 0);
+    }
+    #[test]
+    fn bg_live_stream_overrides_stale_local_deck_fields() {
+        let mut d = BackgroundDeck::default();
+        d.order = vec![29];
+        d.original = vec![29];
+        d.index = 0;
+        d.saved_position = 30.0;
+        d.tracks.insert(
+            29,
+            BgTrackInfo {
+                id: 29,
+                path: PathBuf::from("back_in_black.flac"),
+                bits: 24,
+                title: "Back In Black".into(),
+                artist: "AC/DC".into(),
+                album: "Back In Black".into(),
+                format: "FLAC  96 kHz / 24 bit".into(),
+                duration: 256.0,
+                cover_path: PathBuf::new(),
+            },
+        );
+        // Active zero-storage LAN stream must live independently of stale local song 29!
+        d.live_stream = Some(BgLiveStream {
+            track_id: usize::MAX - 1,
+            title: "Gold (2010 Remaster)".into(),
+            artist: "Spandau Ballet".into(),
+            album: "True".into(),
+            format: "FLAC  44.1 kHz / 16 bit".into(),
+            duration: 230.0,
+            cover_bytes: Some(vec![1, 2, 3, 4]),
+            cover_hash: "abcdef0123456789".into(),
+            file_name: "gold.flac".into(),
+            file_size: 40_000_000,
+            from_id: "pc-1".into(),
+            from_name: "ACCHANJURINA".into(),
+        });
+        let ls = d.live_stream.as_ref().unwrap();
+        assert_eq!(ls.title, "Gold (2010 Remaster)");
+        assert_eq!(ls.track_id, usize::MAX - 1);
+        assert_ne!(ls.track_id, d.current_info().unwrap().id);
+        assert_eq!(ls.cover_bytes.as_deref(), Some(&[1u8, 2, 3, 4][..]));
     }
 }

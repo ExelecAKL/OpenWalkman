@@ -649,6 +649,23 @@ struct BgTrackInfo {
     cover_path: PathBuf,
 }
 
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct BgLiveStream {
+    track_id: usize,
+    title: String,
+    artist: String,
+    album: String,
+    format: String,
+    duration: f64,
+    cover_bytes: Option<Vec<u8>>,
+    cover_hash: String,
+    file_name: String,
+    file_size: u64,
+    from_id: String,
+    from_name: String,
+}
+
 struct BackgroundDeck {
     order: Vec<usize>,
     original: Vec<usize>,
@@ -661,6 +678,7 @@ struct BackgroundDeck {
     saved_position: f64,
     saved_opts: Options,
     tracks: HashMap<usize, BgTrackInfo>,
+    live_stream: Option<BgLiveStream>,
     live_id: Option<usize>,
     live_index: Option<usize>,
     queue_dirty: bool,
@@ -681,6 +699,7 @@ impl Default for BackgroundDeck {
             saved_position: 0.0,
             saved_opts: Options::default(),
             tracks: HashMap::new(),
+            live_stream: None,
             live_id: None,
             live_index: None,
             queue_dirty: false,
