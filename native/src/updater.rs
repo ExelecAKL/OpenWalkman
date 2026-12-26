@@ -4,7 +4,7 @@
 use serde_json::Value;
 use std::sync::mpsc::Sender;
 
-pub const APP_VERSION: &str = "1.6.4e";
+pub const APP_VERSION: &str = "1.6.4f";
 #[allow(dead_code)]
 pub const GITHUB_REPO: &str = "ExelecAKL/OpenWalkman";
 pub const LATEST_API_URL: &str =

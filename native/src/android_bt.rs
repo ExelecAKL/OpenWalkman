@@ -2,11 +2,16 @@
 use jni::{
     errors::Result as JNIResult,
     objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue},
-    JNIEnv, JavaVM,
+    strings::JNIString,
+    JNIEnv, JavaVM, NativeMethod,
 };
 use std::{
+    ffi::c_void,
     io::{self, Read, Write},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +22,8 @@ struct ProcessJni {
 }
 
 static PROCESS_JNI: OnceLock<ProcessJni> = OnceLock::new();
+static NATIVES_REGISTERED: AtomicBool = AtomicBool::new(false);
+static ACTIVITY_FOREGROUND: AtomicBool = AtomicBool::new(false);
 
 pub fn init_process_jni(app: &winit::platform::android::activity::AndroidApp) {
     if PROCESS_JNI.get().is_some() {
@@ -44,6 +51,39 @@ pub fn init_process_jni(app: &winit::platform::android::activity::AndroidApp) {
             )?
             .l()?;
         let cls = e.get_object_class(&owner)?;
+        // NativeActivity loads libwm_native.so via dlopen() rather than System.loadLibrary(),
+        // so ART does not bind Java-declared `native` methods on WmActivity unless we register
+        // them explicitly here via RegisterNatives.
+        let methods = [
+            NativeMethod {
+                name: JNIString::from("nativeWakeMediaController"),
+                sig: JNIString::from("()V"),
+                fn_ptr: Java_app_wm_nativeplayer_WmActivity_nativeWakeMediaController as *mut c_void,
+            },
+            NativeMethod {
+                name: JNIString::from("nativeStopAmbience"),
+                sig: JNIString::from("()V"),
+                fn_ptr: Java_app_wm_nativeplayer_WmActivity_nativeStopAmbience as *mut c_void,
+            },
+            NativeMethod {
+                name: JNIString::from("nativeOnResume"),
+                sig: JNIString::from("()V"),
+                fn_ptr: Java_app_wm_nativeplayer_WmActivity_nativeOnResume as *mut c_void,
+            },
+        ];
+        if e.register_native_methods(&cls, &methods).is_ok() {
+            NATIVES_REGISTERED.store(true, Ordering::Release);
+        } else {
+            let _ = e.exception_clear();
+        }
+        if let Ok(fg) = e
+            .call_static_method(&cls, "isForeground", "()Z", &[])
+            .and_then(|v| v.z())
+        {
+            ACTIVITY_FOREGROUND.store(fg, Ordering::Release);
+        } else {
+            let _ = e.exception_clear();
+        }
         Ok((e.new_global_ref(app_ctx)?, e.new_global_ref(cls)?))
     });
     match init_res {
@@ -875,8 +915,28 @@ pub fn set_native_ready(ready: bool) {
             "(Z)V",
             &[JValue::Bool(u8::from(ready))],
         )?;
+        if ready {
+            if let Ok(fg) = e
+                .call_static_method(cls, "isForeground", "()Z", &[])
+                .and_then(|v| v.z())
+            {
+                ACTIVITY_FOREGROUND.store(fg, Ordering::Release);
+                crate::sfx::foreground(fg);
+            } else {
+                let _ = e.exception_clear();
+            }
+        }
         Ok(())
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_wm_nativeplayer_WmActivity_nativeOnResume(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    ACTIVITY_FOREGROUND.store(true, Ordering::Release);
+    crate::sfx::foreground(true);
 }
 
 #[no_mangle]
@@ -884,6 +944,7 @@ pub extern "system" fn Java_app_wm_nativeplayer_WmActivity_nativeStopAmbience(
     _env: jni::JNIEnv,
     _class: jni::objects::JClass,
 ) {
+    ACTIVITY_FOREGROUND.store(false, Ordering::Release);
     crate::sfx::foreground(false);
     crate::ambience::stop_burst();
     crate::ambience::interrupt_fast();
@@ -901,6 +962,9 @@ pub fn can_start_ambience() -> bool {
 }
 
 pub fn is_activity_foreground() -> bool {
+    if NATIVES_REGISTERED.load(Ordering::Acquire) {
+        return ACTIVITY_FOREGROUND.load(Ordering::Acquire);
+    }
     java_process(|e, _, cls| {
         Ok(e
             .call_static_method(cls, "isForeground", "()Z", &[])?

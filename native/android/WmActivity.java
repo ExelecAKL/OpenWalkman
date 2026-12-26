@@ -52,6 +52,7 @@ public class WmActivity extends NativeActivity {
 
     private static native void nativeWakeMediaController();
     private static native void nativeStopAmbience();
+    private static native void nativeOnResume();
 
     public static boolean canStartAmbience(android.content.Context context) {
         android.media.AudioManager audio = context.getSystemService(android.media.AudioManager.class);
@@ -202,12 +203,23 @@ public class WmActivity extends NativeActivity {
         super.onResume();
         FOREGROUND = true;
         RESUME_GEN++;
+        if (NATIVE_READY) {
+            try {
+                nativeOnResume();
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
     }
 
     @Override
     protected void onPause() {
         FOREGROUND = false;
-        if (NATIVE_READY) nativeStopAmbience();
+        if (NATIVE_READY) {
+            try {
+                nativeStopAmbience();
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
         // Preserve TAPE_VOLUME_TRANSPORT across background/lock so returning to Tape mode
         // immediately re-enables cassette volume rocker controls (FOREGROUND == false already
         // restores normal Android system volume outside Walkman!).
